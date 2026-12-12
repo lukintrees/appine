@@ -11,6 +11,7 @@ mod cell;
 mod cgroup;
 mod coredump;
 mod cred;
+mod dbt_cache;
 mod debug;
 pub mod errno;
 mod fd;
@@ -62,13 +63,16 @@ pub use appine_hal::net::Route as HostRoute;
 pub use bug::{KillReason, KillReport};
 pub use inittab::Power;
 pub use loader::LoadError;
-pub use machine::{Machine, MachineOptions, SHUTDOWN_TIMEOUT, Stdio, run};
+pub use machine::{HostPoll, Machine, MachineOptions, SHUTDOWN_TIMEOUT, Stdio, run};
 pub use portmap::ListenEvent;
 pub use process::{ExitStatus, RunError, RunOptions, RunReport, Signal, Tier};
-pub use terminal::{ConsoleForeground, Terminal};
+pub use terminal::{ConsoleForeground, ConsoleForegroundKey, ConsoleRead, Terminal};
+pub use vfs::export::{BackupDistro, BackupValidationError, ExportReport};
 pub use watchdog::Stall;
 
+use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use errno::Errno;
 use vfs::import::ImportReport;
@@ -83,15 +87,67 @@ pub fn import_rootfs(store: &Path, tarball: &Path) -> Result<ImportReport, Errno
     bug::host_call("import_rootfs", || {
         let file = std::fs::File::open(tarball)
             .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-        let store = Store::create(store)?;
-        let report = store.transaction(|store| {
-            let report = vfs::import::import_tar_gz(store, std::io::BufReader::new(file))?;
-            vfs::dev::ensure_dev_nodes(store)?;
-            Ok(report)
-        })?;
-        Ok(report)
+        let cancel = AtomicBool::new(false);
+        import_rootfs_in(store, file, &cancel, |_| {})
     })
     .unwrap_or(Err(Errno::EIO))
+}
+
+/// Creates a new inode store in host directory `store` and streams a rootfs `.tar.gz` archive from
+/// `reader`, checking `cancel` mid-stream and reporting compressed bytes read to `on_progress`.
+pub fn import_rootfs_reader(
+    store: &Path,
+    reader: impl Read,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(u64),
+) -> Result<ImportReport, Errno> {
+    bug::host_call("import_rootfs_reader", || {
+        import_rootfs_in(store, reader, cancel, on_progress)
+    })
+    .unwrap_or(Err(Errno::EIO))
+}
+
+fn import_rootfs_in(
+    store: &Path,
+    reader: impl Read,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(u64),
+) -> Result<ImportReport, Errno> {
+    let store = Store::create(store)?;
+    store.transaction(|store| {
+        let report = vfs::import::import_tar_gz_cancellable(
+            store,
+            std::io::BufReader::new(reader),
+            cancel,
+            on_progress,
+        )?;
+        vfs::dev::ensure_dev_nodes(store)?;
+        Ok(report)
+    })
+}
+
+/// Streams a stopped inode store at `store` as a PAX `.tar.gz` backup archive into `writer`.
+pub fn export_rootfs(
+    store: &Path,
+    writer: impl Write,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(u64, u64, u64),
+) -> Result<ExportReport, Errno> {
+    bug::host_call("export_rootfs", || {
+        let store = Store::open_short(store)?;
+        vfs::export::export_tar_gz(&store, writer, cancel, on_progress)
+    })
+    .unwrap_or(Err(Errno::EIO))
+}
+
+/// Validates an imported backup store before publication, returning its detected distribution or a
+/// structured validation error.
+pub fn validate_backup_store(store: &Path) -> Result<BackupDistro, BackupValidationError> {
+    bug::host_call("validate_backup_store", || {
+        let store = Store::open_short(store).map_err(BackupValidationError::Io)?;
+        vfs::export::validate_imported_store(&store)
+    })
+    .unwrap_or(Err(BackupValidationError::Io(Errno::EIO)))
 }
 
 /// Writes the inode store in host directory `store` (along with the whole host filesystem it is on)
@@ -149,7 +205,8 @@ pub fn write_file_in(
 
 /// Reads a regular file on an already-open [`Store`] (from [`with_store`]). See [`vfs::read_file`].
 pub fn read_file_in(store: &Store, path: &str) -> Result<Vec<u8>, Errno> {
-    bug::host_call("read_file", || vfs::read_file(store, path.as_bytes())).unwrap_or(Err(Errno::EIO))
+    bug::host_call("read_file", || vfs::read_file(store, path.as_bytes()))
+        .unwrap_or(Err(Errno::EIO))
 }
 
 /// Writes a file in the inode store (for the host to prepare configuration files, such as

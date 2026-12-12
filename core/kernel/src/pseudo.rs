@@ -12,15 +12,17 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-use appine_engine::PAGE_SIZE;
+use appine_engine::{PAGE_SIZE, prot};
 
 use crate::cell::RefCell;
-use crate::cred::{Cred, cap};
+use crate::cred::{Cred, UserNs, cap};
 use crate::errno::Errno;
 use crate::fd::{FileKind, OpenFile, oflags};
 use crate::ipc;
-use crate::kernel::{INIT, Kernel, Tid};
+use crate::kernel::{Cx, INIT, Kernel, Tid};
 use crate::mm::Region;
 use crate::net::{AF_INET, AF_INET6, Table};
 use crate::pidns::PidNs;
@@ -29,6 +31,7 @@ use crate::signal::SigAction;
 use crate::syscall::SocketRef;
 use crate::task::Task;
 use crate::tty::{PTS_MAJOR, Tty};
+use crate::uaccess::UserSlice;
 use crate::vfs::dev::{LOOP_MAJOR, rdev, split_rdev};
 use crate::vfs::store::{DirEntry, Ino, Stat, Store, mode};
 use crate::vfs::{Fs, MountId, Node, Pseudo, ROOT_DEV, Vfs};
@@ -301,14 +304,19 @@ const SYS_GPU: &[&[u8]] = &[
     b"dev/char/226:128/device/uevent",
 ];
 
+pub(crate) const MEMFD_NOEXEC: &[u8] = b"sys/vm/memfd_noexec";
+
 /// The fixed directories and files under `/proc/sys` and `/proc/sysvipc` (paths relative to
 /// `/proc`, directories ending in `/`). Those under `sys/net` follow the reader's network namespace
 /// (as on Linux), and the directories under `ipv4/conf` and `ipv6/conf` are
 /// [`PseudoNode::NetConf`].
-const STATIC: [&[u8]; 133] = [
+const STATIC: [&[u8]; 137] = [
     b"sys/",
     b"sys/debug/",
     b"sys/debug/exception-trace",
+    b"sys/dev/",
+    b"sys/dev/tty/",
+    b"sys/dev/tty/legacy_tiocsti",
     b"sys/fs/",
     b"sys/fs/aio-max-nr",
     b"sys/fs/aio-nr",
@@ -427,6 +435,7 @@ const STATIC: [&[u8]; 133] = [
     b"sys/vm/dirty_writeback_centisecs",
     b"sys/vm/drop_caches",
     b"sys/vm/max_map_count",
+    MEMFD_NOEXEC,
     b"sys/vm/mmap_min_addr",
     b"sys/vm/mmap_rnd_bits",
     b"sys/vm/mmap_rnd_compat_bits",
@@ -589,7 +598,7 @@ const ROOT_PART_START: u64 = 2048;
 /// each interface a [`PseudoNode::SysNet`]; overlayfs's module parameters (containerd adds
 /// `index=off` when `index` exists, BuildKit `redirect_dir=off` when `redirect_dir` does); and
 /// the root filesystem backing block device `sda` (`8:0`) with partition `sda1` (`8:1`).
-const SYS_STATIC: [&[u8]; 49] = [
+const SYS_STATIC: [&[u8]; 53] = [
     b"block/",
     b"block/sda/",
     b"block/sda/dev",
@@ -628,6 +637,10 @@ const SYS_STATIC: [&[u8]; 49] = [
     b"devices/system/cpu/present",
     b"fs/",
     b"fs/cgroup/",
+    b"kernel/",
+    b"kernel/sched_ext/",
+    b"kernel/sched_ext/enable_seq",
+    b"kernel/sched_ext/state",
     b"module/",
     b"module/overlay/",
     b"module/overlay/parameters/",
@@ -1199,14 +1212,6 @@ impl<'a> View<'a> {
             .unwrap_or_else(|| self.k.init_ns.net.clone())
     }
 
-    /// The interface with index `index` in sysfs mount `mnt`'s network namespace (the host's or
-    /// lo, and virtual devices).
-    fn interface(&self, mnt: MountId, index: u32) -> Option<appine_hal::net::Interface> {
-        crate::netdev::interfaces(&self.sys_net_ns(mnt))
-            .into_iter()
-            .find(|i| i.index == index)
-    }
-
     /// Whether the interface with index `index` in sysfs mount `mnt`'s network namespace is a
     /// bridge, and whether it is a bridge port.
     fn bridge_roles(&self, mnt: MountId, index: u32) -> (bool, bool) {
@@ -1222,9 +1227,7 @@ impl<'a> View<'a> {
     /// removed).
     fn conf_dir_exists_in(net: &crate::nsproxy::NetNs, dir: crate::netdev::ConfDir) -> bool {
         match dir {
-            crate::netdev::ConfDir::Dev(i) => crate::netdev::interfaces(net)
-                .into_iter()
-                .any(|iface| iface.index == i),
+            crate::netdev::ConfDir::Dev(i) => crate::netdev::has_interface(net, i),
             _ => true,
         }
     }
@@ -1384,10 +1387,8 @@ impl Pseudo for View<'_> {
                 .map_or_else(|| ino.to_string().into_bytes(), |(n, _)| n.to_vec()),
             SysCpu(n, b"") => format!("cpu{n}").into_bytes(),
             SysCpu(_, path) => tree_name(path).to_vec(),
-            SysNet(n, b"") => self
-                .interface(mnt, *n)
-                .map_or_else(|| n.to_string(), |i| i.name)
-                .into_bytes(),
+            SysNet(n, b"") => crate::netdev::interface_name_by_index(&self.sys_net_ns(mnt), *n)
+                .unwrap_or_else(|| n.to_string().into_bytes()),
             NetConf(_, dir, b"", net) => {
                 crate::netdev::conf_dir_name(&net.0, *dir).unwrap_or_else(|| b"?".to_vec())
             }
@@ -1397,10 +1398,8 @@ impl Pseudo for View<'_> {
             SysBlock(n, b"") => format!("loop{n}").into_bytes(),
             SysDevBlock(major, minor) => format!("{major}:{minor}").into_bytes(),
             SysBlock(_, path) => tree_name(path).to_vec(),
-            SysBrif(_, p) => self
-                .interface(mnt, *p)
-                .map_or_else(|| p.to_string(), |i| i.name)
-                .into_bytes(),
+            SysBrif(_, p) => crate::netdev::interface_name_by_index(&self.sys_net_ns(mnt), *p)
+                .unwrap_or_else(|| p.to_string().into_bytes()),
             Cgroup(crate::cgroup::ROOT, b"", 0) => b"cgroup".to_vec(),
             Cgroup(id, b"", 0) => self
                 .k
@@ -1480,10 +1479,8 @@ impl Pseudo for View<'_> {
             },
             Static(path) if *path == NET_CONF4 || *path == NET_CONF6 => {
                 let net = self.ns().net;
-                crate::netdev::conf_dirs(&net)
-                    .into_iter()
-                    .find(|(n, _)| n == name)
-                    .map(|(_, d)| NetConf(*path == NET_CONF6, d, b"", PinnedNet(net)))
+                crate::netdev::conf_dir_by_name(&net, name)
+                    .map(|d| NetConf(*path == NET_CONF6, d, b"", PinnedNet(net)))
             }
             Static(path) => tree_lookup(&STATIC, path, name)
                 .map(|p| self.static_node(p))
@@ -1517,10 +1514,8 @@ impl Pseudo for View<'_> {
                 .map(Sys)
                 .or_else(|| {
                     if *path == SYS_NET_DIR {
-                        return crate::netdev::interfaces(&self.sys_net_ns(mnt))
-                            .into_iter()
-                            .find(|i| i.name.as_bytes() == name)
-                            .map(|i| SysNet(i.index, b""));
+                        return crate::netdev::interface_index_by_name(&self.sys_net_ns(mnt), name)
+                            .map(|idx| SysNet(idx, b""));
                     }
                     if *path == SYS_BLOCK_DIR {
                         let n = name.strip_prefix(b"loop").and_then(parse_num)?;
@@ -1570,7 +1565,7 @@ impl Pseudo for View<'_> {
                 .filter(|p| self.k.loops.sysfs_exists(*n, p))
                 .map(|p| SysBlock(*n, p)),
             SysNet(n, path) => tree_lookup(&NET_FILES, path, name)
-                .filter(|_| self.interface(mnt, *n).is_some())
+                .filter(|_| crate::netdev::has_interface(&self.sys_net_ns(mnt), *n))
                 .or_else(|| {
                     let (bridge, port) = self.bridge_roles(mnt, *n);
                     tree_lookup(&BRIDGE_FILES, path, name)
@@ -1772,8 +1767,9 @@ impl Pseudo for View<'_> {
                 Ok(self.name(mnt, &NsFile(*k, id)))
             }
             SysBrif(_, p) => {
-                let i = self.interface(mnt, *p).ok_or(Errno::ENOENT)?;
-                Ok(format!("../../{}/brport", i.name).into_bytes())
+                let name = crate::netdev::interface_name_by_index(&self.sys_net_ns(mnt), *p)
+                    .ok_or(Errno::ENOENT)?;
+                Ok([b"../../".as_slice(), &name, b"/brport"].concat())
             }
             SysDevBlock(major, minor) => {
                 if *major == LOOP_MAJOR {
@@ -2117,6 +2113,7 @@ pub(crate) fn describe(f: &OpenFile) -> Vec<u8> {
         FileKind::Inotify(_) => b"anon_inode:inotify".to_vec(),
         FileKind::Pidfd(_) => b"anon_inode:[pidfd]".to_vec(),
         FileKind::SeccompNotify(_) => b"anon_inode:seccomp notify".to_vec(),
+        FileKind::FsContext(_) => b"anon_inode:[fscontext]".to_vec(),
         FileKind::Bpf(_) => b"anon_inode:bpf-prog".to_vec(),
         FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
         FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
@@ -2223,23 +2220,15 @@ pub(crate) fn stat(ps: &View<'_>, node: &PseudoNode) -> Result<Stat, Errno> {
     let times = match node {
         PseudoNode::Pts(fs, n) => pty(ps.k, *fs, *n).map(|t| {
             let t = t.borrow();
-            (t.atime_ns, t.mtime_ns, t.ctime_ns)
+            (t.atime_ns, t.mtime_ns(), t.ctime_ns)
         }),
         _ => None,
     };
     let (atime_ns, mtime_ns, ctime_ns) = times.unwrap_or((now, now, now));
-    // net.* sysctls belong to root of the user namespace owning the pinned network namespace,
-    // when it maps one (net_ctl_set_ownership)
-    let (uid, gid) = if let Some(owner) = pinned_net(node)
-        .map(|n| n.0.owner.clone())
-        .or_else(|| is_net_sysctl(node).then(|| ps.ns().net.owner.clone()))
-    {
-        (
-            owner.uid_map.borrow().down(0).unwrap_or(0),
-            owner.gid_map.borrow().down(0).unwrap_or(0),
-        )
-    } else {
-        owner_of(ps.k, node)
+    let (uid, gid) = match sysctl_kind(node) {
+        Some(SysctlKind::Net(Some(owner)) | SysctlKind::Ipc(owner)) => ns_root_owner(owner),
+        Some(SysctlKind::Net(None)) => ns_root_owner(&ps.ns().net.owner),
+        _ => owner_of(ps.k, node),
     };
     // As in Linux's proc_task_getattr, the task directory's link count adds the number of
     // threads: Chromium's sandbox uses it to tell whether it is single-threaded, and the zygote
@@ -2292,37 +2281,66 @@ pub(crate) fn fs_of(node: &PseudoNode) -> Fs {
     }
 }
 
-/// For a node under `/proc/sys`, whether it is a `net.*` one; `None` for the rest of procfs.
-/// Opening one follows `proc_sys_permission`'s rules.
-pub(crate) fn sysctl_kind(node: &PseudoNode) -> Option<bool> {
+pub(crate) enum SysctlKind<'a> {
+    Generic,
+    UserLimit,
+    Net(Option<&'a UserNs>),
+    Ipc(&'a UserNs),
+}
+
+fn ns_root_owner(owner: &UserNs) -> (u32, u32) {
+    (
+        owner.uid_map.borrow().down(0).unwrap_or(0),
+        owner.gid_map.borrow().down(0).unwrap_or(0),
+    )
+}
+
+/// The sysctl permission table and, for namespace-scoped leaves, its owner at lookup.
+pub(crate) fn sysctl_kind(node: &PseudoNode) -> Option<SysctlKind<'_>> {
+    use PseudoNode::*;
     match node {
-        PseudoNode::Static(p) if p.starts_with(b"sys/") => Some(is_net_sysctl(node)),
-        PseudoNode::IpcSysctl(..) | PseudoNode::UtsSysctl(..) | PseudoNode::PidSysctl(..) => {
-            Some(false)
+        NetStatic(_, net) | NetSysctl(_, net) | NetConf(_, _, _, net) => {
+            Some(SysctlKind::Net(Some(&net.0.owner)))
         }
-        PseudoNode::NetStatic(..) | PseudoNode::NetSysctl(..) | PseudoNode::NetConf(..) => {
-            Some(true)
-        }
+        Static(p) if p.starts_with(b"sys/net/") => Some(SysctlKind::Net(None)),
+        Static(p) if p.starts_with(b"sys/user/max_") => Some(SysctlKind::UserLimit),
+        Static(p) if p.starts_with(b"sys/") => Some(SysctlKind::Generic),
+        IpcSysctl(_, ipc) => Some(SysctlKind::Ipc(&ipc.0.owner)),
+        UtsSysctl(..) | PidSysctl(..) => Some(SysctlKind::Generic),
         _ => None,
     }
 }
 
-/// The pinned network namespace of a `net.*` sysctl node, if any.
-fn pinned_net(node: &PseudoNode) -> Option<&PinnedNet> {
-    match node {
-        PseudoNode::NetStatic(_, net)
-        | PseudoNode::NetSysctl(_, net)
-        | PseudoNode::NetConf(_, _, _, net) => Some(net),
-        _ => None,
-    }
-}
-
-/// A `net.*` sysctl (or directory) of a network namespace.
-fn is_net_sysctl(node: &PseudoNode) -> bool {
-    match node {
-        PseudoNode::Static(p) => p.starts_with(b"sys/net/"),
-        PseudoNode::NetStatic(..) | PseudoNode::NetSysctl(..) | PseudoNode::NetConf(..) => true,
-        _ => false,
+impl SysctlKind<'_> {
+    /// Apply proc_sys_permission for opens and access probes using the caller's effective IDs.
+    pub(crate) fn permission(
+        self,
+        cx: &Cx<'_>,
+        cred: &Cred,
+        st: &Stat,
+        mask: u32,
+    ) -> Result<(), Errno> {
+        use crate::cred::{MAY_EXEC, MAY_READ, MAY_WRITE};
+        if st.kind() == mode::S_IFREG && mask & MAY_EXEC != 0 {
+            return Err(Errno::EACCES);
+        }
+        let (uid, gid) = match self {
+            Self::Ipc(_) => (st.uid, st.gid),
+            _ => (0, 0),
+        };
+        let net_admin = matches!(self, Self::Net(owner)
+            if cred.ns_capable(owner.unwrap_or(&cx.task.ns.borrow().net.owner), cap::NET_ADMIN));
+        let bits = match self {
+            Self::UserLimit if cred.capable_here(cap::SYS_RESOURCE) => MAY_READ | MAY_WRITE,
+            Self::UserLimit => MAY_READ,
+            _ if cred.euid == uid || net_admin => st.mode >> 6,
+            _ if cred.egid == gid || cred.groups.binary_search(&gid).is_ok() => st.mode >> 3,
+            _ => st.mode,
+        };
+        if mask & !bits != 0 {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
     }
 }
 
@@ -2666,7 +2684,8 @@ pub(crate) fn writable(node: &PseudoNode) -> bool {
             | PseudoNode::Entry(_, _, Entry::Mem)
             | PseudoNode::Entry(_, _, Entry::UidMap | Entry::GidMap | Entry::Setgroups)
             | PseudoNode::Static(
-                b"sys/kernel/pid_max"
+                b"sys/dev/tty/legacy_tiocsti"
+                    | b"sys/kernel/pid_max"
                     | b"sys/kernel/threads-max"
                     | b"sys/kernel/core_pattern"
                     | b"sys/kernel/seccomp/actions_logged"
@@ -2687,6 +2706,7 @@ pub(crate) fn writable(node: &PseudoNode) -> bool {
                     | b"sys/fs/inotify/max_user_instances"
                     | b"sys/fs/inotify/max_user_watches"
                     | b"sys/vm/max_map_count"
+                    | MEMFD_NOEXEC
                     | b"sys/vm/mmap_min_addr"
                     | b"sys/kernel/tainted"
                     | b"sys/kernel/modprobe"
@@ -2878,7 +2898,7 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             }
             self::Global::Loadavg => crate::loadavg::proc_loadavg(ps.k, ps.last_pid()),
             self::Global::Version => {
-                "Linux version 6.1.0-appine (appine@localhost) #1 SMP PREEMPT appine\n".to_owned()
+                "Linux version 6.12.0-appine (appine@localhost) #1 SMP PREEMPT appine\n".to_owned()
             }
             self::Global::Filesystems => {
                 "nodev\tsysfs\nnodev\ttmpfs\n\text4\nnodev\tproc\nnodev\tdevpts\nnodev\tcgroup2\nnodev\tmqueue\nnodev\toverlay\nnodev\tfuse\n"
@@ -3041,6 +3061,7 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             // Write-only (reading is EINVAL, `unreadable`)
             b"sys/vm/drop_caches" => String::new(),
             b"sys/kernel/threads-max" => format!("{}\n", ps.k.threads_max),
+            MEMFD_NOEXEC => format!("{}\n", ps.k.pid_ns_of(ps.tgid).memfd_noexec_scope()),
             b"sys/vm/max_map_count" => {
                 format!(
                     "{}\n",
@@ -3056,7 +3077,8 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             b"sys/kernel/ngroups_max" => "65536\n".to_owned(),
             b"sys/kernel/seccomp/actions_avail" => crate::seccomp::actions_avail(),
             b"sys/kernel/seccomp/actions_logged" => crate::seccomp::actions_logged(ps.k),
-            b"sys/kernel/osrelease" => "6.1.0-appine\n".to_owned(),
+            b"sys/dev/tty/legacy_tiocsti" => format!("{}\n", ps.k.legacy_tiocsti as u8),
+            b"sys/kernel/osrelease" => "6.12.0-appine\n".to_owned(),
             b"sys/kernel/ostype" => "Linux\n".to_owned(),
             b"sys/kernel/pid_max" => format!("{}\n", ps.k.pid_max),
             b"sys/kernel/dmesg_restrict" => format!("{}\n", ps.k.dmesg_restrict as u8),
@@ -3276,6 +3298,8 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             // The defaults of 6.1's Kconfig, except redirect_always_follow which is N because
             // Appine does not follow trusted.overlay.redirect (no index, redirects, metacopy,
             // NFS export or xino)
+            b"kernel/sched_ext/state" => "disabled\n".to_owned(),
+            b"kernel/sched_ext/enable_seq" => "0\n".to_owned(),
             b"module/overlay/parameters/redirect_max" => "256\n".to_owned(),
             p if p.starts_with(b"module/overlay/parameters/") => "N\n".to_owned(),
             _ => return Err(Errno::EISDIR),
@@ -3288,7 +3312,7 @@ pub(crate) fn content(ps: &View<'_>, mnt: MountId, node: &PseudoNode) -> Result<
             }
             format!("MAJOR={LOOP_MAJOR}\nMINOR={n}\nDEVNAME=loop{n}\nDEVTYPE=disk\n")
         }
-        SysBlock(n, path) => ps.k.loops.sysfs_read(*n, path).ok_or(Errno::EISDIR)?,
+        SysBlock(n, path) => ps.k.loops.sysfs_read(*n, path)?,
         NetConf(v6, dir, name, net) => crate::netdev::conf_read(&net.0, *v6, *dir, name)?,
         NetSysctl(path, net) => crate::netconf::sysctl_read(&net.0.devs.borrow().conf, path),
         // Removed cgroups / disabled controllers are ENODEV; write-only files are EINVAL
@@ -3848,6 +3872,7 @@ impl Usage {
         put("Private_Dirty:", dirty);
         put("Referenced:", self.rss);
         put("Anonymous:", self.anon);
+        put("KSM:", 0);
         for label in [
             "LazyFree:",
             "AnonHugePages:",
@@ -3931,13 +3956,16 @@ fn vm_flags(r: &Region) -> String {
         (r.may_write, "mw"),
         (r.may_exec, "me"),
         (r.shared, "ms"),
-        (r.name.as_deref() == Some(b"[stack]"), "gd"),
+        (r.growsdown, "gd"),
         (r.locked, "lo"),
         (r.dontfork, "dc"),
-        // Commit-accounted: writable private anonymous mappings
-        (r.file.is_none() && !r.shared && r.prot & 2 != 0, "ac"),
+        (r.accounted, "ac"),
+        (r.noreserve, "nr"),
         (r.wipeonfork, "wf"),
         (r.dontdump, "dd"),
+        (r.mergeable, "mg"),
+        (r.droppable, "dp"),
+        (r.sealed, "sl"),
     ];
     let mut s = String::from("VmFlags: ");
     for (on, name) in flags {
@@ -3960,46 +3988,407 @@ fn map_line(vfs: &Vfs, r: &Region, fuse_paths: &HashSet<*const u8>) -> String {
         if r.prot & 4 != 0 { 'x' } else { '-' },
         if r.shared { 's' } else { 'p' },
     );
-    let fuse_mmap = r
-        .name
-        .as_ref()
-        .is_some_and(|name| fuse_paths.contains(&name.as_ptr()));
-    let (offset, dev, raw_ino) = match r.file {
-        Some((offset, ino)) => (offset, "08:01", ino),
-        None => (0, "00:00", 0),
-    };
-    // Exec labels carry keys for cache pinning and ETXTBSY. Ordinary FUSE mmap labels
-    // already carry the daemon inode, which can have any of its high bits set.
-    let image = crate::vfs::fuse::id_of(raw_ino).filter(|_| r.name.is_some() && !fuse_mmap);
-    let ino = image.map_or(raw_ino, |id| vfs.fuse().get(id).map_or(0, |n| n.attr.ino));
+    let (ino, name) = map_identity(vfs, r, fuse_paths);
+    let (offset, dev) = r.file.map_or((0, "00:00"), |(off, _)| (off, "08:01"));
     let line = format!(
         "{:08x}-{:08x} {perms} {offset:08x} {dev} {ino} ",
         r.start, r.end
     );
-    match &r.name {
+    match name {
         Some(name) => {
-            let name = match r.file {
-                Some((_, ino)) => {
-                    let path = if fuse_mmap || image.is_some() {
-                        name.to_vec()
-                    } else {
-                        mark_deleted(vfs.store(), ino, name.to_vec())
-                    };
-                    let mut escaped = Vec::with_capacity(path.len());
-                    for b in path {
-                        match b {
-                            b'\n' => escaped.extend_from_slice(b"\\012"),
-                            b => escaped.push(b),
-                        }
-                    }
-                    escaped
-                }
-                None => name.to_vec(),
-            };
-            format!("{line:<73}{}\n", String::from_utf8_lossy(&name))
+            let name = String::from_utf8_lossy(&name);
+            if r.file.is_some() && name.contains('\n') {
+                format!("{line:<73}{}\n", name.replace('\n', "\\012"))
+            } else {
+                format!("{line:<73}{name}\n")
+            }
         }
         None => format!("{line}\n"),
     }
+}
+
+/// Inode and raw pathname shared by maps, smaps and PROCMAP_QUERY.
+fn map_identity(vfs: &Vfs, r: &Region, fuse_paths: &HashSet<*const u8>) -> (Ino, Option<Vec<u8>>) {
+    let Some((_, ino)) = r.file else {
+        return (0, r.name.as_deref().map(<[u8]>::to_vec));
+    };
+    let Some(name) = &r.name else {
+        return (ino, None);
+    };
+    // Ordinary FUSE mmap labels already carry the daemon inode, which can have any high bits.
+    // Exec labels instead carry the key used for cache pinning and ETXTBSY.
+    if fuse_paths.contains(&name.as_ptr()) {
+        (ino, Some(name.to_vec()))
+    } else if let Some(id) = crate::vfs::fuse::id_of(ino) {
+        (
+            vfs.fuse().get(id).map_or(0, |n| n.attr.ino),
+            Some(name.to_vec()),
+        )
+    } else {
+        (ino, Some(mark_deleted(vfs.store(), ino, name.to_vec())))
+    }
+}
+
+pub(crate) const PAGEMAP_SCAN: u32 = 0xc060_6610;
+const PM_SCAN_WP_MATCHING: u64 = 1;
+const PM_SCAN_CHECK_WPASYNC: u64 = 2;
+const PAGE_IS_WRITTEN: u64 = 1 << 1;
+const PAGE_IS_FILE: u64 = 1 << 2;
+const PAGE_IS_PRESENT: u64 = 1 << 3;
+const PAGE_IS_SWAPPED: u64 = 1 << 4;
+const PM_SCAN_CATEGORIES: u64 = 0xff;
+
+struct PageScan {
+    flags: u64,
+    vec_len: u64,
+    max_pages: u64,
+    inverted: u64,
+    mask: u64,
+    anyof: u64,
+    return_mask: u64,
+}
+
+impl PageScan {
+    fn walk(
+        &self,
+        mm: &crate::mm::Mm,
+        start: u64,
+        end: u64,
+        out: &mut Vec<[u64; 3]>,
+    ) -> Result<u64, Errno> {
+        let mut found = 0;
+        for (mut addr, stop) in mm.mapped_ranges(start, end) {
+            // No guest mapping is registered with userfaultfd for asynchronous write protection.
+            if self.flags & PM_SCAN_CHECK_WPASYNC != 0 {
+                return Err(Errno::EPERM);
+            }
+            if self.flags & PM_SCAN_WP_MATCHING != 0 || self.vec_len == 0 {
+                continue;
+            }
+            while addr < stop {
+                let pages = ((stop - addr) / PAGE_SIZE).min(512);
+                for entry in mm.pagemap(addr, pages as usize) {
+                    let page = addr;
+                    addr += PAGE_SIZE;
+                    let mut cat = PAGE_IS_WRITTEN;
+                    if entry & (1 << 63) != 0 {
+                        cat |= PAGE_IS_PRESENT;
+                    }
+                    if entry & (1 << 62) != 0 {
+                        cat |= PAGE_IS_SWAPPED;
+                    }
+                    if entry & (1 << 61) != 0 {
+                        cat |= PAGE_IS_FILE;
+                    }
+                    let eff = cat ^ self.inverted;
+                    if eff & self.mask != self.mask || self.anyof != 0 && eff & self.anyof == 0 {
+                        continue;
+                    }
+                    if self.max_pages != 0 && found == self.max_pages {
+                        return Ok(page);
+                    }
+                    found += 1;
+                    let cat = cat & self.return_mask;
+                    if let Some(last) = out.last_mut()
+                        && last[1] == page
+                        && last[2] == cat
+                    {
+                        last[1] = addr;
+                    } else {
+                        if out.len() as u64 == self.vec_len {
+                            return Ok(page);
+                        }
+                        out.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                        out.push([page, addr, cat]);
+                    }
+                }
+            }
+        }
+        Ok(end)
+    }
+    /// Bound both the pagemap samples and the region buffer, even when the caller
+    /// supplies a large sparse vector. Resume at the first unreported matching page.
+    fn copy_regions(
+        &mut self,
+        cx: &mut Cx<'_>,
+        mm: &RefCell<crate::mm::Mm>,
+        range: Range<u64>,
+        mut vec: u64,
+        walk_end: &mut u64,
+    ) -> Result<u64, Errno> {
+        const BATCH: usize = 128;
+        let slots = self.vec_len;
+        let mut written = 0;
+        let mut start = range.start;
+        let mut out = Vec::new();
+        while start < range.end {
+            self.vec_len = (slots - written).min(BATCH as u64);
+            out.clear();
+            *walk_end = self.walk(&mm.borrow(), start, range.end, &mut out)?;
+            // Release the target borrow before faulting in output in the caller's mm.
+            let mut buf = [0; BATCH * 24];
+            let bytes = &mut buf[..out.len() * 24];
+            for (dst, value) in bytes.chunks_exact_mut(8).zip(out.iter().flatten()) {
+                dst.copy_from_slice(&value.to_le_bytes());
+            }
+            if !bytes.is_empty() {
+                // Output may overlap pm_scan_arg. A cold FUSE page must retry only this copy.
+                crate::syscall::retry_user_pages(cx, Errno::EFAULT, |cx| {
+                    cx.write_user(UserSlice::new(vec, bytes.len()), bytes)
+                })?;
+                vec += bytes.len() as u64;
+            }
+            written += out.len() as u64;
+            if *walk_end == range.end || written == slots {
+                break;
+            }
+            if self.max_pages != 0 {
+                self.max_pages -= out.iter().map(|r| (r[1] - r[0]) / PAGE_SIZE).sum::<u64>();
+                if self.max_pages == 0 {
+                    break;
+                }
+            }
+            start = *walk_end;
+        }
+        Ok(written)
+    }
+}
+
+/// Scan the address space captured at open. Only walk_end is an output field.
+pub(crate) fn pagemap_scan(
+    cx: &mut Cx<'_>,
+    mm: Option<Rc<RefCell<crate::mm::Mm>>>,
+    arg: u64,
+) -> Result<u64, Errno> {
+    const TASK_SIZE: u64 = 1 << appine_engine::VA_BITS;
+    let mut raw = [0; 96];
+    cx.read_user(UserSlice::new(arg, raw.len()), &mut raw)?;
+    let word = |offset| u64::from_le_bytes(field(&raw, offset));
+    let start = word(16);
+    let end = word(24);
+    let vec = word(40);
+    let mut scan = PageScan {
+        flags: word(8),
+        vec_len: word(48),
+        max_pages: word(56),
+        inverted: word(64),
+        mask: word(72),
+        anyof: word(80),
+        return_mask: word(88),
+    };
+    if word(0) != 96
+        || scan.flags & !(PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC) != 0
+        || (scan.inverted | scan.mask | scan.anyof | scan.return_mask) & !PM_SCAN_CATEGORIES != 0
+        || !start.is_multiple_of(PAGE_SIZE)
+    {
+        return Err(Errno::EINVAL);
+    }
+    if start > end || end > TASK_SIZE {
+        return Err(Errno::EFAULT);
+    }
+    let end = end.next_multiple_of(PAGE_SIZE);
+    if scan.vec_len > 0 && vec == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if vec != 0
+        && scan
+            .vec_len
+            .checked_mul(24)
+            .and_then(|n| vec.checked_add(n))
+            .is_none_or(|stop| stop > TASK_SIZE)
+    {
+        return Err(Errno::EFAULT);
+    }
+    let mut walk_end = end;
+    let result = mm.map_or(Ok(0), |mm| {
+        scan.copy_regions(cx, &mm, start..end, vec, &mut walk_end)
+    });
+    crate::syscall::retry_user_pages(cx, Errno::EFAULT, |cx| {
+        cx.write_user(UserSlice::new(arg + 32, 8), &walk_end.to_le_bytes())
+    })?;
+    result
+}
+
+pub(crate) const PROCMAP_QUERY: u32 = 0xc068_6611;
+const PROCMAP_SIZE: usize = 104;
+const QUERY_SHARED: u64 = 0x08;
+const QUERY_COVERING_OR_NEXT: u64 = 0x10;
+const QUERY_FILE_BACKED: u64 = 0x20;
+const QUERY_ACCESS: u32 = prot::READ | prot::WRITE | prot::EXEC;
+const QUERY_PERMS: u64 = QUERY_ACCESS as u64 | QUERY_SHARED;
+
+/// Reads a fixed-width field at a known offset in a copied UAPI or ELF header.
+fn field<const N: usize>(header: &[u8], offset: usize) -> [u8; N] {
+    header[offset..offset + N].try_into().unwrap()
+}
+
+/// Query the live VMA containing the requested address or the next matching VMA.
+pub(crate) fn procmap_query(
+    cx: &Cx<'_>,
+    proc: ProcId,
+    tid: Option<Tid>,
+    opener: &Cred,
+    arg: u64,
+) -> Result<u64, Errno> {
+    let mut size = [0; 8];
+    cx.read_user(UserSlice::new(arg, size.len()), &mut size)?;
+    let size = u64::from_le_bytes(size);
+    if !(24..=PAGE_SIZE).contains(&size) {
+        return Err(Errno::EINVAL);
+    }
+    let len = (size as usize).min(PROCMAP_SIZE);
+    let mut raw = [0; PROCMAP_SIZE];
+    cx.read_user(UserSlice::new(arg, len), &mut raw[..len])?;
+    if size as usize > len {
+        let mut tail = vec![0; size as usize - len];
+        let addr = arg.checked_add(len as u64).ok_or(Errno::EFAULT)?;
+        cx.read_user(UserSlice::new(addr, tail.len()), &mut tail)?;
+        if tail.iter().any(|&b| b != 0) {
+            return Err(Errno::E2BIG);
+        }
+    }
+    let flags = u64::from_le_bytes(field(&raw, 8));
+    let addr = u64::from_le_bytes(field(&raw, 16));
+    let name_size = u32::from_le_bytes(field(&raw, 80)) as usize;
+    let id_size = u32::from_le_bytes(field(&raw, 84)) as usize;
+    let name_addr = u64::from_le_bytes(field(&raw, 88));
+    let id_addr = u64::from_le_bytes(field(&raw, 96));
+    if flags & !(QUERY_PERMS | QUERY_COVERING_OR_NEXT | QUERY_FILE_BACKED) != 0
+        || (name_size == 0) != (name_addr == 0)
+        || (id_size == 0) != (id_addr == 0)
+    {
+        return Err(Errno::EINVAL);
+    }
+
+    let vfs = cx.vfs()?;
+    let view = cx.view(&vfs);
+    let task = view.task(proc, tid).ok_or(Errno::ESRCH)?;
+    if !view.may_read_as(proc, tid, opener) {
+        return Err(Errno::EACCES);
+    }
+    let mm = task.res.borrow().mm.clone();
+    let required_perms = flags & QUERY_PERMS;
+    let (r, perms) = mm
+        .borrow()
+        .regions()
+        .into_iter()
+        .filter(|r| r.end > addr)
+        .take_while(|r| flags & QUERY_COVERING_OR_NEXT != 0 || r.start <= addr)
+        .find_map(|r| {
+            let perms = u64::from(r.prot & QUERY_ACCESS) | if r.shared { QUERY_SHARED } else { 0 };
+            let file = r.file.is_some() || (r.shared && r.name.as_deref() != Some(b"[vvar]"));
+            (perms & required_perms == required_perms && (flags & QUERY_FILE_BACKED == 0 || file))
+                .then_some((r, perms))
+        })
+        .ok_or(Errno::ENOENT)?;
+    let (ino, name) = map_identity(&vfs, &r, &crate::vfs::fuse::mapped_paths(&mm.borrow()));
+    let (offset, dev) = r.file.map_or((0, 0), |(off, _)| (off, ROOT_DEV));
+    let (major, minor) = split_rdev(dev);
+    let mut name = name
+        .filter(|n| name_size > 0 && !n.is_empty())
+        .unwrap_or_default();
+    if !name.is_empty() {
+        name.push(0);
+        if name.len() > name_size {
+            return Err(Errno::ENAMETOOLONG);
+        }
+    }
+    let mut id = Vec::new();
+    if id_size != 0 && r.file.is_some_and(|(off, _)| off == 0) {
+        match mapped_build_id(&mut mm.borrow_mut(), &r) {
+            Ok(bytes) => id = bytes,
+            Err(Errno::FUSE_RETRY) => return Err(Errno::FUSE_RETRY),
+            Err(_) => {}
+        }
+    }
+    if id.len() > id_size {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    for (addr, bytes) in [(name_addr, &name), (id_addr, &id)] {
+        if !bytes.is_empty() {
+            cx.write_user(UserSlice::new(addr, bytes.len()), bytes)?;
+        }
+    }
+    for (dst, value) in raw[24..72]
+        .chunks_exact_mut(8)
+        .zip([r.start, r.end, perms, PAGE_SIZE, offset, ino])
+    {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    let words = [major, minor, name.len() as u32, id.len() as u32];
+    for (dst, value) in raw[72..88].chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    cx.write_user(UserSlice::new(arg, len), &raw[..len])?;
+    Ok(0)
+}
+
+/// GNU build ID from the PT_NOTE segments of a mapped little-endian ELF64 file.
+/// Every fetch stays inside this mapping, including headers and notes that straddle pages.
+fn mapped_build_id(mm: &mut crate::mm::Mm, r: &Region) -> Result<Vec<u8>, Errno> {
+    const ELF64_PHDR_SIZE: usize = 56;
+    const MAX_PHDRS: u16 = 256; // Linux lib/buildid.c
+    const PT_NOTE: u32 = 4;
+    const NT_GNU_BUILD_ID: u32 = 3;
+    let len = r.end - r.start;
+    let mut read = |off: u64, out: &mut [u8]| {
+        if off
+            .checked_add(out.len() as u64)
+            .is_none_or(|end| end > len)
+        {
+            return Err(Errno::ENOEXEC);
+        }
+        mm.read_force(r.start + off, out)
+    };
+    let mut elf = [0; 64];
+    read(0, &mut elf)?;
+    if &elf[..6] != b"\x7fELF\x02\x01"
+        || u16::from_le_bytes(field(&elf, 54)) != ELF64_PHDR_SIZE as u16
+    {
+        return Err(Errno::ENOEXEC);
+    }
+    let phoff = u64::from_le_bytes(field(&elf, 32));
+    let phnum = u16::from_le_bytes(field(&elf, 56)).min(MAX_PHDRS);
+    for i in 0..u64::from(phnum) {
+        let mut ph = [0; ELF64_PHDR_SIZE];
+        read(
+            phoff
+                .checked_add(i * ELF64_PHDR_SIZE as u64)
+                .ok_or(Errno::ENOEXEC)?,
+            &mut ph,
+        )?;
+        if u32::from_le_bytes(field(&ph, 0)) != PT_NOTE {
+            continue;
+        }
+        let mut off = u64::from_le_bytes(field(&ph, 8));
+        let Some(end) = off
+            .checked_add(u64::from_le_bytes(field(&ph, 32)))
+            .filter(|&end| end <= len)
+        else {
+            continue;
+        };
+        while end - off >= 16 {
+            let mut note = [0; 16];
+            read(off, &mut note)?;
+            let namesz = u64::from(u32::from_le_bytes(field(&note, 0)));
+            let descsz = u64::from(u32::from_le_bytes(field(&note, 4)));
+            let desc = off + 12 + namesz.next_multiple_of(4);
+            off = desc + descsz.next_multiple_of(4);
+            if off > end {
+                break;
+            }
+            if u32::from_le_bytes(field(&note, 8)) == NT_GNU_BUILD_ID
+                && namesz == 4
+                && &note[12..] == b"GNU\0"
+                && (1..=64).contains(&descsz)
+            {
+                let mut id = vec![0; descsz as usize];
+                read(desc, &mut id)?;
+                return Ok(id);
+            }
+        }
+    }
+    Err(Errno::ENOEXEC)
 }
 
 /// As with Linux's `d_path`, deleted files (still open or mapped) get ` (deleted)` appended to
@@ -4318,17 +4707,16 @@ fn fdinfo(
         // The number in the mount's pid namespace (0 when not visible); NSpid goes on to list the
         // lower levels
         FileKind::Pidfd(p) => {
-            let nr = if p.exited() {
-                -1
-            } else {
-                ns.vnr(p.tgid).unwrap_or(0)
-            };
-            s += &format!("Pid:\t{nr}\nNSpid:\t{nr}");
-            if nr > 0 {
-                let levels = ps.k.pid_ns_of(p.tgid).levels_from(ns.level + 1);
-                for n in levels {
-                    s += &format!("\t{}", n.vnr(p.tgid).unwrap_or(0));
+            if let Some(pid) = p.target_pid(ps.k) {
+                let nr = ns.vnr(pid).unwrap_or(0);
+                s += &format!("Pid:\t{nr}\nNSpid:\t{nr}");
+                if nr > 0 {
+                    for n in ps.k.pid_ns_of(p.tgid).levels_from(ns.level + 1) {
+                        s += &format!("\t{}", n.vnr(pid).unwrap_or(0));
+                    }
                 }
+            } else {
+                s += "Pid:\t-1\nNSpid:\t-1";
             }
             s.push('\n');
         }
@@ -4342,7 +4730,7 @@ fn fdinfo(
 
 // ---- System-wide files ----
 
-/// The names of the HWCAP bits in `/proc/cpuinfo` (Linux 6.1's `hwcap_str`), in bit order.
+/// The names of the HWCAP bits in `/proc/cpuinfo` (Linux 6.12's `hwcap_str`), in bit order.
 const HWCAP_NAMES: [&str; 30] = [
     "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
     "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4",
@@ -4350,7 +4738,7 @@ const HWCAP_NAMES: [&str; 30] = [
 ];
 
 /// Likewise, the names of the HWCAP2 bits, which come after HWCAP's.
-const HWCAP2_NAMES: [&str; 20] = [
+const HWCAP2_NAMES: [&str; 64] = [
     "dcpodp",
     "sve2",
     "sveaes",
@@ -4371,18 +4759,63 @@ const HWCAP2_NAMES: [&str; 20] = [
     "bti",
     "mte",
     "ecv",
+    "afp",
+    "rpres",
+    "mte3",
+    "sme",
+    "smei16i64",
+    "smef64f64",
+    "smei8i32",
+    "smef16f32",
+    "smeb16f32",
+    "smef32f32",
+    "smefa64",
+    "wfxt",
+    "ebf16",
+    "sveebf16",
+    "cssc",
+    "rprfm",
+    "sve2p1",
+    "sme2",
+    "sme2p1",
+    "smei16i32",
+    "smebi32i32",
+    "smeb16b16",
+    "smef16f16",
+    "mops",
+    "hbc",
+    "sveb16b16",
+    "lrcpc3",
+    "lse128",
+    "fpmr",
+    "lut",
+    "faminmax",
+    "f8cvt",
+    "f8fma",
+    "f8dp4",
+    "f8dp2",
+    "f8e4m3",
+    "f8e5m2",
+    "smelutv2",
+    "smef8f16",
+    "smef8f32",
+    "smesf8fma",
+    "smesf8dp4",
+    "smesf8dp2",
+    "poe",
 ];
 
+fn named_hwcaps(names: &'static [&'static str], caps: u64) -> impl Iterator<Item = &'static str> {
+    names
+        .iter()
+        .enumerate()
+        .filter(move |(i, _)| caps & (1u64 << i) != 0)
+        .map(|(_, name)| *name)
+}
+
 fn cpuinfo() -> String {
-    let named = |names: &'static [&'static str], caps: u64| {
-        names
-            .iter()
-            .enumerate()
-            .filter(move |(i, _)| caps & (1 << i) != 0)
-            .map(|(_, n)| *n)
-    };
-    let features: Vec<&str> = named(&HWCAP_NAMES, appine_engine::guest_hwcap())
-        .chain(named(&HWCAP2_NAMES, appine_engine::guest_hwcap2()))
+    let features: Vec<&str> = named_hwcaps(&HWCAP_NAMES, appine_engine::guest_hwcap())
+        .chain(named_hwcaps(&HWCAP2_NAMES, appine_engine::guest_hwcap2()))
         .collect();
     let midr = appine_engine::guest_midr();
     let mut s = String::new();
@@ -4415,12 +4848,15 @@ fn meminfo() -> String {
         ("Inactive", m.inactive),
         ("SwapTotal", m.swap_total),
         ("SwapFree", m.swap_free),
+        ("Zswap", 0),
+        ("Zswapped", 0),
         ("Dirty", m.dirty),
         ("AnonPages", m.anon_pages),
         ("Mapped", m.mapped),
         ("Shmem", m.shmem),
         ("Slab", m.slab),
         ("SReclaimable", m.sreclaimable),
+        ("SecPageTables", 0),
     ] {
         writeln!(s, "{:<16}{:>8} kB", format!("{name}:"), bytes / 1024).unwrap();
     }
@@ -4956,11 +5392,46 @@ fn cpu_mask_for(bits: usize, cpus: &[usize]) -> String {
     s
 }
 
+/// Cached per-(guest CPU, [`HOST_CPU_FILES`] index) host sysfs readability:
+/// `0` = unprobed, `1` = absent or unreadable, `2` = present and readable.
+static HOST_CPU_PRESENT: OnceLock<Box<[[AtomicU8; HOST_CPU_FILES.len()]]>> = OnceLock::new();
+
 /// Whether the host CPU corresponding to `n` has `path` from [`HOST_CPU_FILES`] (relative to
 /// `cpu<n>`, directories ending in `/`).
 fn host_cpu_has(n: u32, path: &[u8]) -> bool {
-    let rel = String::from_utf8_lossy(path.strip_suffix(b"/").unwrap_or(path)).into_owned();
-    host_cpu(n).is_some_and(|h| appine_hal::cpu_sysfs(h, &rel).is_some())
+    const UNKNOWN: u8 = 0;
+    const ABSENT: u8 = 1;
+    const PRESENT: u8 = 2;
+
+    let Some(h) = host_cpu(n) else {
+        return false;
+    };
+    let table = HOST_CPU_PRESENT.get_or_init(|| {
+        debug_assert!(HOST_CPU_FILES.windows(2).all(|w| w[0] < w[1]));
+        (0..appine_hal::host_cpus().len())
+            .map(|_| std::array::from_fn(|_| AtomicU8::new(UNKNOWN)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let probe = || {
+        let rel = String::from_utf8_lossy(path.strip_suffix(b"/").unwrap_or(path));
+        appine_hal::cpu_sysfs_readable(h, &rel)
+    };
+    let Some(row) = table.get(n as usize) else {
+        return probe();
+    };
+    let Ok(idx) = HOST_CPU_FILES.binary_search(&path) else {
+        return probe();
+    };
+    match row[idx].load(Ordering::Relaxed) {
+        PRESENT => true,
+        ABSENT => false,
+        _ => {
+            let present = probe();
+            row[idx].store(if present { PRESENT } else { ABSENT }, Ordering::Relaxed);
+            present
+        }
+    }
 }
 
 /// The host CPU corresponding to guest CPU `n`.
@@ -4971,7 +5442,7 @@ fn host_cpu(n: u32) -> Option<usize> {
 // ---- Writing ----
 
 #[derive(Clone, Copy)]
-enum SysctlWrite {
+enum SysctlWrite<'a> {
     // Signed ints, unsigned longs and strings (proc_dostring): update at 0, advance pos.
     Advance,
     // Linux 6.1's proc_douintvec and proc_dou8vec leave a successful initial write at zero.
@@ -4979,11 +5450,11 @@ enum SysctlWrite {
     // addrconf returns one byte for a forwarding or linkdown fixup and restores the position.
     Ipv6Fixup,
     // Linux 6.1's proc_do_large_bitmap replaces at 0, ORs at nonzero offsets, and advances pos.
-    Bitmap,
+    Bitmap(&'a PinnedNet),
 }
 
 /// Position rule of a writable `/proc/sys` sysctl. Ordinary procfs and cgroup files return None.
-fn sysctl_write(node: &PseudoNode) -> Option<SysctlWrite> {
+fn sysctl_write(node: &PseudoNode) -> Option<SysctlWrite<'_>> {
     use SysctlWrite::*;
     if !writable(node) {
         return None;
@@ -5012,8 +5483,8 @@ fn sysctl_write(node: &PseudoNode) -> Option<SysctlWrite> {
             _,
         ) => Unsigned,
         PseudoNode::NetConf(..) => Advance,
+        PseudoNode::NetSysctl(crate::netconf::RESERVED_PORTS, net) => Bitmap(net),
         PseudoNode::NetSysctl(path, _) => match path.split_once('/')? {
-            ("ipv4", "ip_local_reserved_ports") => Bitmap,
             (
                 "ipv4",
                 "tcp_congestion_control"
@@ -5084,7 +5555,7 @@ pub(crate) fn is_sysctl_write(node: &PseudoNode) -> bool {
 
 /// Writes a synthetic file: cgroup files go to [`crate::cgroup::write`], the id maps,
 /// `setgroups` and `timens_offsets` to their own writers, and the other writable files check the
-/// value and record it (namespaced sysctls in the pinned lookup namespace); some recorded values
+/// value and record it in the namespace selected by the handler; some recorded values
 /// have no effect. `cred`, `ns` and `pid_ns` are the writer's, `opener` the credentials the file
 /// was opened with. Returns the bytes consumed and the resulting position.
 pub(crate) fn write(
@@ -5098,6 +5569,20 @@ pub(crate) fn write(
     // Opened for writing by root although not writable ([`unwritable_error`])
     if !writable(node) && !matches!(node, PseudoNode::Cgroup(..)) {
         return Err(unwritable_error(node).unwrap_or(Errno::EINVAL));
+    }
+    if matches!(node, PseudoNode::Static(MEMFD_NOEXEC)) {
+        // proc_sys_call_handler rechecks the current credentials, even for a passed fd.
+        if cred.euid != 0 || !cred.ns_capable(&pid_ns.owner, cap::SYS_ADMIN) {
+            return Err(Errno::EPERM);
+        }
+        let (scope, written) = if pos == 0 && !data.is_empty() {
+            memfd_scope_input(data)?
+        } else {
+            // The Linux handler stores the effective scope even when the parser skips the input.
+            (pid_ns.memfd_noexec_scope(), count)
+        };
+        pid_ns.set_memfd_noexec_scope(scope)?;
+        return Ok((written, pos + written as u64));
     }
     let required = match node {
         PseudoNode::Static(b"sys/vm/mmap_min_addr") => Some(cap::SYS_RAWIO),
@@ -5113,12 +5598,16 @@ pub(crate) fn write(
         return Err(Errno::EPERM);
     }
     let sysctl = sysctl_write(node);
-    let apply = match sysctl {
-        None => true,
-        Some(SysctlWrite::Bitmap) => !data.is_empty(),
-        Some(_) => pos == 0 && !data.is_empty(),
-    };
-    if apply {
+    if let Some(SysctlWrite::Bitmap(net)) = sysctl {
+        let written = crate::netconf::write_reserved_ports(
+            &mut net.0.devs.borrow_mut().conf,
+            data,
+            pos,
+            count,
+        )?;
+        return Ok((written, pos + written as u64));
+    }
+    if sysctl.is_none() || (pos == 0 && !data.is_empty()) {
         write_value(k, (tid, cred, opener), (ns, pid_ns), node, data, pos)?;
     }
     // Linux 6.1 position/count rules: sysctls advance (except Unsigned at 0 and Ipv6Fixup);
@@ -5137,6 +5626,36 @@ pub(crate) fn write(
         (None, _) => (count, pos),
     };
     Ok(result)
+}
+
+/// proc_dointvec_minmax on one integer consumes its first base-zero token and following spaces.
+fn memfd_scope_input(data: &[u8]) -> Result<(u8, usize), Errno> {
+    // Linux isspace also accepts the Latin-1 nonbreaking space when skipping padding.
+    let whitespace = |c: &u8| matches!(c, b'\t'..=b'\r' | b' ' | 0xa0);
+    let start = data
+        .iter()
+        .position(|c| !whitespace(c))
+        .ok_or(Errno::EINVAL)?;
+    let rest = &data[start..];
+    let end = rest.iter().position(whitespace).unwrap_or(rest.len());
+    // proc_get_long reserves a byte for the terminator and rejects tokens of 21 or more bytes.
+    if end >= 21
+        || rest
+            .get(end)
+            .is_some_and(|c| !matches!(c, b' ' | b'\t' | b'\n'))
+    {
+        return Err(Errno::EINVAL);
+    }
+    let token = std::str::from_utf8(&rest[..end]).map_err(|_| Errno::EINVAL)?;
+    if token.starts_with('+') {
+        return Err(Errno::EINVAL);
+    }
+    let value = kstrto(token, true)
+        .ok()
+        .and_then(|v| u8::try_from(v).ok())
+        .ok_or(Errno::EINVAL)?;
+    let spaces = rest[end..].iter().take_while(|c| whitespace(c)).count();
+    Ok((value, start + end + spaces))
 }
 
 fn write_value(
@@ -5173,17 +5692,17 @@ fn write_value(
         PseudoNode::Entry(proc, None, Entry::TimensOffsets) => {
             return write_timens_offsets(k, opener, *proc, data, pos);
         }
+        PseudoNode::Static(b"sys/dev/tty/legacy_tiocsti") => {
+            let value =
+                i32::try_from(crate::netconf::parse_int(data)?).map_err(|_| Errno::EINVAL)?;
+            k.legacy_tiocsti = value != 0;
+            return Ok(());
+        }
         // Network namespace sysctls: the pinned lookup namespace (crate::netconf)
         PseudoNode::NetConf(v6, dir, name, net) => {
             return crate::netdev::conf_write(&net.0, *v6, *dir, name, data);
         }
         PseudoNode::NetSysctl(path, net) => {
-            if *path == "ipv4/ip_local_reserved_ports" && pos != 0 {
-                let mut devs = net.0.devs.borrow_mut();
-                let current = crate::netconf::sysctl_read(&devs.conf, path);
-                let merged = merge_port_bitmap(&current, data)?;
-                return crate::netconf::sysctl_write(&mut devs.conf, path, merged.as_bytes());
-            }
             return crate::netconf::sysctl_write(&mut net.0.devs.borrow_mut().conf, path, data);
         }
         PseudoNode::NetStatic(b"sys/net/ipv4/ip_forward", net) => {
@@ -5231,15 +5750,8 @@ fn write_value(
             {
                 return k.ipc_mut(ipc.0.id).tunables.write(name, data);
             }
-            if let Some(name) = path.strip_prefix(b"sys/fs/mqueue/")
-                && let Some(slot) = k.ipc_mut(ipc.0.id).mq_limits.slot(name)
-            {
-                *slot = std::str::from_utf8(data)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                    .filter(|&v: &u64| v > 0)
-                    .ok_or(Errno::EINVAL)?;
-                return Ok(());
+            if let Some(name) = path.strip_prefix(b"sys/fs/mqueue/") {
+                return k.ipc_mut(ipc.0.id).mq_limits.set(name, data);
             }
             return Err(Errno::EINVAL);
         }
@@ -5446,7 +5958,7 @@ fn write_value(
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
                 .ok_or(Errno::EINVAL)?;
-            k.tainted |= v & ((1 << 19) - 1);
+            k.tainted |= v & ((1 << crate::signal::TAINT_FLAGS_COUNT) - 1);
         }
         // proc_dostring: up to a newline, cut to KMOD_PATH_LEN - 1 bytes
         PseudoNode::Static(b"sys/kernel/modprobe") => {
@@ -5565,6 +6077,7 @@ fn write_comm(
     } else if let Some((ref mut c, _)) = group.borrow_mut().leader_exit {
         *c = comm;
     }
+    k.console_meta_changed();
     Ok(())
 }
 
@@ -5758,63 +6271,6 @@ fn write_timens_offsets(
     Ok(())
 }
 
-/// Merges a nonzero-offset write to `net.ipv4.ip_local_reserved_ports` into the existing port
-/// bitmap (Linux 6.1's `proc_do_large_bitmap`: offset 0 replaces, nonzero offsets OR into the
-/// bitmap) and formats the sorted coalesced range list.
-fn merge_port_bitmap(current: &str, data: &[u8]) -> Result<String, Errno> {
-    let mut bits = vec![0u64; 1024]; // 65536 ports
-    let parse_into = |text: &str, bits: &mut [u64]| -> Result<(), Errno> {
-        let text = text.trim_end_matches(['\n', '\0']).trim();
-        for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let (lo, hi) = match part.split_once('-') {
-                Some((a, b)) => {
-                    let lo: u16 = a.trim().parse().map_err(|_| Errno::EINVAL)?;
-                    let hi: u16 = b.trim().parse().map_err(|_| Errno::EINVAL)?;
-                    if lo > hi {
-                        return Err(Errno::EINVAL);
-                    }
-                    (lo, hi)
-                }
-                None => {
-                    let p: u16 = part.parse().map_err(|_| Errno::EINVAL)?;
-                    (p, p)
-                }
-            };
-            for p in usize::from(lo)..=usize::from(hi) {
-                bits[p / 64] |= 1u64 << (p % 64);
-            }
-        }
-        Ok(())
-    };
-    let incoming = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
-    parse_into(current, &mut bits)?;
-    parse_into(incoming, &mut bits)?;
-    let has = |p: usize| bits[p / 64] & (1u64 << (p % 64)) != 0;
-    let mut ranges = Vec::new();
-    let mut p = 0;
-    while p < 65536 {
-        if bits[p / 64] == 0 {
-            p += 64 - (p % 64);
-            continue;
-        }
-        if !has(p) {
-            p += 1;
-            continue;
-        }
-        let start = p;
-        while p + 1 < 65536 && has(p + 1) {
-            p += 1;
-        }
-        ranges.push(if start == p {
-            start.to_string()
-        } else {
-            format!("{start}-{p}")
-        });
-        p += 1;
-    }
-    Ok(ranges.join(","))
-}
-
 /// The buffer of `/proc/<pid>/oom_score_adj`: as with Linux's `PROC_NUMBUF`, only the first 12
 /// bytes up to a NUL are looked at (values runc writes end in a NUL), with whitespace stripped
 /// from both ends (`strstrip`).
@@ -5881,8 +6337,8 @@ pub(crate) fn pid_exists_in(k: &Kernel, proc: ProcId, tid: Option<Tid>) -> bool 
 
 /// Whether `node` refers to a process or thread that has been reaped (or exited, for a non-leader
 /// thread), or to a cgroup file whose cgroup was removed or whose controller was disabled: reads
-/// at offset 0 of an already-open file must fail with `ESRCH`/`ENODEV` instead of returning a
-/// cached open-time snapshot.
+/// at offset 0 of an already-open file must fail with `ESRCH`/`ENODEV`/`ENOENT` instead of
+/// returning a cached open-time snapshot.
 pub(crate) fn gone(k: &Kernel, node: &PseudoNode) -> bool {
     match node {
         PseudoNode::Pid(proc, tid)
@@ -5896,6 +6352,9 @@ pub(crate) fn gone(k: &Kernel, node: &PseudoNode) -> bool {
             .cgroups
             .files(*id)
             .any(|entry| entry == (*name, *generation)),
+        PseudoNode::SysBlock(n, path) if !path.is_empty() && !path.ends_with(b"/") => {
+            !k.loops.sysfs_exists(*n, path)
+        }
         _ => false,
     }
 }
@@ -6109,6 +6568,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cpuinfo_hwcap2_bit_names() {
+        let expected = "dcpodp sve2 sveaes svepmull svebitperm svesha3 svesm4 flagm2 \
+                        frint svei8mm svef32mm svef64mm svebf16 i8mm bf16 dgh \
+                        rng bti mte ecv afp rpres mte3 sme \
+                        smei16i64 smef64f64 smei8i32 smef16f32 smeb16f32 smef32f32 smefa64 wfxt \
+                        ebf16 sveebf16 cssc rprfm sve2p1 sme2 sme2p1 smei16i32 \
+                        smebi32i32 smeb16b16 smef16f16 mops hbc sveb16b16 lrcpc3 lse128 \
+                        fpmr lut faminmax f8cvt f8fma f8dp4 f8dp2 f8e4m3 \
+                        f8e5m2 smelutv2 smef8f16 smef8f32 smesf8fma smesf8dp4 smesf8dp2 poe";
+        assert_eq!(HWCAP2_NAMES.len(), 64);
+        assert_eq!(HWCAP2_NAMES.iter().collect::<HashSet<_>>().len(), 64);
+        assert_eq!(HWCAP2_NAMES.join(" "), expected);
+        for (bit, name) in expected.split_whitespace().enumerate() {
+            assert!(named_hwcaps(&HWCAP2_NAMES, 1u64 << bit).eq([name]));
+        }
+    }
+
+    #[test]
+    fn memfd_sysctl_numeric_handler() {
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        let ns = k.init_ns.clone();
+        let pid = PidNs::init();
+        let cred = Cred::root();
+        let node = PseudoNode::Static(MEMFD_NOEXEC);
+        assert!(pollable(&node) && is_sysctl_write(&node));
+        assert!(matches!(sysctl_kind(&node), Some(SysctlKind::Generic)));
+        let mut store = |data: &[u8], pos| {
+            write(
+                &mut k,
+                (1, &cred, &cred),
+                (&ns, &pid),
+                &node,
+                data,
+                (pos, data.len()),
+            )
+        };
+        assert_eq!(pid.memfd_noexec_scope(), 0);
+        assert_eq!(store(b"1\n", 0), Ok((2, 2)));
+        assert_eq!(store(b"2", 2), Ok((1, 3)));
+        assert_eq!(pid.memfd_noexec_scope(), 1);
+        assert_eq!(store(b"\xa00x1", 0), Ok((4, 4)));
+        assert_eq!(store(b" 02 1", 0), Ok((4, 4)));
+        for input in ["2", "1", "0", "-0"] {
+            assert_eq!(
+                store(input.as_bytes(), 0),
+                Ok((input.len(), input.len() as u64))
+            );
+        }
+        for input in ["-1", "3", "99", "abc", "1x", "+1", "  ", "1\r"] {
+            assert_eq!(store(input.as_bytes(), 0), Err(Errno::EINVAL));
+        }
+        assert_eq!(pid.memfd_noexec_scope(), 0);
+    }
+
+    #[test]
     fn string_bitmap_sysctl_and_synthetic_write_positions() {
         let mut k = Kernel::new(crate::process::Tier::Interpreter);
         let cred = Cred::root();
@@ -6131,19 +6645,6 @@ pub(crate) mod tests {
         ] {
             assert!(is_sysctl_write(&node));
         }
-
-        // Bitmap merging helper for nonzero-offset writes to ip_local_reserved_ports.
-        assert_eq!(merge_port_bitmap("1000\n", b"2000\n").unwrap(), "1000,2000");
-        assert_eq!(
-            merge_port_bitmap("1000-1005\n", b"1003-1010,500\n").unwrap(),
-            "500,1000-1010"
-        );
-        assert_eq!(merge_port_bitmap("1000\n", b"\n").unwrap(), "1000");
-        assert_eq!(merge_port_bitmap("1000\n", b"bad\n"), Err(Errno::EINVAL));
-        assert_eq!(
-            merge_port_bitmap("1000\n", b"2000-1000\n"),
-            Err(Errno::EINVAL)
-        );
 
         let sub = k
             .cgroups
@@ -6179,13 +6680,46 @@ pub(crate) mod tests {
         let (n, pos) = do_write(&reserved, b"2000,1001\n", pos).unwrap();
         assert_eq!((n, pos), (10, 15));
         assert_eq!(read_reserved(), "1000-1001,2000\n");
-        // Invalid write at nonzero offset fails with EINVAL and leaves value intact.
-        assert_eq!(do_write(&reserved, b"oops\n", pos), Err(Errno::EINVAL));
-        assert_eq!(read_reserved(), "1000-1001,2000\n");
-        // Offset 0 replaces again.
-        let (n, pos) = do_write(&reserved, b"3000\n", 0).unwrap();
-        assert_eq!((n, pos), (5, 5));
-        assert_eq!(read_reserved(), "3000\n");
+        // Both offsets reject malformed input atomically.
+        for invalid in [
+            "100-50",
+            "1-2-3",
+            "-5",
+            "5-",
+            "-",
+            "65536",
+            "oops",
+            ",1",
+            "1,,2",
+            " 80",
+            "80 ",
+            " ",
+            "1- 2",
+            "+3",
+            "08",
+            "1\0",
+            "000000000000000000001",
+        ] {
+            for offset in [0, pos] {
+                assert_eq!(
+                    do_write(&reserved, invalid.as_bytes(), offset),
+                    Err(Errno::EINVAL),
+                    "{invalid:?} at {offset}"
+                );
+                assert_eq!(read_reserved(), "1000-1001,2000\n");
+            }
+        }
+        do_write(&reserved, b"1002,", pos).unwrap();
+        assert_eq!(read_reserved(), "1000-1002,2000\n");
+        do_write(&reserved, b"1001-1003", pos).unwrap();
+        assert_eq!(read_reserved(), "1000-1003,2000\n");
+        do_write(&reserved, b"\n65535,0x51,0120,79-80,0,\n\n", 0).unwrap();
+        assert_eq!(read_reserved(), "0,79-81,65535\n");
+        do_write(&reserved, b"\n", pos).unwrap();
+        do_write(&reserved, b"", 0).unwrap();
+        assert_eq!(read_reserved(), "0,79-81,65535\n");
+        do_write(&reserved, b"\n", 0).unwrap();
+        assert_eq!(read_reserved(), "\n");
 
         // Cgroup2 file write advances position (kernfs_fop_write_iter) and accepts subsequent writes.
         let (n, pos) = do_write(&cg, b"10\n", 0).unwrap();
@@ -6339,7 +6873,7 @@ pub(crate) mod tests {
         (proc, addr, cpu)
     }
 
-    fn add_thread(
+    pub(crate) fn add_thread(
         k: &mut Kernel,
         tid: Tid,
         group: &Rc<RefCell<ThreadGroup>>,
@@ -6449,7 +6983,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn with_test_mount(name: &[u8], test: impl FnOnce(&Vfs)) {
+    fn with_test_mount(name: &[u8], test: impl FnOnce(&Rc<Vfs>)) {
         let dir = std::env::temp_dir().join(format!(
             "appine-pseudo-mount-{}-{:?}",
             std::process::id(),
@@ -6460,8 +6994,550 @@ pub(crate) mod tests {
             .mkdir(crate::vfs::store::ROOT, name, 0o755, 0, 0)
             .unwrap();
         drop(store);
-        test(&Vfs::open(&dir).unwrap());
+        test(&Rc::new(Vfs::open(&dir).unwrap()));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The query argument and all output buffers live in the caller's writable test mapping.
+    pub(crate) fn with_query_guest(test: impl FnOnce(&mut Cx<'_>, u64, ProcId)) {
+        with_proc_guest(|cx, arg, proc, _| test(cx, arg, proc));
+    }
+
+    fn with_proc_guest(test: impl FnOnce(&mut Cx<'_>, u64, ProcId, &mut appine_engine::Cpu)) {
+        with_test_mount(b"proc", |vfs| {
+            let mut k = Kernel::new(crate::process::Tier::Interpreter);
+            k.vfs = Some(vfs.clone());
+            let (proc, arg, mut cpu) = add_task(&mut k, 20, 1000, true, b"");
+            let shared = std::sync::Arc::new(crate::kernel::Shared::new(k));
+            let k = shared.lock();
+            let task = k.tasks[&proc.pid].clone();
+            let mut state = task.state.borrow_mut();
+            test(
+                &mut Cx::new(&shared, k, &task, &mut state),
+                arg,
+                proc,
+                &mut cpu,
+            );
+        });
+    }
+
+    #[test]
+    fn faccessat_sysctl_table_permissions() {
+        use crate::cred::{IdMap, MAY_EXEC, MAY_READ, MAY_WRITE};
+        with_proc_guest(|cx, addr, _, cpu| {
+            let mut probe =
+                |cx: &mut Cx<'_>, path: &str, mask: u32, effective: bool, allowed: bool| {
+                    let path = std::ffi::CString::new(path).unwrap();
+                    let bytes = path.as_bytes_with_nul();
+                    cx.write_user(UserSlice::new(addr, bytes.len()), bytes)
+                        .unwrap();
+                    cpu.state_mut().x[..4].copy_from_slice(&[
+                        (-100i64) as u64,
+                        addr,
+                        u64::from(mask),
+                        if effective { 0x200 } else { 0 },
+                    ]);
+                    cpu.state_mut().x[8] = if effective { 439 } else { 48 };
+                    crate::syscall::dispatch(cx, cpu);
+                    assert_eq!(
+                        cpu.state().x[0],
+                        if allowed {
+                            0
+                        } else {
+                            Errno::EACCES.to_syscall_return()
+                        },
+                        "{path:?} mask={mask} effective={effective}"
+                    );
+                };
+            let mut user = cx.cred();
+            let mut root = Cred::root();
+            root.user_ns = user.user_ns.clone();
+            cx.set_cred(root.clone());
+            let writable = "/proc/sys/kernel/panic";
+            for effective in [false, true] {
+                for (mask, allowed) in [(MAY_READ, true), (MAY_WRITE, false), (MAY_EXEC, false)] {
+                    probe(cx, "/proc/sys/kernel/ostype", mask, effective, allowed);
+                }
+                probe(cx, writable, MAY_WRITE, effective, true);
+                probe(cx, "/proc/sys/vm/drop_caches", MAY_READ, effective, false);
+                probe(cx, "/proc/sys/vm/drop_caches", MAY_WRITE, effective, true);
+                probe(cx, "/proc/sys/kernel", MAY_EXEC, effective, true);
+                probe(cx, "/proc/sys/kernel", MAY_WRITE, effective, false);
+            }
+            // for_access switches filesystem IDs and capabilities, but test_perm uses euid.
+            root.ruid = user.ruid;
+            cx.set_cred(root.clone());
+            probe(cx, writable, MAY_WRITE, false, true);
+            cx.set_cred(user.clone());
+            probe(cx, writable, MAY_WRITE, true, false);
+            for (path, capability) in [
+                ("/proc/sys/net/ipv4/ip_forward", cap::NET_ADMIN),
+                ("/proc/sys/user/max_user_namespaces", cap::SYS_RESOURCE),
+            ] {
+                user.cap_effective = 1 << capability;
+                cx.set_cred(user.clone());
+                probe(cx, path, MAY_WRITE, true, true);
+                probe(cx, path, MAY_WRITE, false, false);
+            }
+
+            let owner = UserNs::child(&root.user_ns, 1000, false);
+            *owner.uid_map.borrow_mut() = IdMap::parse(b"0 1000 1").unwrap();
+            let ipc = cx.k().new_ipc_ns(owner, (1000, 1000));
+            cx.task.ns.borrow_mut().ipc = ipc;
+            probe(cx, "/proc/sys/fs/mqueue/msg_max", MAY_WRITE, true, true);
+            cx.set_cred(root);
+            probe(cx, "/proc/sys/fs/mqueue/msg_max", MAY_WRITE, true, false);
+        });
+    }
+
+    fn query_bytes(addr: u64, flags: u64) -> [u8; PROCMAP_SIZE] {
+        let mut q = [0; PROCMAP_SIZE];
+        q[..8].copy_from_slice(&(PROCMAP_SIZE as u64).to_le_bytes());
+        q[8..16].copy_from_slice(&flags.to_le_bytes());
+        q[16..24].copy_from_slice(&addr.to_le_bytes());
+        q
+    }
+
+    fn query(cx: &Cx<'_>, proc: ProcId, arg: u64, q: &[u8]) -> Result<[u8; PROCMAP_SIZE], Errno> {
+        cx.write_user(UserSlice::new(arg, q.len()), q)?;
+        procmap_query(cx, proc, None, &cx.cred(), arg)?;
+        let mut result = [0; PROCMAP_SIZE];
+        cx.read_user(UserSlice::new(arg, result.len()), &mut result)?;
+        Ok(result)
+    }
+
+    #[test]
+    fn pagemap_scan_filters_coalesces_and_resumes_across_holes() {
+        use crate::mm::{Mm, flags};
+        use std::os::fd::AsRawFd;
+        let parent = Mm::new().into_shared();
+        let mut mm = parent.borrow_mut();
+        let s = 0x200000;
+        let p = PAGE_SIZE;
+        mm.map_anonymous(s, p, prot::READ | prot::WRITE).unwrap();
+        mm.write_kernel(s, &[1]).unwrap();
+        mm.map_anonymous(s + p, p, 0).unwrap();
+        let shared = flags::MAP_SHARED | flags::MAP_FIXED;
+        mm.mmap(
+            s + 3 * p,
+            p,
+            prot::READ | prot::WRITE,
+            shared | flags::MAP_ANONYMOUS,
+            None,
+        )
+        .unwrap();
+        mm.write_kernel(s + 3 * p, &[2]).unwrap();
+        let file = appine_hal::memfd(c"scan").unwrap();
+        file.set_len(p).unwrap();
+        mm.mmap(
+            s + 4 * p,
+            p,
+            prot::READ | prot::WRITE,
+            shared,
+            Some((file.as_raw_fd(), 0, true)),
+        )
+        .unwrap();
+        mm.write_kernel(s + 4 * p, &[3]).unwrap();
+        let child = mm.fork().unwrap();
+        drop(mm);
+        let end = s + 6 * p;
+        for target in [parent, child] {
+            let mm = target.borrow();
+            let mut scan = PageScan {
+                flags: 0,
+                vec_len: 8,
+                max_pages: 0,
+                inverted: 0,
+                mask: 0,
+                anyof: 0,
+                return_mask: 255,
+            };
+            let mut out = Vec::new();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(end));
+            assert_eq!(
+                out,
+                [
+                    [s, s + p, 10],
+                    [s + p, s + 2 * p, 2],
+                    [s + 3 * p, s + 5 * p, 14]
+                ]
+            );
+            scan.mask = PAGE_IS_WRITTEN;
+            scan.anyof = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+            scan.return_mask = PAGE_IS_PRESENT;
+            scan.vec_len = 1;
+            out.clear();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(s + 3 * p));
+            assert_eq!(out, [[s, s + p, 8]]);
+            scan.vec_len = 8;
+            scan.max_pages = 2;
+            out.clear();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(s + 4 * p));
+            assert_eq!(out, [[s, s + p, 8], [s + 3 * p, s + 4 * p, 8]]);
+            scan.inverted = PAGE_IS_PRESENT;
+            out.clear();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(end));
+            assert_eq!(out, [[s + p, s + 2 * p, 0]]);
+            scan.vec_len = 0;
+            scan.anyof = 0;
+            scan.max_pages = 1;
+            out.clear();
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(end));
+            assert!(out.is_empty());
+            scan.flags = PM_SCAN_WP_MATCHING;
+            scan.vec_len = 8;
+            assert_eq!(scan.walk(&mm, s, end, &mut out), Ok(end));
+            assert!(out.is_empty());
+            for flags in [
+                PM_SCAN_CHECK_WPASYNC,
+                PM_SCAN_CHECK_WPASYNC | PM_SCAN_WP_MATCHING,
+            ] {
+                scan.flags = flags;
+                assert_eq!(scan.walk(&mm, s, end, &mut out), Err(Errno::EPERM));
+                assert_eq!(
+                    scan.walk(&mm, s + 2 * p, s + 3 * p, &mut out),
+                    Ok(s + 3 * p)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pagemap_scan_resumes_after_internal_batches() {
+        with_query_guest(|cx, arg, _| {
+            let start = 0x200000;
+            let p = PAGE_SIZE;
+            for n in 0..140 {
+                cx.mm_mut().map_anonymous(start + 2 * n * p, p, 0).unwrap();
+            }
+            let vec = arg + 128;
+            let end = start + 280 * p;
+            for (slots, limit, count) in [(140, 0, 140), (135, 0, 135), (140, 130, 130)] {
+                let words: [u64; 12] = [96, 0, start, end, 0, vec, slots, limit, 0, 0, 0, 2];
+                let bytes: Vec<_> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+                cx.write_user(UserSlice::new(arg, 96), &bytes).unwrap();
+                assert_eq!(pagemap_scan(cx, Some(cx.t.mm.clone()), arg), Ok(count));
+                let mut buf = [0; 8];
+                cx.read_user(UserSlice::new(arg + 32, 8), &mut buf).unwrap();
+                assert_eq!(u64::from_le_bytes(buf), start + 2 * count * p);
+                let mut last = [0; 24];
+                cx.read_user(UserSlice::new(vec + 24 * (count - 1), 24), &mut last)
+                    .unwrap();
+                assert_eq!(
+                    u64::from_le_bytes(field(&last, 0)),
+                    start + 2 * (count - 1) * p
+                );
+                assert_eq!(
+                    u64::from_le_bytes(field(&last, 8)),
+                    start + (2 * count - 1) * p
+                );
+                assert_eq!(u64::from_le_bytes(field(&last, 16)), 2);
+            }
+        });
+    }
+
+    #[test]
+    fn anonymous_names_and_merge_flags_in_proc_views() {
+        use crate::mm::flags;
+        with_query_guest(|cx, arg, proc| {
+            let shared = cx
+                .mm_mut()
+                .mmap(
+                    0,
+                    PAGE_SIZE,
+                    prot::READ,
+                    flags::MAP_SHARED | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            let check_proc_label = |cx: &mut Cx<'_>, addr: u64, expected: Option<&str>| {
+                let mut q = query_bytes(addr, 0);
+                q[80..84].copy_from_slice(&32u32.to_le_bytes());
+                q[88..96].copy_from_slice(&(arg + 128).to_le_bytes());
+                let reply = query(cx, proc, arg, &q).unwrap();
+                let vfs = cx.vfs().unwrap();
+                let maps_out = maps(&vfs, cx.task);
+                let smaps_out = smaps(&vfs, cx.task, false);
+                let prefix = format!("{addr:08x}-");
+                let map_entry = maps_out
+                    .lines()
+                    .find(|l| l.starts_with(&prefix))
+                    .expect("mapping line in maps");
+                let smap_entry = smaps_out
+                    .lines()
+                    .find(|l| l.starts_with(&prefix))
+                    .expect("mapping header in smaps");
+                match expected {
+                    Some(label) => {
+                        assert_eq!(
+                            u32::from_le_bytes(field(&reply, 80)) as usize,
+                            label.len() + 1
+                        );
+                        assert_eq!(cx.mm().read_cstr(arg + 128, 32).unwrap(), label.as_bytes());
+                        assert!(map_entry.ends_with(label), "maps line: {map_entry}");
+                        assert!(smap_entry.ends_with(label), "smaps header: {smap_entry}");
+                    }
+                    None => {
+                        assert_eq!(u32::from_le_bytes(field(&reply, 80)), 0);
+                        assert_eq!(map_entry.split_whitespace().count(), 5);
+                        assert_eq!(smap_entry.split_whitespace().count(), 5);
+                    }
+                }
+            };
+            check_proc_label(cx, arg, None);
+            check_proc_label(cx, shared, Some("/dev/zero (deleted)"));
+            for (addr, unnamed, named, empty) in [
+                (arg, None, "[anon:jit]", "[anon:]"),
+                (
+                    shared,
+                    Some("/dev/zero (deleted)"),
+                    "[anon_shmem:jit]",
+                    "[anon_shmem:]",
+                ),
+            ] {
+                for (name, expected) in [
+                    (Some(Rc::from(b"jit".as_slice())), Some(named)),
+                    (Some(Rc::from(b"".as_slice())), Some(empty)),
+                    (None, unnamed),
+                ] {
+                    cx.mm_mut()
+                        .set_vma_anon_name(addr, addr + PAGE_SIZE, name)
+                        .unwrap();
+                    check_proc_label(cx, addr, expected);
+                }
+            }
+            for enabled in [true, false] {
+                cx.mm_mut().memory_merge = enabled;
+                for r in cx.mm().regions() {
+                    assert_eq!(
+                        vm_flags(&r).split_whitespace().any(|v| v == "mg"),
+                        enabled && !r.shared
+                    );
+                }
+            }
+            for rollup in [false, true] {
+                let smaps = smaps(&cx.vfs().unwrap(), cx.task, rollup);
+                let lines: Vec<_> = smaps.lines().collect();
+                assert!(lines.windows(3).any(|w| w[0].starts_with("Anonymous:")
+                    && w[1] == "KSM:                   0 kB"
+                    && w[2].starts_with("LazyFree:")));
+            }
+            let meminfo = meminfo();
+            for key in ["Zswap:", "Zswapped:", "SecPageTables:"] {
+                assert!(
+                    meminfo
+                        .lines()
+                        .any(|s| s == format!("{key:<16}{:>8} kB", 0))
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn procmap_query_checks_size_flags_and_output_pointers() {
+        with_query_guest(|cx, arg, proc| {
+            let mut q = query_bytes(arg, 0);
+            assert_eq!(
+                procmap_query(cx, proc, None, &cx.cred(), 0),
+                Err(Errno::EFAULT)
+            );
+            for size in [0u64, 23, PAGE_SIZE + 1, u64::MAX] {
+                q[..8].copy_from_slice(&size.to_le_bytes());
+                assert_eq!(query(cx, proc, arg, &q), Err(Errno::EINVAL));
+            }
+            q[..8].copy_from_slice(&25u64.to_le_bytes());
+            q[24..].fill(0xab);
+            let result = query(cx, proc, arg, &q).unwrap();
+            assert_eq!(result[24], arg as u8);
+            assert_eq!(result[25..], q[25..]);
+            let mut extended = query_bytes(arg, 0).to_vec();
+            extended.push(0);
+            let size = extended.len() as u64;
+            extended[..8].copy_from_slice(&size.to_le_bytes());
+            assert!(query(cx, proc, arg, &extended).is_ok());
+            extended[PROCMAP_SIZE] = 1;
+            assert_eq!(query(cx, proc, arg, &extended), Err(Errno::E2BIG));
+            assert_eq!(
+                query(cx, proc, arg, &query_bytes(arg, 1 << 6)),
+                Err(Errno::EINVAL)
+            );
+            for field in [80, 84, 88, 96] {
+                let mut q = query_bytes(arg, 0);
+                q[field] = 1;
+                assert_eq!(query(cx, proc, arg, &q), Err(Errno::EINVAL));
+            }
+        });
+    }
+
+    #[test]
+    fn procmap_query_selects_live_vmas_and_copies_names() {
+        use crate::mm::flags;
+        use appine_engine::prot;
+        with_query_guest(|cx, arg, proc| {
+            const SHARED: u64 = 0x20_0000;
+            let anon = flags::MAP_ANONYMOUS | flags::MAP_FIXED;
+            cx.mm_mut()
+                .mmap(
+                    SHARED,
+                    PAGE_SIZE,
+                    prot::READ,
+                    anon | flags::MAP_SHARED,
+                    None,
+                )
+                .unwrap();
+            cx.mm_mut().set_start_stack(arg + PAGE_SIZE);
+            for (addr, flags) in [
+                (arg, QUERY_FILE_BACKED),
+                (arg, QUERY_SHARED),
+                (arg, u64::from(prot::EXEC)),
+                (SHARED - 1, 0),
+            ] {
+                assert_eq!(
+                    query(cx, proc, arg, &query_bytes(addr, flags)),
+                    Err(Errno::ENOENT)
+                );
+            }
+            let result = query(
+                cx,
+                proc,
+                arg,
+                &query_bytes(
+                    SHARED - 1,
+                    QUERY_COVERING_OR_NEXT | QUERY_FILE_BACKED | QUERY_SHARED,
+                ),
+            )
+            .unwrap();
+            assert_eq!(u64::from_le_bytes(field(&result, 24)), SHARED);
+            assert_eq!(u64::from_le_bytes(field(&result, 32)), SHARED + PAGE_SIZE);
+            assert_eq!(
+                u64::from_le_bytes(field(&result, 40)),
+                QUERY_SHARED | u64::from(prot::READ)
+            );
+            assert_eq!(u64::from_le_bytes(field(&result, 48)), PAGE_SIZE);
+            assert_eq!(result[56..88], [0; 32]);
+
+            let mut q = query_bytes(arg + 1, 0);
+            let name_addr = arg + PROCMAP_SIZE as u64;
+            q[80..84].copy_from_slice(&7u32.to_le_bytes());
+            q[88..96].copy_from_slice(&name_addr.to_le_bytes());
+            assert_eq!(query(cx, proc, arg, &q), Err(Errno::ENAMETOOLONG));
+            let mut unchanged = [0; PROCMAP_SIZE];
+            cx.read_user(UserSlice::new(arg, unchanged.len()), &mut unchanged)
+                .unwrap();
+            assert_eq!(unchanged, q);
+            q[80] = 16;
+            let result = query(cx, proc, arg, &q).unwrap();
+            assert_eq!(u32::from_le_bytes(field(&result, 80)), 8);
+            let mut name = [0; 8];
+            cx.read_user(UserSlice::new(name_addr, name.len()), &mut name)
+                .unwrap();
+            assert_eq!(&name, b"[stack]\0");
+            q[88..96].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert_eq!(query(cx, proc, arg, &q), Err(Errno::EFAULT));
+        });
+    }
+
+    #[test]
+    fn procmap_query_file_identity_and_build_id_survive_prot_none() {
+        use crate::mm::flags;
+        use appine_engine::prot;
+        use std::os::{fd::AsRawFd, unix::fs::FileExt};
+        with_query_guest(|cx, arg, proc| {
+            let vfs = cx.vfs().unwrap();
+            let (ino, host) = vfs
+                .store()
+                .create_file(crate::vfs::store::ROOT, b"sample", 0o600, 0, 0)
+                .unwrap();
+            let mut elf = [0; 256];
+            elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+            elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+            elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+            elf[64..68].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+            elf[72..80].copy_from_slice(&128u64.to_le_bytes());
+            elf[96..104].copy_from_slice(&24u64.to_le_bytes());
+            elf[128..132].copy_from_slice(&4u32.to_le_bytes());
+            elf[132..136].copy_from_slice(&7u32.to_le_bytes());
+            elf[136..140].copy_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID
+            elf[140..144].copy_from_slice(b"GNU\0");
+            elf[144..151].copy_from_slice(b"buildid");
+            host.write_all_at(&elf, 0).unwrap();
+            let addr = cx
+                .mm_mut()
+                .mmap(
+                    0,
+                    PAGE_SIZE,
+                    prot::READ,
+                    flags::MAP_PRIVATE,
+                    Some((host.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+            cx.mm_mut()
+                .label(addr, PAGE_SIZE, Some(Rc::from(b"/sample".as_slice())), ino);
+            cx.mm_mut().mprotect(addr, PAGE_SIZE, 0).unwrap();
+            let mut q = query_bytes(addr, QUERY_FILE_BACKED);
+            let id_addr = arg + 256;
+            q[84..88].copy_from_slice(&4u32.to_le_bytes());
+            q[96..104].copy_from_slice(&id_addr.to_le_bytes());
+            assert_eq!(query(cx, proc, arg, &q), Err(Errno::ENAMETOOLONG));
+            q[84] = 7;
+            let result = query(cx, proc, arg, &q).unwrap();
+            assert_eq!(u64::from_le_bytes(field(&result, 64)), ino);
+            assert_eq!(u32::from_le_bytes(field(&result, 72)), 8);
+            assert_eq!(u32::from_le_bytes(field(&result, 76)), 1);
+            assert_eq!(u32::from_le_bytes(field(&result, 84)), 7);
+            let mut id = [0; 7];
+            cx.read_user(UserSlice::new(id_addr, id.len()), &mut id)
+                .unwrap();
+            assert_eq!(&id, b"buildid");
+
+            // An overflowing program header offset cannot reach another guest mapping.
+            host.write_all_at(&u64::MAX.to_le_bytes(), 32).unwrap();
+            let result = query(cx, proc, arg, &q).unwrap();
+            assert_eq!(u32::from_le_bytes(field(&result, 84)), 0);
+        });
+    }
+
+    #[test]
+    fn procmap_query_checks_live_task_and_opener_credentials() {
+        with_query_guest(|cx, arg, _| {
+            let (target, target_addr, _cpu) = add_task(cx.k(), 30, 0, true, b"");
+            let q = query_bytes(target_addr, 0);
+            assert_eq!(query(cx, target, arg, &q), Err(Errno::EACCES));
+            let opener = cx.kr().tasks[&target.pid].cred.borrow().clone();
+            assert_eq!(procmap_query(cx, target, None, &opener, arg), Ok(0));
+            cx.k().tasks.remove(&target.pid);
+            assert_eq!(
+                procmap_query(cx, target, None, &opener, arg),
+                Err(Errno::ESRCH)
+            );
+            cx.k().groups.remove(&target.pid);
+            assert_eq!(
+                procmap_query(cx, target, None, &opener, arg),
+                Err(Errno::ESRCH)
+            );
+        });
+    }
+
+    #[test]
+    fn smaps_reports_droppable_and_sealed_flags_in_linux_order() {
+        use crate::mm::{Mm, flags};
+        use appine_engine::prot;
+        let mut mm = Mm::new();
+        let addr = mm
+            .mmap(
+                0,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                flags::MAP_DROPPABLE | flags::MAP_ANONYMOUS,
+                None,
+            )
+            .unwrap();
+        mm.mseal(addr, PAGE_SIZE).unwrap();
+        assert_eq!(
+            vm_flags(&mm.regions()[0]),
+            "VmFlags: rd wr mr mw me nr wf dd dp sl \n"
+        );
     }
 
     fn test_view<'a>(k: &'a Kernel, vfs: &'a Vfs) -> View<'a> {
@@ -6704,6 +7780,264 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stale_loop_sysfs_fds_return_enoent_while_dirs_return_eisdir() {
+        use crate::fd::oflags;
+        use crate::vfs::SYS_MOUNT;
+
+        const AT_FDCWD: u64 = (-100i64) as u64;
+        const LOOP_SET_FD: u64 = 0x4c00;
+        const LOOP_CLR_FD: u64 = 0x4c01;
+        const LOOP_CTL_REMOVE: u64 = 0x4c81;
+        const SYS_IOCTL: u64 = 29;
+        const SYS_OPENAT: u64 = 56;
+        const SYS_CLOSE: u64 = 57;
+        const SYS_LSEEK: u64 = 62;
+        const SYS_READ: u64 = 63;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "appine-pseudo-loop-sysfs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = Cleanup(dir.clone());
+        let store = Store::create(&dir).unwrap();
+        for name in [b"sys".as_slice(), b"dev", b"tmp"] {
+            store
+                .mkdir(crate::vfs::store::ROOT, name, 0o755, 0, 0)
+                .unwrap();
+        }
+        drop(store);
+        let vfs = Rc::new(Vfs::open(&dir).unwrap());
+
+        // Direct content() checks: directories return EISDIR regardless of loop state, while
+        // absent or unbound loop attributes return ENOENT (matching uevent).
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        {
+            let view = test_view(&k, &vfs);
+            let absent = 99999;
+            for n in [0, absent] {
+                for dir_path in [b"".as_slice(), b"queue/", b"loop/"] {
+                    assert_eq!(
+                        content(&view, SYS_MOUNT, &PseudoNode::SysBlock(n, dir_path)),
+                        Err(Errno::EISDIR),
+                        "loop{n} dir {dir_path:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                content(&view, SYS_MOUNT, &PseudoNode::SysBlock(0, b"size")),
+                Ok(b"0\n".to_vec())
+            );
+            for path in [b"loop/backing_file".as_slice(), b"loop/offset"] {
+                assert_eq!(
+                    content(&view, SYS_MOUNT, &PseudoNode::SysBlock(0, path)),
+                    Err(Errno::ENOENT),
+                    "unbound loop0 {path:?}"
+                );
+            }
+            for path in [
+                b"uevent".as_slice(),
+                b"size",
+                b"queue/rotational",
+                b"loop/backing_file",
+            ] {
+                assert_eq!(
+                    content(&view, SYS_MOUNT, &PseudoNode::SysBlock(absent, path)),
+                    Err(Errno::ENOENT),
+                    "absent loop {path:?}"
+                );
+            }
+        }
+
+        // End-to-end open-fd checks: unbinding makes open loop/* fds return ENOENT, and removing
+        // the loop device makes open non-uevent fds (such as size) return ENOENT while directory
+        // fds still return EISDIR.
+        k.vfs = Some(vfs);
+        let (proc, addr, mut cpu) = add_task(&mut k, 20, 0, true, b"");
+        let shared = std::sync::Arc::new(crate::kernel::Shared::new(k));
+        let k = shared.lock();
+        let task = k.tasks[&proc.pid].clone();
+        let mut state = task.state.borrow_mut();
+        let mut cx = Cx::new(&shared, k, &task, &mut state);
+
+        let buf = addr + 256;
+        let sys = |cx: &mut Cx<'_>, cpu: &mut appine_engine::Cpu, nr: u64, args: [u64; 4]| -> u64 {
+            cpu.state_mut().x[..4].copy_from_slice(&args);
+            cpu.state_mut().x[8] = nr;
+            crate::syscall::dispatch(cx, cpu);
+            cpu.state().x[0]
+        };
+        let open = |cx: &mut Cx<'_>,
+                    cpu: &mut appine_engine::Cpu,
+                    path: &[u8],
+                    flags: u32,
+                    mode: u32|
+         -> u64 {
+            let mut nul = path.to_vec();
+            nul.push(0);
+            cx.write_user(UserSlice::new(addr, nul.len()), &nul)
+                .unwrap();
+            sys(
+                cx,
+                cpu,
+                SYS_OPENAT,
+                [AT_FDCWD, addr, u64::from(flags), u64::from(mode)],
+            )
+        };
+
+        let backing = open(
+            &mut cx,
+            &mut cpu,
+            b"/tmp/back",
+            oflags::O_CREAT | oflags::O_RDWR,
+            0o600,
+        );
+        assert!((backing as i64) >= 0, "open backing: {backing:#x}");
+        let loop_fd = open(&mut cx, &mut cpu, b"/dev/loop0", oflags::O_RDWR, 0);
+        assert!((loop_fd as i64) >= 0, "open loop0: {loop_fd:#x}");
+        assert_eq!(
+            sys(
+                &mut cx,
+                &mut cpu,
+                SYS_IOCTL,
+                [loop_fd, LOOP_SET_FD, backing, 0]
+            ),
+            0
+        );
+
+        let backing_attr = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/loop/backing_file",
+            oflags::O_RDONLY,
+            0,
+        );
+        let backing_attr_fresh = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/loop/backing_file",
+            oflags::O_RDONLY,
+            0,
+        );
+        let size_attr = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/size",
+            oflags::O_RDONLY,
+            0,
+        );
+        let size_attr_fresh = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/size",
+            oflags::O_RDONLY,
+            0,
+        );
+        let queue_dir = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/queue",
+            oflags::O_RDONLY | oflags::O_DIRECTORY,
+            0,
+        );
+        let loop_dir = open(
+            &mut cx,
+            &mut cpu,
+            b"/sys/block/loop0/loop",
+            oflags::O_RDONLY | oflags::O_DIRECTORY,
+            0,
+        );
+        for fd in [
+            backing_attr,
+            backing_attr_fresh,
+            size_attr,
+            size_attr_fresh,
+            queue_dir,
+            loop_dir,
+        ] {
+            assert!((fd as i64) >= 0, "open sysfs fd: {fd:#x}");
+        }
+
+        // Reading while bound succeeds; reading directory fds returns EISDIR.
+        let n = sys(&mut cx, &mut cpu, SYS_READ, [backing_attr, buf, 64, 0]);
+        assert_eq!(n, b"/tmp/back\n".len() as u64);
+        let mut out = vec![0u8; n as usize];
+        cx.read_user(UserSlice::new(buf, out.len()), &mut out)
+            .unwrap();
+        assert_eq!(out, b"/tmp/back\n");
+        for dir_fd in [queue_dir, loop_dir] {
+            assert_eq!(
+                sys(&mut cx, &mut cpu, SYS_READ, [dir_fd, buf, 64, 0]),
+                Errno::EISDIR.to_syscall_return()
+            );
+        }
+
+        // Unbind loop0 (LOOP_CLR_FD + close triggers final release and unbind).
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_IOCTL, [loop_fd, LOOP_CLR_FD, 0, 0]),
+            0
+        );
+        assert_eq!(sys(&mut cx, &mut cpu, SYS_CLOSE, [loop_fd, 0, 0, 0]), 0);
+
+        // Both a previously read fd (after lseek(0)) and an unread fd return ENOENT.
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_LSEEK, [backing_attr, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_READ, [backing_attr, buf, 64, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        assert_eq!(
+            sys(
+                &mut cx,
+                &mut cpu,
+                SYS_READ,
+                [backing_attr_fresh, buf, 64, 0]
+            ),
+            Errno::ENOENT.to_syscall_return()
+        );
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_READ, [loop_dir, buf, 64, 0]),
+            Errno::EISDIR.to_syscall_return()
+        );
+
+        // Non-loop/* attributes still read cleanly while loop0 exists, then fail with ENOENT after
+        // LOOP_CTL_REMOVE.
+        assert_eq!(sys(&mut cx, &mut cpu, SYS_READ, [size_attr, buf, 64, 0]), 2);
+        let ctl = open(&mut cx, &mut cpu, b"/dev/loop-control", oflags::O_RDWR, 0);
+        assert!((ctl as i64) >= 0, "open loop-control: {ctl:#x}");
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_IOCTL, [ctl, LOOP_CTL_REMOVE, 0, 0]),
+            0
+        );
+
+        assert_eq!(sys(&mut cx, &mut cpu, SYS_LSEEK, [size_attr, 0, 0, 0]), 0);
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_READ, [size_attr, buf, 64, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        assert_eq!(
+            sys(&mut cx, &mut cpu, SYS_READ, [size_attr_fresh, buf, 64, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        for dir_fd in [queue_dir, loop_dir] {
+            assert_eq!(
+                sys(&mut cx, &mut cpu, SYS_READ, [dir_fd, buf, 64, 0]),
+                Errno::EISDIR.to_syscall_return()
+            );
+        }
+    }
+
+    #[test]
     fn procfs_task_pagemap_net_write_fdsize_and_eventfd_id() {
         use crate::fd::EventFd;
         use crate::vfs::PROC_MOUNT;
@@ -6878,5 +8212,18 @@ pub(crate) mod tests {
                 assert_eq!(names, expected);
             }
         });
+    }
+
+    #[test]
+    fn host_cpu_has_caches_presence_and_matches_hal() {
+        assert!(HOST_CPU_FILES.windows(2).all(|w| w[0] < w[1]));
+        let h = host_cpu(0).expect("guest CPU 0 must exist");
+        for &path in HOST_CPU_FILES.iter() {
+            let rel = String::from_utf8_lossy(path.strip_suffix(b"/").unwrap_or(path));
+            let expected = appine_hal::cpu_sysfs(h, &rel).is_some();
+            assert_eq!(host_cpu_has(0, path), expected, "first probe for {rel}");
+            assert_eq!(host_cpu_has(0, path), expected, "cached probe for {rel}");
+        }
+        assert!(!host_cpu_has(u32::MAX, b"cache/"));
     }
 }

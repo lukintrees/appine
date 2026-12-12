@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across namespace lifetime, address and port translation, device configuration, filtering and forwarding)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: indexed `Bindings` by id and guest/host port with FIFO linger expiry, per-UDP-port host-IP uniqueness and endpoint helpers)
+> Maintained: 2026-12-03 (targeted verification only since the full mapping; latest change: 100 ms host interface snapshot cache, `set_routes` invalidation, and zero-clone interface query helpers)
 
 ## Responsibilities
 
@@ -32,7 +32,7 @@ sockets (`hal`).
 ## Key types
 
 - `NetNs` (in nsproxy) — id, owner user namespace, `host_net` (the 127.a.b block; `None` for the
-  initial namespace, which is the host network), `lo` (`Loopback`: up, IPv4 addresses, `::1`,
+  initial namespace, which is the host network), `lo` (`Loopback`: current name, up, labeled IPv4 addresses, `::1`,
   MTU, `self_udp`), `devs` (`Devices`), `nft` (`Nft`), `listeners` (`Bindings`).
 - `World` — every live namespace (initial first), built per call; `Use` (`Bind` → `EADDRNOTAVAIL`,
   `Reach` → `ENETUNREACH`); `Mapped` (host address, target namespace, implicit-bind source,
@@ -69,8 +69,10 @@ sockets (`hal`).
   `remove_binding`, `set_listening`, `set_reuse`, `set_bound_dev`, `resolve_target`, `lookup_host`,
   `Bindings::unique_udp_host_ip`.
 - Devices: `netdev::request` (rtnetlink changes), `link_message`, `addr_messages`, `nsid`,
-  `nsid_alloc`, `ioctl`, `ifconf`, readers (`views`, `interfaces`, `base`, `tables`, `entries`,
-  `local_v4`, `route_v4`, `routes_v6`, `first_v4`), sysctls (`conf_dirs`, `conf_read`,
+  `nsid_alloc`, `ioctl`, `ifconf`, readers (`views`, `interfaces`, `base`, `host_interfaces`,
+  `invalidate_host_interfaces`, `has_interface`, `interface_index_by_name`,
+  `interface_name_by_index`, `tables`, `entries`, `local_v4`, `route_v4`, `routes_v6`,
+  `first_v4`), sysctls (`conf_dirs`, `conf_dir_by_name`, `conf_dir_name`, `conf_read`,
   `conf_write`, `ip_forward`), `Devices::for_new_ns`.
 - Forwarding: `forward_target`/`forward_socket`/`forward_all` (in the socket layer),
   `Forwarder::add`, `forward::run`, `outside_peer`.
@@ -197,10 +199,14 @@ sockets (`hal`).
   (possibly in another namespace) and paired; then flags and master (failure deletes the device).
 - Change (`do_setlink` order, earlier changes kept on a later error): namespace move (down,
   detached, addresses and routes cleared, renamed or `EEXIST` on a name clash), MAC, MTU (below
-  1280 tears IPv6 down), group, rename (`EBUSY` while up), alias, flags, master (`ELOOP` for a
+  1280 tears IPv6 down), group, live rename, alias, flags, master (`ELOOP` for a
   bridge under a bridge, `EOPNOTSUPP` for non-bridge masters), carrier (dummy only), txqlen.
   Host interfaces in the initial namespace accept only no-op requests; lo in a new namespace
-  supports up/down and MTU; deleting lo or host interfaces `EOPNOTSUPP`.
+  supports live rename, up/down and MTU. Deleting lo or host interfaces gives `EOPNOTSUPP`.
+  Rtnetlink and `SIOCSIFNAME` preserve the index and flags across rename. The first IPv4
+  label becomes the bare name. Later labels keep their first colon and suffix, or acquire
+  a one-based address-list suffix such as `:2`. The new prefix is shortened to fit 15 bytes.
+  Netlink rejects a 16-character name with `ERANGE`. The ioctl uses the first 15 bytes.
 - Carrier and operstate: veth when both ends are up; bridges when a port forwards (after the first
   computation); dummy always. IPv6 setup on carrier: multicast and link-local routes, an EUI-64
   link-local address (unless `addr_gen_mode` 1), no DAD.
@@ -221,14 +227,27 @@ sockets (`hal`).
   not local, broadcast or multicast (`EINVAL`), and shows in dumps; flags as `fib_table_insert`; deleting a
   missing route `EOPNOTSUPP` in the initial namespace, `ESRCH` elsewhere; dumps merge with the host
   or lo routes.
-- Sysctls: 33 IPv4 and 58 IPv6 settings per device plus `all`/`default`; effective are
+- Sysctls: 33 IPv4 and 62 IPv6 settings per device plus `all`/`default`; effective are
   `disable_ipv6`, `addr_gen_mode` (only "none"), `keep_addr_on_down` and IPv4 `default`
   propagation to interfaces without an explicit override. Changing IPv4 `all/forwarding`
   updates the default and interfaces. Forwarding and `route_localnet` affect route queries
   with an input interface. Outbound socket transport through a gateway still uses the host.
   IPv6 `mtu` and `stable_secret` are checked and stored. Separate namespace-wide entries in
   `netconf::SYSCTLS` describe typed values, defaults (some derived from memory size) and
-  initial-namespace-only visibility. `kernel/sysctl` presents these through procfs.
+  initial-namespace-only visibility. IPv6 conf includes signed `accept_ra_min_lft` and
+  `regen_min_advance`, and boolean `ra_honor_pio_life` and `ra_honor_pio_pflag`.
+  The 159 namespace sysctl definitions include the IPv4 multipath hash seed, ICMP rate controls,
+  TCP backlog ACK deferral, PLB controls, minimum RTO, shrink-window and linear SYN timeout
+  controls, and UDP hash table sizes. These entries record values per namespace. Integer writes
+  validate all supplied slots up to the table length before storing. Each `tcp_rmem` slot accepts
+  4096 through INT_MAX in any order. A rejected later slot leaves the whole vector intact in
+  Appine. Native 6.12 can retain a valid prefix on that error. `kernel/sysctl` presents these
+  tables through procfs.
+- Host interfaces in the initial namespace are snapshotted through a process-wide 100 ms
+  `HOST_INTERFACES` cache (`netdev::host_interfaces`, invalidated immediately by
+  `Machine::set_routes`), while virtual devices in `ns.devs` are always read live; procfs/sysfs
+  existence and name/index lookups use `has_interface`, `interface_index_by_name`,
+  `interface_name_by_index`, and `conf_dir_by_name` without cloning the full interface list.
 - ioctls: get/set flags, MTU, name, hardware address, txqlen, and the address getters; address
   setters `EPERM`. Statistics of virtual devices are zero.
 
@@ -250,7 +269,9 @@ sockets (`hal`).
      routed path where only the target DNATs, the initial namespace sees the pre-DNAT destination. A
      filtered bridge hop sees its logical bridge interface and its own post-DNAT destination on
      FORWARD (INPUT for local delivery). Routed traffic still takes its usual hooks when bridge
-     filtering is disabled. The mark is cleared outside the sender.
+     filtering is disabled. Direct local delivery retains the OUTPUT mark. Published-port DNAT
+     back to the sender goes through the initial namespace's FORWARD hook. Each crossing resets
+     the mark, including the return to the sender.
   POSTROUTING (nat and filter), INPUT-hook nat and arp/bridge/netdev tables are never evaluated.
   (Inbound forwarding's probe can evaluate IPv6 PREROUTING nat.)
 - Effects: nat-chain drops and rejects flow into the same verdict handling as filter chains

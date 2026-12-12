@@ -20,7 +20,7 @@ use crate::cell::RefCell;
 use crate::errno::Errno;
 use crate::fd::FdTable;
 use crate::kernel::{Cx, Doing, Entry, Kernel, Shared, Tid, request_wake_on, wake};
-use crate::mm::{CodeSpace, Generations, Mm};
+use crate::mm::{CodeSpace, DiskLoads, Generations, Mm};
 use crate::process::{CpuTime, ExitStatus, Signal, ThreadGroup, Tier};
 use crate::signal::{self, AltStack, Pending, SigInfo, code};
 use crate::syscall::fast::{Fast, FastOutcome};
@@ -470,8 +470,8 @@ impl Task {
 }
 
 /// Starts a host thread for `task` and registers it in the kernel, the thread group and the
-/// address space. The caller holds the BKL; the thread starts running only after the caller
-/// releases the BKL.
+/// address space. A new leader also publishes its group before cgroup observers sample it.
+/// The host thread runs the guest only after the caller releases the BKL.
 pub(crate) fn start(
     shared: &Arc<Shared>,
     k: &mut Kernel,
@@ -503,6 +503,10 @@ pub(crate) fn start(
             unsafe { task.sync.kicker.kick() };
         }
         st.mm.borrow_mut().add_user(task.sync.clone());
+        if tid == task.tgid {
+            k.groups.insert(tid, st.group.clone());
+            k.console_meta_changed();
+        }
         group.cgroup
     };
     k.tasks.insert(tid, task);
@@ -640,6 +644,28 @@ fn thread_main(shared: Arc<Shared>, tid: Tid, mut cpu: Cpu, reused: bool) {
     }
 }
 
+/// Called outside guest mode so a shootdown can finish while the cache read blocks.
+fn load_disk(shared: &Shared, task: &Task, pending: DiskLoads) {
+    let mut images = pending.cache.read_for_load(&pending.sources, pending.regs);
+    if images.is_empty() {
+        return;
+    }
+    // Exec or a mapping change during I/O may have invalidated either identity.
+    {
+        let _k = shared.lock();
+        let state = task.state.borrow();
+        let mm = state.mm.borrow();
+        for loaded in &mut images {
+            if mm.accepts_disk_load(&pending.space, loaded.src) {
+                pending
+                    .cache
+                    .install_loaded(&pending.space.space, mm.mmu(), pending.regs, loaded);
+            }
+        }
+    }
+    pending.cache.finish_load(images);
+}
+
 /// `reused`: the host thread has run other guest threads ([`pool`]).
 fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // What this thread holds the BKL for, for the watchdog (crate::watchdog)
@@ -680,21 +706,22 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // shared by several address spaces of the same program (crate::mm::CodeGroup). Mm is accessed
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
     let space_of = |k: &Kernel| match tier {
-        Tier::Interpreter => None,
-        Tier::Dbt => task
-            .state
-            .borrow()
-            .mm
-            .borrow_mut()
-            .code_space(&k.code_groups),
+        Tier::Interpreter => (None, None),
+        Tier::Dbt => {
+            let state = task.state.borrow();
+            let mut mm = state.mm.borrow_mut();
+            let space = mm.code_space(&k.code_groups, k.dbt_cache.as_ref());
+            (space, mm.take_disk_loads())
+        }
     };
-    let attach = |space: Option<Arc<CodeSpace>>| {
+    let attach = |(space, pending): (Option<Arc<CodeSpace>>, Option<DiskLoads>)| {
+        if let Some(pending) = pending {
+            load_disk(shared, &task, pending);
+        }
         space.and_then(|s| Dbt::attach(&s.space, s.tag).map(|d| (d, s)))
     };
     let space = space_of(&k);
     let mut fast = Fast::new(shared, &task, &task.state.borrow());
-    drop(k);
-    let mut dbt = attach(space);
     let load = |g: &Generations| {
         (
             g.tlb.load(Ordering::Relaxed),
@@ -703,6 +730,8 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
         )
     };
     let mut seen = load(&generations);
+    drop(k);
+    let mut dbt = attach(space);
     let mut in_guest = false;
     loop {
         if !in_guest {
@@ -864,17 +893,25 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 crate::syscall::flush_at_exit(&mut cx);
             }
             fast.refresh(shared, cx.task, cx.t);
-            flow
+            let pending = if dbt.is_some() && matches!(flow, Flow::Continue) {
+                cx.mm_mut().take_disk_loads()
+            } else {
+                None
+            };
+            (flow, pending)
         });
-        let flow = entered.unwrap_or_else(|| {
+        let (flow, pending) = entered.unwrap_or_else(|| {
             task.sleeping.store(false, Ordering::SeqCst);
             let what = match exit {
                 Exit::Svc { .. } => format!("kernel panic in syscall {}", cpu.state().x[8]),
                 _ => format!("kernel panic while handling {exit:?}"),
             };
             crate::bug::kill(&shared.lock(), &task, pc, format_args!("{what}"));
-            Flow::Exit
+            (Flow::Exit, None)
         });
+        if let Some(pending) = pending {
+            load_disk(shared, &task, pending);
+        }
         match flow {
             Flow::Continue => {}
             Flow::Exec => {
@@ -1336,8 +1373,15 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
     if crate::bug::catch(|| k.collect_ipc()).is_none() {
         failed(&k, "collecting IPC namespaces");
     }
-    // A cgroup may have lost its last process (cgroup.events' populated)
-    if crate::bug::catch(|| crate::cgroup::notify_changes(&mut k)).is_none() {
+    if crate::bug::catch(|| {
+        // Finishing a group can also reap orphaned children and traced zombies.
+        if last {
+            crate::cgroup::prune_removed(&mut k);
+        }
+        crate::cgroup::notify_changes(&mut k);
+    })
+    .is_none()
+    {
         failed(&k, "notifying cgroup changes");
     }
     // Child state changes are requested separately by finish_group (wake::CHILD), the vfork
@@ -1370,6 +1414,7 @@ fn add_stats(total: &mut DbtStats, s: &DbtStats) {
     total.insns_grouped += s.insns_grouped;
     total.ungrouped += s.ungrouped;
     total.fast_loops += s.fast_loops;
+    total.traces += s.traces;
 }
 
 /// The thread leaves its address space (exit, execve): processes the robust futex list, zeroes
@@ -1518,6 +1563,7 @@ mod tests {
             let code_addr: u64 = 0x1000_0000;
             let data_addr: u64 = 0x2000_0000;
             let (mm_rc, task) = {
+                kernel.groups.remove(&proc.pid).unwrap();
                 let task = kernel.tasks.remove(&proc.pid).unwrap();
                 let mm = task.state.borrow().mm.clone();
                 {

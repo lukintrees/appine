@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/sysfs"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on kernel/sysfs made before it was split from kernel/procfs keep their `kernel/procfs` tags and live in `.agents/decisions/kernel/procfs.md`: D14, D29, D42 and the sysfs parts of D2, D3, D9, D25 and D31.
 
@@ -39,6 +39,30 @@
 - **Tradeoffs**: No `/dev/sda` or `/dev/sda1` device nodes exist (loop devices remain the only openable block devices), and `sda`/`sda1` live directly under `/sys/block/` rather than symlinking into `/sys/devices/`.
 - **Watch out**: Tools that discover `DEVNAME=sda1` from `/sys/dev/block/8:1/uevent` and attempt to open `/dev/sda1` still find no device node.
 - **Source**: b9497c7e
+
+### D5: sched_ext reports a disabled scheduler
+
+- **What**: Expose read-only `/sys/kernel/sched_ext/state` and `enable_seq` with the newline-terminated values `disabled` and `0`, respectively.
+- **Why**: Scheduler tools read these attributes to discover whether an extension scheduler is active.
+- **Tradeoffs**: Rust unit tests cover the values because the Debian 13 comparison kernel disables `CONFIG_SCHED_CLASS_EXT`.
+- **Watch out**: Keep the paths in lexicographic order in `SYS_STATIC` so binary search can find and list them.
+- **Source**: 3dbd72b8
+
+### D6: `/sys/class/net` lookups use targeted `netdev` index, existence, and name helpers
+
+- **What**: Remove `View::interface` and route `SYS_NET_DIR` lookups, `SysNet` existence checks, and `SysNet`/`SysBrif` naming and `readlink` through `netdev`'s `interface_index_by_name`, `has_interface`, and `interface_name_by_index`.
+- **Why**: Looking up and naming files under `/sys/class/net/<iface>/` previously invoked `View::interface`, cloning and sorting every interface in the namespace on each file access.
+- **Tradeoffs**: Relies on three focused `netdev` lookup entry points rather than one generic `Interface`-cloning helper.
+- **Watch out**: Non-UTF-8 virtual bridge port names in `SysBrif` now preserve raw bytes directly in symlink targets instead of lossy UTF-8 formatting.
+- **Source**: b0e174f1
+
+### D7: Host CPU sysfs file visibility is cached per guest CPU in a process-wide tri-state table
+
+- **What**: Cache per-`(guest CPU, HOST_CPU_FILES index)` visibility as `UNKNOWN`/`ABSENT`/`PRESENT` `AtomicU8` entries in `HOST_CPU_PRESENT` via binary search over `HOST_CPU_FILES`, probing each entry at most once through `appine_hal::cpu_sysfs_readable`.
+- **Why**: Walking `/sys/devices/system/cpu/cpu<n>/` previously ran uncached host probes for all 68 `HOST_CPU_FILES` entries during both `readdir` and follow-up `lookup` calls.
+- **Tradeoffs**: Assumes host CPU sysfs attribute presence and SELinux readability remain unchanged for the lifetime of the process.
+- **Watch out**: Hot-plugged CPUs whose `cpufreq/` files appear or disappear at runtime retain their first-probed visibility until restart.
+- **Source**: 870c9810
 
 ## Superseded
 

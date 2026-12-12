@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-17 (full mapping: 3 research concerns, 14 claims checked by 2 independent verifiers)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: per-instance EventFd ID allocation via EventFdIds for procfs fdinfo)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: EpollWatches exclusive_objects/watch_mask, SMALL_POLL stack buffers, Epoll::ready data tuples, and poll::arrived timer wake)
 
 ## Responsibilities
 
@@ -31,8 +31,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 ## Key types
 
 - `Waits` — one blocking wait: host fds with events, in-process wake objects, tracked epolls
-  joined on `Epoll::waiters`, pidfd/signalfd flags (CHILD/SIGNAL channels), the earliest timerfd
-  deadline, edge state, gated files.
+  joined on `Epoll::waiters`, pidfd/signalfd flags, the earliest timerfd deadline, edge state, gated files.
 - `Interest` — one watched file of an epoll: weak open file, events, data, `armed` (ONESHOT),
   `seen`/`drained`/`arrivals` snapshots for edge triggering, nested-generation share, captured
   `fdinfo_id` `(sdev, ino)`, `exclusive_order` (monotonic registration order for `EPOLLEXCLUSIVE`),
@@ -41,11 +40,15 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   (`VecDeque<usize>`), `dynamic` fallback list, lazy `appine_hal::HostEpoll` for host-backed
   sockets/fences, round-robin `cursor` (for dynamic/untracked scans), `base` generation, sticky
   `edge_watched`, weak `parents` (parent epolls watching this epoll, for top-down nesting checks),
-  `waiters`, and weak handle to `Kernel::epoll_watches`.
-- `EpollWatches` — per-kernel (`Kernel::epoll_watches`) wake-object, per-file (`drained` /
-  shared `HostEdges`), and edge-triggered pipe (`arrived`) subscription map marking matching
-  tracked epoll slots dirty and waking their `waiters` (and ancestors) in O(subscribers).
-- `HostPollBatch` — host poll slots paired with interest indices and guest-known bits for one scan.
+  shared `EpollParams`, `waiters`, and weak handle to `Kernel::epoll_watches`.
+- `EpollWatches` — per-kernel (`Kernel::epoll_watches`) wake-object (`by_object`), `EPOLLEXCLUSIVE`
+  wake-object (`exclusive_objects`, tracked for `has_object` and `watch_mask` without direct
+  `notify_objects` wakeups), per-file (`drained` / shared `HostEdges`), and edge-triggered pipe
+  (`arrived`) subscription map marking matching tracked epoll slots dirty and waking their
+  `waiters` (and ancestors) in O(subscribers); also caches a 64-bit Bloom `watch_mask` over
+  `by_object` and `exclusive_objects` keys synchronized with `Kernel::pipe_watch_dirty`.
+- `HostPollBatch` — host poll slots paired with interest indices, guest-known bits, and `int.data`
+  for one scan, writing `(slot, events, data)` directly to the output `Vec`.
 - `HostEdges` (on `OpenFile`) — a private edge-triggered host epoll on one host fd, accumulating
   read/write arrivals.
 - `OpenFile` fields used here: `drained` (per direction), `reads`, `exclusive_claim`, `owner`,
@@ -67,7 +70,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 - Syscalls: `ppoll` (73), `pselect6` (72), `epoll_create1` (20), `epoll_ctl` (21), `epoll_pwait`
   (22), `epoll_pwait2` (441), `eventfd2` (19), `timerfd_create` (85), `timerfd_settime` (86),
   `timerfd_gettime` (87); eventfd read/write and timerfd read through `IoPath::EventFd` and
-  `IoPath::TimerFd`; `TimerFd::fdinfo` for `kernel/procfs`.
+  `IoPath::TimerFd`; `TimerFd::fdinfo` for `kernel/procfs`. `kernel/files` routes epoll-specific ioctls to `poll::ioctl`.
 - Shared helpers: `readiness`, `poll_once`, `poll_now`, `arrivals`, `wake_objects`, `host_fd`,
   `set_temp_mask`/`restore_mask`, `deadline_ms`/`deadline_ts` (also used by AIO); for AIO's
   pending polls, `wait_aio_polls` (io_getevents) and `watch_aio_poll` (the timer thread).
@@ -88,7 +91,7 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   supply guest bits alone. A tapped UDP socket can supply both guest bits and its host fd. Other
   readiness sources include pipes (a write end `POLLOUT` with
   a free page slot, plus `POLLERR` without readers, as `pipe_poll`) and eventfd inline; timerfd
-  (expirations), inotify, signalfd, pidfd (exited), epoll (nested, up to 4 levels), PTYs
+  (expirations), inotify, signalfd, pidfd (exit and reap), epoll (nested, up to 4 levels), PTYs
   (`tty::readiness`), sockets (`net::readiness` → unix, netlink, inet, raw ICMP), message queues,
   seccomp notify, kmsg, `/dev/fuse` (`kernel/fuse`: always writable, readable while a request or
   interrupt waits, only `POLLERR` once aborted or before a mount attached it; it lists its
@@ -96,8 +99,8 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   mounts and mountinfo `POLLIN|POLLRDNORM`, sysfs and cgroup2 files readable and writable, both
   plus `POLLERR|POLLPRI` while changed, their counter as wake object and read arrival,
   `kernel/procfs`, `kernel/sysfs` and `kernel/cgroup`); `O_PATH` files `POLLNVAL`; everything else (regular files,
-  directories, other devices, other synthetic files, bpf) is always readable and writable. A report of `POLLPRI` or
-  `POLLERR` from mounts or mountinfo, by ppoll, pselect6 or epoll, takes the change in
+  directories, filesystem contexts, other devices, other synthetic files, bpf) is always readable
+  and writable. A report of `POLLPRI` or `POLLERR` from mounts or mountinfo, by ppoll, pselect6 or epoll, takes the change in
   (`took_change`, as `mounts_poll` does). The bits are each Linux
   poll operation's: eventfd, timerfd and signalfd report `POLLIN`/`POLLOUT` without the
   `RDNORM`/`WRNORM` bits, an epoll `POLLIN|POLLRDNORM`.
@@ -115,21 +118,26 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   tracked host sockets instead of copying and sorting every idle interest's wake objects or host
   fds. It calls the kernel's wait: the BKL is dropped around one host poll of all host fds plus
   the thread's event fd; the timeout is the earliest of the deadline and any timerfd deadline;
-  pidfd and signalfd waits also listen on the CHILD and SIGNAL channels. Spurious wakeups just
-  rescan. The BKL is held for every scan.
+  pidfd waits listen on CHILD and EXITED. Leader pidfds report `POLLIN | POLLRDNORM` once the
+  last thread exits and add `POLLHUP` on reap. A non-leader thread pidfd reports all three on
+  exit or loss of its TID during exec. Signalfd waits listen on SIGNAL. Spurious wakeups
+  rescan under the BKL.
 - AIO uses the same `Waits`: io_getevents waits on its pending polls' files plus the context's wake
   object (`wait_aio_polls`), and the timer thread takes each eventfd-signalling poll's host fds and
   timerfd expiration (`watch_aio_poll`), relying on its all-channel interest for the rest.
 
 ### ppoll and pselect6
 
-- `wait_ready` scans all items once, batching every host-backed fd into a single zero-timeout
-  `appine_hal::poll` (`poll_host_batch`, with per-fd fallback if the batch fails), and reuses the
-  discovered host fds when constructing `Waits` on an empty scan.
+- `wait_ready` fills a caller-owned `ready: &mut [i16]` slice (`ready.fill(0)` per pass), scanning
+  all items once, batching every host-backed fd into a single zero-timeout `appine_hal::poll`
+  (`poll_host_batch`, with per-fd fallback if the batch fails), and reusing the discovered host fds
+  when constructing `Waits` on an empty scan. Both `ppoll` and `pselect6` use `SMALL_POLL = 8`
+  stack buffers (`raw`, `wanted`, `ready`) to avoid heap allocations on small waits.
 - ppoll: `nfds` above the soft `RLIMIT_NOFILE` `EINVAL`; timespec validated (`EINVAL`) and, as
-  in every timed wait here, saturated at `KTIME_MAX` (the `kernel/time` map); each fd
-  looked up once (closed → `POLLNVAL`, negative → ignored); revents written back and counted,
-  also when the wait is interrupted (zeros, before the error is returned, as `do_sys_poll`).
+  in every timed wait here, saturated at `KTIME_MAX` (the `kernel/time` map); each non-negative fd
+  looked up once under a single `cx.fds()` borrow (closed → `POLLNVAL`, negative → ignored);
+  revents written back and counted directly from `ready` without cloning, also when the wait is
+  interrupted (zeros, before the error is returned, as `do_sys_poll`).
 - pselect6: `nfds` negative `EINVAL`, otherwise clamped to the fd table's retained capacity
   (`FdTable::capacity`, including previously occupied slots), so bits above it are neither read
   nor written back; sets read in 64-bit words; read → `IN|RDNORM|HUP|ERR|NVAL`, write →
@@ -144,11 +152,16 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 
 ### epoll
 
+- `EPIOCGPARAMS` and `EPIOCSPARAMS` get and set the eight-byte busy-poll configuration on
+  the epoll instance. It starts at zero and is shared across dup and fork. SET checks zero
+  padding, a timeout of at most `S32_MAX` microseconds and a preference of 0 or 1 before
+  checking initial-user-namespace `CAP_NET_ADMIN` for budgets above 64. The configuration
+  is stored for readback.
 - `epoll_create1`: only `O_CLOEXEC` (else `EINVAL`); attaches the epoll to `Kernel::epoll_watches`.
 - `epoll_ctl` checks in Linux 6.1's order: the event is copied first except for DEL (`EFAULT`);
   epfd, then the target (`EBADF`; `O_PATH` `EBADF`); a target that cannot be polled — regular
-  files, directories, synthetic files without a Linux poll operation (`pseudo::pollable`),
-  `/dev/null|zero|full`, loop devices and `/dev/loop-control` — `EPERM`; epfd not an epoll, or the target itself, `EINVAL`;
+  files, directories, `FileKind::FsContext` from `fsopen` or `fspick`, synthetic files without a
+  Linux poll operation (`pseudo::pollable`), `/dev/null|zero|full`, loop devices and `/dev/loop-control` — `EPERM`; epfd not an epoll, or the target itself, `EINVAL`;
   `EPOLLEXCLUSIVE` only on ADD, not on epolls, and not with ONESHOT/RDHUP/PRI (`EINVAL`); on ADD
   a cycle or combined nesting depth (receiving epoll's `parents` ancestor depth plus the target's
   subtree depth) exceeding `MAX_NESTS` (4) gives `ELOOP`, and adding/deleting a nested epoll
@@ -171,10 +184,12 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   scan the `dynamic` list (timers, signalfds, pidfds, nested epolls, `EPOLLEXCLUSIVE`, host stdio,
   `udp_tap` sockets, duplicate/non-epollable host fds, and unconnected or datagram AF_UNIX sockets); return if
   anything is ready or past the deadline; interrupted → `EINTR` (never restarted; the temporary
-  mask is kept); otherwise wait. Each 16-byte `epoll_event` is copied out to guest memory before
-  `reported` marks it (ONESHOT disarmed, ET `seen` advanced, `HostEpoll` mask synced, exclusive
-  claim taken, mounts change consumed); on `EFAULT`, a partial count is returned if any event was
-  already written, else `EFAULT`, leaving unwritten events intact.
+  mask is kept); otherwise wait. `Epoll::ready` (and `HostPollBatch::report`) returns
+  `Vec<(usize, u32, u64)>` carrying each interest's `data`, so `epoll_pwait` copies each 16-byte
+  `epoll_event` directly to guest memory without a second `ep.borrow()` or intermediate `Vec`
+  before `reported` marks it (ONESHOT disarmed, ET `seen` advanced, `HostEpoll` mask synced,
+  exclusive claim taken, mounts change consumed); on `EFAULT`, a partial count is returned if any
+  event was already written, else `EFAULT`, leaving unwritten events intact.
 - Dynamic and untracked scans with `maxevents > 1` batch eligible level-triggered host fds in a
   zero-timeout poll (`HostPollBatch`), preserving per-interest masks and guest-known bits with
   per-fd fallback on batch failure. When one epoll consumes a shared `HostEdges` event,
@@ -187,7 +202,8 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   (`HostEdges`) so each host arrival counts. While waiting, reported-and-still-ready bits are left
   out (and `HostEpoll` unarms `fd` once `POLLHUP`/`POLLERR` is seen, keeping `HostEdges` armed,
   avoiding busy loops); drains (`EpollWatches::notify_file`) and non-empty pipe arrivals
-  (`EpollWatches::notify_et_pipes`) mark tracked interests dirty and wake waiters. A pipe's read
+  (`poll::arrived` -> `edge_waiters`, `EpollWatches::notify_et_pipes`, plus waking `shared.timers`
+  when `ex_gates` or `fasync` is non-empty) mark tracked interests dirty and wake waiters. A pipe's read
   end counts writes as arrivals. Its write end counts reads that free a slot from a full pipe,
   whole slots moved by pipe-to-pipe splice and successful resizes (`Pipe::room`). Drains are
   counted for read, readv, accept, recv* and write, writev, send*, sendfile, splice, tee when they
@@ -199,7 +215,10 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   edge watching inward (and registers inner `HostEdges` and `et_pipes`). An epoll fd reports
   `POLLIN|POLLRDNORM` (6.1's ep_eventpoll_poll).
 - `EPOLLEXCLUSIVE`: an edge is the file's drain and arrival counts; each edge is claimed by one
-  epoll (level-triggered exclusive interests keep reporting to the claiming epoll). Exclusive
+  epoll (level-triggered exclusive interests keep reporting to the claiming epoll). Although
+  dynamic, `EPOLLEXCLUSIVE` interests still register their wake objects in
+  `EpollWatches::exclusive_objects` (unregistered on remove/drop) so fast pipe/PTY I/O falls back
+  to the BKL even before sleeping on an `ExGate`. Exclusive
   waiters queue on the file's `ExGate` in ascending `exclusive_order` (assigned monotonically at
   `EPOLL_CTL_ADD`, preserving Linux's stable wait-queue order instead of rotating woken waiters to
   the back) with their `wanted` mask and `seen` bits, and the timer thread (subscribed to every
@@ -211,8 +230,9 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 ### eventfd
 
 - `eventfd2` flags `EFD_SEMAPHORE|O_CLOEXEC|O_NONBLOCK` (else `EINVAL`). Read: buffer under 8
-  `EINVAL`; takes the count (or 1 in semaphore mode) or blocks/`EAGAIN`/`ERESTARTSYS`. Write: under
-  8 bytes or `u64::MAX` `EINVAL`; blocks or `EAGAIN` until the sum fits below `u64::MAX`; writing 0
+  `EINVAL`; takes the count (or 1 in semaphore mode) or blocks/`EAGAIN`/`ERESTARTSYS`.
+  `eventfd_write` requires exactly 8 bytes and returns `EINVAL` for any other size or for
+  `u64::MAX`. It blocks or returns `EAGAIN` until the sum fits below `u64::MAX`. Writing 0
   still counts as an arrival. Readiness: `POLLIN` when nonzero, `POLLOUT` below `u64::MAX - 1`
   (no `RDNORM`/`WRNORM`, as eventfd_poll); never `POLLERR`. Generations `[writes, reads]`.
 - An AIO completion with `IOCB_FLAG_RESFD` increments the counter up to `u64::MAX - 1`, advances
@@ -236,7 +256,9 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
   jump count; after a jump (the host's clock set, or the device resuming) the timer counts one
   expiration. The next read drops unread expirations, preserves any future deadline and returns
   `ECANCELED`. The guest cannot set the clock itself.
-- read: a buffer under 8 bytes is `EINVAL`; returns the expirations passed (taking them), or waits
+- Reads require 8 bytes in total. An empty readv returns 0, and a nonempty short buffer gives
+  `EINVAL`. A count can span iovecs, including a short copy on fault. Scalar and vectored AIO
+  reads use the same count. Each read takes the expirations passed, or waits
   on the timer's object with its deadline as the timeout (`EAGAIN` when nonblocking,
   `ERESTARTSYS` on a signal). A periodic timer advances by whole intervals, counting each.
   `timerfd_gettime` gives the interval and the time left (zeros when not armed).
@@ -292,7 +314,8 @@ count (`itimer`, `kernel/time`); signal delivery (`kernel/signal`).
 
 ## Confirmed bugs / technical debt
 
-- None.
+- A zero-length `write` to an eventfd returns 0 in `fs::write_file_inner` before reaching
+  `eventfd_write`. Linux 6.12 returns `EINVAL`.
 
 ## Open questions
 

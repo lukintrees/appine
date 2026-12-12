@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-11 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-24 (targeted verification only since the full mapping; latest change: capture the creator’s message queue soft limit in each new user namespace)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: PID and TGID translation, mount namespace information and descriptor iteration)
 
 ## Responsibilities
 
@@ -15,7 +15,7 @@
 - the eight kinds and where each is held;
 - creating namespaces at clone and unshare, and unshare's other copies (fd table, fs, semaphore
   exit);
-- entering them with setns through a namespace file or a pidfd, and the namespace-file ioctls;
+- entering them with setns through a namespace file or a pidfd, and namespace-file and pidfd ioctls;
 - user namespaces: ID maps and their write rules, translating IDs shown outward, and the
   capability checks against namespace owners;
 - pid namespaces: global↔local tables, translation at the boundaries, nesting and the dead state;
@@ -38,14 +38,15 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 - `NsProxy` (per task: UTS, IPC, net, cgroup, time, time-for-children), `UtsNs`, `IpcNs`,
   `CgroupNs`, `TimeNs` (offsets, frozen), `UserNs` (parent, level, owner, uid/gid maps, parent message queue charge limit, setgroups,
   whether the creator had `CAP_SETFCAP`; held in credentials), `PidNs` (parent, level, owner,
-  global↔local tables, reaper, dead; held per thread group), `MntNs` (held in `FsContext`), `NsRef`
+  global↔local tables, reaper, dead, local memfd_noexec scope; held per thread group), `MntNs` (with 64-bit monotonic
+  `unique_ns_id`; held in `FsContext`), `NsRef`
   (a strong reference to any namespace), `NsSet`; `Counted` (the eight counted kinds and their
   sysctls) and `Ucounts` (`Kernel::ucounts`: the live namespaces by kind with the (user namespace,
   user) pairs each counts for, the counts, and each user namespace's `max_*_namespaces`).
 
 ## Public entry points
 
-- **Syscalls**: `unshare`, `setns`, namespace ioctls (`NS_GET_*`); clone's `CLONE_NEW*` flags go
+- **Syscalls**: `unshare`, `setns`, namespace ioctls (`NS_GET_*`, `NS_MNT_GET_*`, `PIDFD_GET_*_NAMESPACE`); clone's `CLONE_NEW*` flags go
   through `new_user_ns`, `new_pid_ns`, `new_mnt_ns`, `new_cgroup_ns`, `check_counts` and `count`.
 - **Kernel-internal**: `syscall::ns::find` (a namespace by kind and id, for nsfs),
   `PidNs::register`/`unregister`/`vnr`/`find`/`sees`/`set_last_pid`, `TimeNs::offset`,
@@ -96,7 +97,7 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 ### setns
 
 - setns accepts a namespace file (type 0 or its own) or a pidfd (any non-empty combination of
-  types; the process's main thread must be alive and the caller allowed to ptrace it); every part
+  types; the named thread must be alive and pass the real-credential ptrace check); every part
   is validated in Linux order (`validate_nsset`: user, mount, UTS, IPC, pid, cgroup, net, time)
   before anything switches, then all switch together (entering a user namespace clears `dumpable`
   and `pdeathsig` when `!new.caps_subset_of(&old)` in `kernel/cred`; entering a mount namespace
@@ -128,6 +129,11 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
   exit); registering into a dead namespace is `ENOMEM`; procfs instances number by the mounting
   process's namespace, while `ns_last_pid` and loadavg follow the reader.
 
+- `PidNs::memfd_noexec_scope` returns the maximum setting up the ancestor chain. The initial
+  namespace starts at 0 and is shared by host-launched processes. A new namespace copies its
+  parent's effective scope. `set_memfd_noexec_scope` accepts values from the current parent
+  floor through 2. A local write affects descendants and leaves ancestors unchanged.
+
 ### Time namespaces
 
 - Monotonic and boottime offsets are added to clock reads (and `/proc/uptime`,
@@ -135,9 +141,28 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 
 ### Namespace files
 
+- The ten `PIDFD_GET_*_NAMESPACE` ioctls open a live target thread's namespace read-only and
+  close-on-exec. Nonzero arguments return `EINVAL`, an exited task returns `ESRCH`, and denied
+  filesystem-credential ptrace access returns `EACCES`. The two children selectors open ordinary
+  pid or time namespace files, including a new child pid namespace before its first fork.
+  `PIDFD_GET_INFO` is outside the 6.12 ABI and returns `ENOTTY`.
+
 - `/proc/<pid>/ns/*` link into nsfs; open files and bind mounts hold the namespace
   (`NsRef`), so `setns` works after its processes exit (`ip netns add`); mqueue and procfs mounts
-  also hold their namespace.
+  also hold their namespace. The namespace-file ioctls support `NS_GET_USERNS`, `NS_GET_PARENT`,
+  `NS_GET_NSTYPE` and `NS_GET_OWNER_UID`. On a mount namespace fd, `NS_GET_MNTNS_ID` returns
+  the 64-bit unique mount namespace ID.
+- `NS_GET_{PID,TGID}_{FROM,IN}_PIDNS` take a PID by value. FROM looks it up in the fd's
+  namespace and returns a number in the caller's active namespace. IN reverses the translation.
+  Both accept live worker TIDs and unreaped leaders. TGID returns the leader's number.
+  A missing or invisible task gives `ESRCH`, and another namespace kind gives `EINVAL`.
+- `NS_MNT_GET_INFO` writes a 16-byte record containing its size, the attached mount count
+  and the unique mount namespace ID.
+  `NS_MNT_GET_NEXT` and `NS_MNT_GET_PREV` require the initial PID namespace and initial-user-namespace
+  `CAP_SYS_ADMIN` before checking the fd kind or size. They open the adjacent live non-anonymous
+  mount namespace read-only and close-on-exec, with `ENOENT` at either end. All three require
+  an encoded size of at least 16 and preserve any buffer tail. Only the walks accept a null
+  output pointer. The post-6.12 `NS_GET_ID` returns `ENOTTY`.
 
 ## Dependencies (inbound / outbound)
 
@@ -152,7 +177,7 @@ addresses and ports (`kernel/netns`), IPC objects (`kernel/ipc`), the cgroup tre
 
 ### Outbound
 
-- `kernel/mount` (`copy_ns`, `find_ns`, `pinned_ns`, `ns_root`), `kernel/netns` (new network
+- `kernel/mount` (`copy_ns`, `find_ns`, `pinned_ns`, `ns_root`, `count_in`, `adjacent_ns`), `kernel/netns` (new network
   namespaces), `kernel/ipc` (new IPC namespaces, `Ipc::exit`), `kernel/cgroup` (cgroup namespace
   roots), `kernel/cred` (credentials and capability sets), `kernel/mm` (`vdso_syscalls`),
   `kernel/process` (thread groups, `fast_changed`, ptrace access for a pidfd's setns).

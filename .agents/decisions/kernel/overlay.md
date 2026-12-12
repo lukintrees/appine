@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/overlay"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Overlay decisions made before kernel/overlay was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D39, D40 and D49; those tagged `kernel/process` live in `.agents/decisions/kernel/process.md`: D45 and D46.
 
@@ -39,5 +39,38 @@
 - **Watch out**: Validate recorded origins against the mounted lower roots and pin raw node IDs across waits.
 - **Source**: ec233137, 4e279fa9, eea43393, ab417943
 
+### D5: Overlay instances cache origin, impure and opaque upper xattrs with rollback-safe updates
+
+- **What**: Cache three-state `origins` (`Absent`/`Invalid`/`Valid`), `impure`, and `opaque` private xattrs per overlay `Instance`, evicting `impure` inside external transactions (`mark_impure`), publishing `true` only after commit, and clearing entries via `forget_upper` on upper removals or overwrites.
+- **Why**: Positive-only `origins` caching and uncached `impure`/`opaque` queries ran SQLite `get_xattr` on every upper lookup and cold `readdir` entry.
+- **Tradeoffs**: Each mounted overlay instance retains modest per-mount cache memory proportional to accessed upper inodes until unmount or remount.
+- **Watch out**: Any new direct upper-layer xattr mutation bypassing `overlay.rs` helpers must invalidate the matching `Instance` cache entry.
+- **Source**: b38371ff
+
+### D6: Both mount APIs use the same rules for regular and data-only layers
+
+- **What**: Parse `lowerdir=` lists with `::` for data-only paths or append individual `lowerdir+` and `datadir+` paths, splitting escaped options and path segments as borrowed slices.
+- **Why**: Sharing the parser keeps `mount(2)` and `fsconfig` consistent and avoids allocating a buffer for each segment.
+- **Tradeoffs**: Mountinfo retains the supplied list or append syntax and prints literal equals signs in option values.
+- **Watch out**: Appends after `lowerdir=` are invalid, and data-only layers must follow regular lowers with `metacopy=on` and cannot use `redirect_dir=off` or `nofollow`.
+- **Source**: ef32d35f, 3caca004
+
+### D7: Overlay mount options follow Linux 6.12 verity, UUID and credential rules
+
+- **What**: Accept `verity=off` and all four UUID modes, return `EOPNOTSUPP` for `verity=on` or `require`, and return `EINVAL` for invalid modes or `override_creds`.
+- **Why**: The store lacks fs-verity support, and Linux first accepted `override_creds` in 6.15.
+- **Tradeoffs**: Mountinfo omits `uuid=auto` and prints explicit `on`, `off` or `null` as supplied.
+- **Watch out**: Linux can show a different UUID mode depending on the backing filesystem and whether the overlay has an upper layer.
+- **Source**: ef32d35f
+
+### D8: Ephemeral tmpfs lower origins use versioned `OVL\x02` handles bound to the store instance
+
+- **What**: Retain `ORIGIN_V1` (`OVL\x01` + `ino`) for persistent lowers and add `ORIGIN_EPHEMERAL_V1` (`OVL\x02` + `ino` + 16-byte `Store::ephemeral_id`), enforcing `lower < upper` within the same allocator and `lower != upper` across allocators in `validate_origin`.
+- **Why**: Ephemeral tmpfs lowers use high inode numbers (`>= 1<<61`) that failed `lower >= upper` against small SQLite upper rowids, while dropping ordering alone would let persisted ephemeral origins alias newly allocated tmpfs inodes after a `Store` restart.
+- **Tradeoffs**: Ephemeral copy-up origin xattrs grow from 12 to 28 bytes and are invalidated on `Store` restart, matching Linux's tmpfs superblock UUID invalidation across reboots.
+- **Watch out**: Keep `ORIGIN_V1` unchanged for persistent rootfses and validate `Store::ephemeral_id` on every ephemeral origin decode.
+- **Source**: 9901a67d
+
 ## Superseded
 - ~~Always sharing the lower regular-file object on copy-up (df6ee70; kernel/vfs D40)~~ → replaced by **D2** in 01bfd882 (2026-11-12)
+- ~~Positive-only `origins` caching and uncached `impure`/`opaque` SQLite lookups (D4 in part, eea43393)~~ → replaced by **D5** in b38371ff (2026-11-27)

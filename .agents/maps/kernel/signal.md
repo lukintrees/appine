@@ -5,12 +5,12 @@
 >
 > Verified: 2026-11-23 (full mapping: 5 research concerns; 16 claims checked by 3 independent verifiers — 12 confirmed and 4 partial, all corrected below; bugs and debts recorded)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: unified Pending queue for standard and RT siginfos with peek() for PTRACE_PEEKSIGINFO)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: core-pattern CPU ID and printk record and formatting limits)
 
 ## Responsibilities
 
 `kernel/signal` covers how guest code is interrupted, notified, faulted and dumped, plus the
-guest-facing Linux 6.1 ABI contract, unimplemented-path telemetry and host debug tracing:
+guest-facing Linux 6.12 ABI contract, unimplemented-path telemetry and host debug tracing:
 
 - signal state, generation, queueing, job control, delivery, shared-pending retargeting, signal
   syscalls, `SignalFd`, and signal transitions across `clone`/`unshare`/`execve`;
@@ -20,7 +20,7 @@ guest-facing Linux 6.1 ABI contract, unimplemented-path telemetry and host debug
 - integration with `kernel/vdso`'s sigreturn trampoline and `kernel/ptrace`'s delivery/group stops;
 - arm64 ELF core dumps (`coredump.rs`);
 - the printk-style kernel log (`/dev/kmsg`, `syslog(2)`, `/proc/kmsg`);
-- the Linux 6.1 ABI contract (`uname`, `Errno`, `ENOSYS` policy, time-modification refusals),
+- the Linux 6.12 ABI contract (`uname`, `Errno`, `ENOSYS` policy, time-modification refusals),
   unimplemented-path tracking (`Stubs`), and host-stderr debug/strace output (`APPINE_LOG`,
   `APPINE_STRACE`).
 
@@ -85,8 +85,8 @@ construction (`kernel/vdso`).
 
 - Permissions (`may_kill` / `Cred::may_signal`): same thread group, `euid`/`ruid` matching target
   `suid`/`ruid` or `CAP_KILL` over target's user namespace, or `SIGCONT` within the same session.
-  `tkill`/`tgkill`/`rt_tgsigqueueinfo` check target thread credentials; `kill`/`rt_sigqueueinfo`/
-  `pidfd_send_signal` check the thread group's main-thread credentials; `kill(1, ...)` checks
+  `tkill`/`tgkill`/`rt_tgsigqueueinfo` and thread-directed pidfd signals check the target thread's
+  credentials. Process-directed sends check each target group's leader credentials; `kill(1, ...)` checks
   against `Cred::root()`.
 - Target preparation (`for_target`): retargets `si_uid` across user namespaces (65534 overflow),
   translates kernel-populated `si_pid` (`InfoFields::Kill`) into the target's pid namespace at all
@@ -107,7 +107,7 @@ construction (`kernel/vdso`).
   queue instead of delivering corrupted `SI_USER` info (`F_SETSIG` falls back to `SIGIO` with
   `SI_KERNEL`, matching Linux 6.1's `send_sigio_to_task`), while `tkill`/`tgkill` on RT signals and
   `rt_sigqueueinfo`/`rt_tgsigqueueinfo`/`pidfd_send_signal` with non-`SI_USER` `uinfo` return
-  `EAGAIN`.
+  `EAGAIN`. A pidfd process-group send succeeds if any permitted member accepts the signal.
 - Waking & retargeting: `send_to_task` wakes the thread if unblocked; `send_group` picks the first
   thread with the signal unmasked and not in a ptrace stop (`send_cpu_timer` rotates among running
   unmasked threads via a global counter); if none qualifies, requests `wake::SIGNAL`. `retarget`
@@ -206,9 +206,15 @@ construction (`kernel/vdso`).
   (accepting any tid -> its group, including zombies), `0`, `-1` (all except init and self), and
   `< -1`; `tkill`/`tgkill` send `SI_TKILL`; `rt_sigqueueinfo`/`rt_tgsigqueueinfo`/
   `pidfd_send_signal` (supporting `Pidfd` and `/proc/<tid>` directory fds with `Weak` group check)
-  preserve `InfoFields::User` (`si_errno`, `si_pid`/`si_uid`, bytes 24..48).
-- `signalfd4`: opened `O_RDWR` (writes `EINVAL`, seeks `ESPIPE`, AIO `EINVAL`); reads dequeue
-  matching signals from calling thread then group in 128-byte `signalfd_siginfo` layout; polls
+  preserve `InfoFields::User` (`si_errno`, `si_pid`/`si_uid`, bytes 24..48). A thread pidfd defaults
+  to its thread, a process pidfd or proc directory to its thread group. One scope flag can select
+  the thread, its thread group, or the process group whose PGID equals the named TID. An invisible
+  target returns `EINVAL`. With null siginfo, thread sends use `SI_TKILL` and group sends use
+  `SI_USER`. Nonnegative user-supplied codes and `SI_TKILL` require the caller's
+  own TID and a thread or thread-group scope.
+- `signalfd4`: opened `O_RDWR` (writes `EINVAL`, seeks `ESPIPE`); reads dequeue
+  matching signals from calling thread then group in 128-byte `signalfd_siginfo` layout. Readv can
+  scatter records across iovecs and returns only complete records. Native AIO accepts scalar and vectored reads. The file polls
   `POLLIN` alone (using `task::current()` on guest threads, fallback `group` off-thread) with
   `wake::SIGNAL` and `wake::of(s)` for mask updates.
 - `execve`/`execveat`: unshares `sighand`, calls `reset_on_exec` (caught -> default, `SIG_IGN`
@@ -227,7 +233,7 @@ construction (`kernel/vdso`).
 - Arms `group.core` under BKL before releasing BKL to wait uninterruptibly on `wake::EXITED` while
   siblings save `ThreadCore` in `task::exit`.
 - Expands `core_pattern` (max 127 B, root-writable 0644 sysctl: `%%`, `%p`, `%P`, `%i`, `%I`,
-  `%u`, `%g`, `%s`, `%t`, `%h`, `%e`, `%E`, `%c`, `%d`) plus `.pid` when `core_uses_pid` and no
+  `%u`, `%g`, `%s`, `%t`, `%h`, `%e`, `%E`, `%c`, `%C` for the first CPU in the dumping thread’s affinity mask, `%d`) plus `.pid` when `core_uses_pid` and no
   pid token. Under `SUID_DUMP_ROOT` (`2`, set from `/proc/sys/fs/suid_dumpable`), non-pipe patterns
   must be absolute paths (relative paths log a `WARNING` to `klog` and skip), existing files are
   not unlinked (`O_EXCL` prevents clobbering), and `fsuid` is temporarily overridden to root (`0`).
@@ -243,32 +249,32 @@ construction (`kernel/vdso`).
 ### Kernel log
 
 - `Klog` ring buffer: `128 KiB` data ring (charging `(8 + text.len()).div_ceil(8) * 8` bytes per
-  record), max `4096` records, NUL-cut and capped at `991` bytes, monotonic timestamps, oldest
+  record), max `4096` records, NUL-cut and capped at `1023` bytes before stripping a trailing newline, monotonic timestamps, oldest
   evicted first; unfinalized trailing record (no `\n`) hidden by `visible()` until another record
   arrives. `LOG_CONT` is never set (no continuation merging), and `printk_time` defaults to `true`
-  with no sysfs knob exposing it.
-- Kernel writers: `KmsgFile::drop` ratelimit warning, `CAP_SYS_ADMIN` syslog deprecation warning,
+  with no sysfs knob exposing it. Syslog formats each record with prefixes in a 2048-byte buffer.
+- Kernel writers: `KmsgFile::drop` ratelimit warning,
   `show_unhandled`, seccomp `audit: type=1326` records (`KERN_NOTICE`), `suid_dumpable=2` unsafe
   `core_pattern` warning, OOM killer, `bug::log` (also reads back via `lines_from`), BKL watchdog,
   cgroup pids fork rejection, and low-port remap notice. Host kernel log is not exposed.
 - `/dev/kmsg` (char `1:11`, 0644): per-open sequence, `EPIPE` on evicted records, `EINVAL` on a
   non-zero short read buffer (record still consumed; zero-length `read` returns `Ok(0)` early),
-  offset-0 seeks (`SEEK_SET`/`SEEK_DATA`/`SEEK_END`), write prefix `<pri>` parsing (`> 992` ->
+  offset-0 seeks (`SEEK_SET`/`SEEK_DATA`/`SEEK_END`), write prefix `<pri>` parsing (`> 1024` ->
   `EINVAL`, 10/5 s ratelimit reporting drops on close; zero-length `write` logs an empty
   unfinalized record while zero-total `writev` returns 0 without logging, matching Linux 6.1's
   `vfs_write` vs `do_iter_write`), polls `POLLIN|POLLRDNORM` (+ `POLLERR|POLLPRI` on missed
   records). `printk_devkmsg=off` makes open `EPERM`.
 - `syslog(2)` & `/proc/kmsg` (0400): share `syslog_seq`/`syslog_partial` cursor; `READ_ALL`/
   `READ_CLEAR`/`CLEAR` use `clear_seq`; actions 6/7/8 update `Kernel::printk` console loglevel
-  state (no console sink). Permissions enforce `dmesg_restrict`, `CAP_SYSLOG`, and deprecated
-  `CAP_SYS_ADMIN` fallback (one-time warning).
+  state (no console sink). Restricted actions and opening `/proc/kmsg` require `CAP_SYSLOG` in the
+  initial user namespace. `READ_ALL`, `SIZE_BUFFER` and read access to `/dev/kmsg` are
+  unprivileged when `dmesg_restrict` is zero.
 
 ### ABI contract, unimplemented paths and debug tracing
 
-- `uname` reports `Linux`, UTS nodename, `6.1.0-appine`, `#1 SMP PREEMPT appine`, `aarch64`, UTS
+- `uname` reports `Linux`, UTS nodename, `6.12.0-appine`, `#1 SMP PREEMPT appine`, `aarch64`, UTS
   domainname, matching `/proc/version` and `/proc/sys/kernel/{osrelease,ostype,version}`.
-  Unspecified behavior targets Linux 6.1 (with deliberate newer exceptions: `cachestat`,
-  `/proc/<pid>/fd` mount points, time-ns relaxations, `RWF_NOAPPEND`, `nlctrl`).
+  Unspecified behavior targets Linux 6.12.
 - Unknown syscalls return `ENOSYS` from `syscall::dispatch`'s default arm and record
   `Stub::Syscall(nr)` (except `NO_SYSCALL` = `u64::MAX`). `FUSE_RETRY` (600) is absorbed in
   `syscall::dispatch`'s retry loop (max 16384 retries -> `EIO`).
@@ -328,9 +334,9 @@ construction (`kernel/vdso`).
   core dumps and `PTRACE_EVENT_EXIT` observe `orig_x0` and PC at `svc`.
 - `coredump::dump` arms `group.core` under BKL before waiting uninterruptibly on `wake::EXITED`;
   `stub::record` and `klog::emit` use `try_borrow_mut()` to avoid re-entrant panics.
-- Version literal `"6.1.0-appine"` is duplicated across `syscall/misc.rs`, `pseudo.rs` and
+- Version literal `"6.12.0-appine"` is duplicated across `syscall/misc.rs`, `pseudo.rs` and
   `signal.rs` (and `"#1 SMP PREEMPT appine"` across `syscall/misc.rs` and `pseudo.rs`, while
-  `signal.rs` prints `#1`) and must be updated together.
+  `signal.rs` prints `#1`) and must be updated together with the vDSO Linux version note.
 - `APPINE_LOG` and `APPINE_STRACE` are read once per host process (`OnceLock`); `android`
   `adjtimex` must stay synthesized because Android app seccomp kills `SYS_adjtimex` with `SIGSYS`.
 

@@ -842,7 +842,7 @@ fn open_fuse_snapshot(
     let file = host
         .try_clone()
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    Ok((Executable::open(file)?.ephemeral(), st, nosuid))
 }
 
 /// A deleted program file ([`crate::pseudo::PseudoNode::OpenExe`], obtained by following
@@ -869,10 +869,7 @@ pub(crate) fn open_exe_file(
         return Err(Errno::EACCES);
     }
     let nosuid = flags & crate::vfs::ms::NOSUID != 0;
-    let file = host
-        .try_clone()
-        .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    Ok((reopen_store_executable(vfs, ino, host)?, st, nosuid))
 }
 
 /// Executing through an open file (fexecve, execveat's `AT_EMPTY_PATH`, `/proc/<pid>/fd/<n>`):
@@ -905,10 +902,19 @@ pub(crate) fn open_open_file(
         return Err(Errno::EACCES);
     }
     let nosuid = flags & crate::vfs::ms::NOSUID != 0;
-    let file = file
+    Ok((reopen_store_executable(vfs, ino, file)?, st, nosuid))
+}
+
+fn reopen_store_executable(vfs: &Vfs, ino: Ino, host: &File) -> Result<Executable, Errno> {
+    let file = host
         .try_clone()
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    let exe = Executable::open(file)?;
+    Ok(if vfs.store().is_ephemeral(ino) {
+        exe.ephemeral()
+    } else {
+        exe
+    })
 }
 
 /// [`open_executable`], keeping only the file itself.
@@ -996,7 +1002,7 @@ fn open_fuse(
     let mut st = fuse::cached_attr(vfs, id)?.stat();
     st.ino = fuse::key(id);
     let file = fuse::program(id).ok_or_else(|| fuse::need(fuse::Query::Program(id)))?;
-    Ok((Executable::open(file)?, st, nosuid))
+    Ok((Executable::open(file)?.ephemeral(), st, nosuid))
 }
 
 /// The last component of a program path, truncated to 15 bytes (`comm`).
@@ -1046,6 +1052,7 @@ pub(crate) fn finish_group(
         let g = group.borrow();
         (g.tgid, g.pgid, g.sid)
     };
+    k.console_meta_changed();
     step(k, tgid, 1, "releasing AIO contexts", |k| {
         let contexts = std::mem::take(&mut group.borrow_mut().aio);
         crate::syscall::aio_released(k, contexts);
@@ -1257,9 +1264,11 @@ fn release_ctty(k: &Kernel, group: &Rc<RefCell<ThreadGroup>>) {
         if t.session != Some(sid) {
             return;
         }
-        t.session = None;
-        t.fg.take()
+        let fg = t.fg;
+        t.set_session_fg(None, None);
+        fg
     };
+    k.console_meta_changed();
     for g in k.groups.values() {
         let mut g = g.borrow_mut();
         if g.sid == sid {

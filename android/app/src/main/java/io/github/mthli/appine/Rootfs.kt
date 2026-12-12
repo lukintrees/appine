@@ -2,26 +2,30 @@ package io.github.mthli.appine
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import androidx.core.content.edit
 import io.github.mthli.appine.Rootfs.BASH_HOOK
+import io.github.mthli.appine.Rootfs.DEBIAN_BASH_HOOK
 import io.github.mthli.appine.Rootfs.RESUMES
 import io.github.mthli.appine.Rootfs.UNMARKED_PROFILE
-import io.github.mthli.appine.Rootfs.configure
+import io.github.mthli.appine.Rootfs.ensureShellRcHooks
 import io.github.mthli.appine.Rootfs.fetch
 import io.github.mthli.appine.Rootfs.writeProfile
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.SyncFailedException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.thread
 import kotlin.concurrent.write
@@ -35,12 +39,26 @@ import kotlin.concurrent.write
  */
 internal object Rootfs {
     private const val TAG = "Rootfs"
+    private const val TRASH_MARKER = ".trash-"
+
+    /** Serializes background deletion of retired rootfs trees so swaps and cancellations return promptly. */
+    private val cleanup = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "appine-rootfs-cleanup").apply { isDaemon = true }
+    }
+    private val trashSeq = AtomicLong(0)
 
     /**
      * A tarball to download: `urls` are several sources of the same file; the digest is fixed, so
      * any of them is equally trustworthy.
      */
     data class Download(val urls: List<String>, val sha256: String, val size: Long)
+
+    enum class Mirror(val label: Int, val alpineHost: String, val debianHost: String = alpineHost) {
+        OFFICIAL(R.string.mirror_official, "dl-cdn.alpinelinux.org", "deb.debian.org"),
+        TUNA(R.string.mirror_tuna, "mirrors.tuna.tsinghua.edu.cn"),
+        USTC(R.string.mirror_ustc, "mirrors.ustc.edu.cn"),
+        ALIYUN(R.string.mirror_aliyun, "mirrors.aliyun.com"),
+    }
 
     /**
      * The distros to choose from. `mirrors` is the built-in mirror list (the first one, the
@@ -50,18 +68,13 @@ internal object Rootfs {
     enum class Distro(
         val label: String,
         val download: Download?,
-        val mirrors: List<String>,
+        val sourcesPath: String,
         val probe: String,
     ) {
         ALPINE(
             "Alpine Linux ${BuildConfig.ALPINE_BRANCH.removePrefix("v")}",
             null,
-            listOf(
-                "https://dl-cdn.alpinelinux.org/alpine",
-                "https://mirrors.tuna.tsinghua.edu.cn/alpine",
-                "https://mirrors.ustc.edu.cn/alpine",
-                "https://mirrors.aliyun.com/alpine",
-            ),
+            "/etc/apk/repositories",
             "${BuildConfig.ALPINE_BRANCH}/main/aarch64/APKINDEX.tar.gz",
         ),
 
@@ -80,12 +93,7 @@ internal object Rootfs {
                 "dfb68c024d5cdf4872bb7f0be8d63874aa6d0b7a0050f1b06169573e34ea543a",
                 49_776_179,
             ),
-            listOf(
-                "deb.debian.org",
-                "mirrors.tuna.tsinghua.edu.cn",
-                "mirrors.ustc.edu.cn",
-                "mirrors.aliyun.com",
-            ),
+            "/etc/apt/sources.list.d/debian.sources",
             "debian/dists/trixie/InRelease",
         ),
 
@@ -94,11 +102,10 @@ internal object Rootfs {
          * ARM keyring, bash, core utilities, sudo. Not the official
          * `ArchLinuxARM-aarch64-latest.tar.gz`, which has no pinned digest, weighs about 0.9 GB and
          * carries systemd and no `/etc/inittab` (the kernel's boot parser reads the latter).
-         * Appine hosts the tarball as a release asset. The mirrors are base URLs ending in
-         * `/archlinuxarm`, like Alpine's. The official host is left out: its https certificate
-         * names `archlinuxarm.org` rather than the `mirror.` host, and its http redirects to a
-         * 404. The four listed serve the same tree over https, so the packages' signatures are
-         * the only check that matters.
+         * Appine hosts the tarball as a release asset. The mirrors are the shared hosts with the
+         * `/archlinuxarm` path appended, like Alpine's; the official host serves no Arch tree, so
+         * its probe fails and pacman skips it, and the four listed serve the same tree over https,
+         * so the packages' signatures are the only check that matters.
          */
         ARCH(
             "Arch Linux ARM",
@@ -110,18 +117,34 @@ internal object Rootfs {
                 "28a904b668ddd05de20deff533eb181df3e02b38888e5fb868111663fdd151e9",
                 90_074_215,
             ),
-            listOf(
-                "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm",
-                "https://mirrors.ustc.edu.cn/archlinuxarm",
-                "https://mirrors.aliyun.com/archlinuxarm",
-                "https://mirrors.nju.edu.cn/archlinuxarm",
-            ),
+            "/etc/pacman.d/mirrorlist",
             "aarch64/core/core.db",
         ),
+        ;
+
+        fun address(mirror: Mirror): String = when (this) {
+            ALPINE -> "https://${mirror.alpineHost}/alpine"
+            DEBIAN -> mirror.debianHost
+            ARCH -> "https://${mirror.alpineHost}/archlinuxarm"
+        }
+
+        val mirrors: List<String> get() = Mirror.entries.map(::address)
     }
 
-    /** Thrown when a download is aborted ([download]'s `cancelled` returns true). */
+    /** Thrown when a download or backup operation is cancelled. */
     class Cancelled : IOException("cancelled")
+
+    /** Structured reasons a backup export or import failed. */
+    enum class BackupFailure {
+        NO_SPACE,
+        UNSUPPORTED_DISTRO,
+        WRONG_ARCHITECTURE,
+        INVALID_ARCHIVE,
+    }
+
+    /** Typed backup failure mapped from native error codes for localized UI messages. */
+    class BackupError(val failure: BackupFailure, message: String, cause: Throwable? = null) :
+        IOException(message, cause)
 
     /** The server sent more than the pinned length ([fetch]); resuming would not help. */
     private class Oversize(message: String) : IOException(message)
@@ -208,6 +231,217 @@ internal object Rootfs {
     }
 
     /**
+     * Completes or rolls back an interrupted backup store swap before [isReady] / startup runs:
+     * restores `rootfs.old` if the process died between the two renames, and retires leftover
+     * `rootfs.tmp` / `rootfs.old` / `rootfs.trash-*` directories once `rootfs/meta.db` is present.
+     */
+    fun recoverSwap(context: Context) = recoverSwap(
+        store = store(context),
+        retire = { deleteInBackground(it, "leftover ${it.path}") },
+    )
+
+    internal fun recoverSwap(
+        store: File,
+        syncParent: (File) -> Unit = ::syncDir,
+        retire: (File) -> Unit = { it.deleteQuietly("leftover ${it.path}") },
+    ) {
+        val toRetire = access.write {
+            val parent = store.parentFile ?: return@write emptyList()
+            val tmp = File(parent, "${store.name}.tmp")
+            val old = File(parent, "${store.name}.old")
+            if (!isReady(store) && isReady(old)) {
+                store.deleteQuietly("partial ${store.path} during swap recovery")
+                if (old.renameTo(store)) {
+                    syncParent(parent)
+                } else {
+                    Log.w(TAG, "cannot restore ${old.path} to ${store.path}")
+                }
+            }
+            if (!isReady(store)) return@write emptyList()
+            buildList {
+                for (stale in listOf(tmp, old)) {
+                    stageForCleanup(stale, store.name, "leftover ${stale.path}")?.let(::add)
+                }
+                for (trash in trashDirs(parent, store.name)) {
+                    if (trash !in this) add(trash)
+                }
+            }
+        }
+        for (dir in toRetire) retire(dir)
+    }
+
+    @SuppressLint("ApplySharedPref") // Must be durable alongside the swapped rootfs
+    private fun commitDistro(context: Context, distro: Distro) {
+        prefs(context).edit(commit = true) { putString(KEY_DISTRO, distro.name) }
+    }
+
+    /**
+     * Streams the stopped store at [store] as a PAX `.tar.gz` archive into [pfd] under the write
+     * lock (excluding DocumentsProvider opens while reading the store). Flushes [pfd] when
+     * supported. Blocks; call on a background thread.
+     */
+    @Throws(IOException::class)
+    fun exportBackup(
+        context: Context,
+        pfd: ParcelFileDescriptor,
+        cancelFlag: Long,
+        onProgress: BackupProgress?,
+        store: File = store(context),
+        onFinalizing: () -> Unit = {},
+    ) = access.write {
+        runBackupNative { Native.exportRootfs(store.path, pfd.fd, cancelFlag, onProgress) }
+        onFinalizing()
+        try {
+            pfd.fileDescriptor.sync()
+        } catch (_: SyncFailedException) {
+            // SAF pipes and virtual providers may not support fsync on their descriptor.
+        }
+    }
+
+    /**
+     * Imports a `.tar.gz` backup from [pfd] into `rootfs.tmp`, validates the distro and aarch64
+     * `/bin/sh`, syncs durability, and atomically swaps it into [store] under [access]. On any
+     * error or cancellation prior to swap, retires `rootfs.tmp` and leaves [store] untouched.
+     * Returns the detected [Distro]. Blocks; call on a background thread.
+     */
+    @Throws(IOException::class)
+    fun importBackup(
+        context: Context,
+        pfd: ParcelFileDescriptor,
+        cancelFlag: Long,
+        onProgress: BackupProgress?,
+        store: File = store(context),
+        isCancelled: () -> Boolean = { false },
+        onFinalizing: () -> Unit = {},
+    ): Distro {
+        val parent = store.parentFile ?: throw IOException("store has no parent directory")
+        val tmp = File(parent, "${store.name}.tmp")
+        val old = File(parent, "${store.name}.old")
+        awaitCleanup()
+        tmp.deleteRecursively()
+        for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
+        try {
+            runBackupNative { Native.importRootfsFd(tmp.path, pfd.fd, cancelFlag, onProgress) }
+            if (isCancelled()) throw Cancelled()
+            onFinalizing()
+            val distroName = runBackupNative { Native.validateBackupStore(tmp.path) }
+            val distro = when (distroName) {
+                "alpine" -> Distro.ALPINE
+                "debian" -> Distro.DEBIAN
+                else -> throw BackupError(BackupFailure.INVALID_ARCHIVE, "unknown backup distro: $distroName")
+            }
+            if (isCancelled()) throw Cancelled()
+            Native.syncRootfs(tmp.path)
+            if (isCancelled()) throw Cancelled()
+            swapStore(
+                tmp = tmp,
+                store = store,
+                old = old,
+                onSwapped = { if (store == store(context)) commitDistro(context, distro) },
+                retireOld = { deleteInBackground(it, "old rootfs ${it.path}") },
+            )
+            return distro
+        } catch (e: Throwable) {
+            stageForCleanup(tmp, store.name, "aborted ${tmp.path}")?.let {
+                deleteInBackground(it, "aborted ${it.path}")
+            }
+            throw e
+        }
+    }
+
+    /**
+     * Atomically replaces [store] with staged [tmp] under [access], rolling back to [old] if the
+     * second rename fails, advancing [generation], invoking [onSwapped] after directory sync, and
+     * renaming [old] aside for [retireOld] outside the write lock.
+     */
+    @Throws(IOException::class)
+    internal fun swapStore(
+        tmp: File,
+        store: File,
+        old: File,
+        syncParent: (File) -> Unit = ::syncDir,
+        rename: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+        onSwapped: () -> Unit = {},
+        retireOld: (File) -> Unit = { it.deleteQuietly("old rootfs ${it.path}") },
+    ) {
+        val toRetire = access.write {
+            val parent = store.parentFile ?: throw IOException("store has no parent directory")
+            old.deleteQuietly("stale ${old.path}")
+            val hadStore = store.exists()
+            if (hadStore && !rename(store, old)) {
+                throw IOException("cannot move existing rootfs aside")
+            }
+            if (!rename(tmp, store)) {
+                if (hadStore && old.exists() && !rename(old, store)) {
+                    Log.e(TAG, "cannot restore ${old.path} to ${store.path} after failed swap")
+                }
+                throw IOException("cannot move imported rootfs into place")
+            }
+            syncParent(parent)
+            onSwapped()
+            generation++
+            stageForCleanup(old, store.name, "old rootfs ${old.path}", rename)
+        }
+        if (toRetire != null) retireOld(toRetire)
+    }
+
+    /**
+     * Renames [dir] to a unique sibling trash name so deletion can happen outside [access] or on
+     * [cleanup], falling back to inline deletion if renaming fails.
+     */
+    private fun stageForCleanup(
+        dir: File,
+        storeName: String,
+        what: String,
+        rename: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+    ): File? {
+        if (!dir.exists()) return null
+        val parent = dir.parentFile
+        if (parent != null) {
+            val trash = trashDir(parent, storeName)
+            if (rename(dir, trash)) return trash
+        }
+        dir.deleteQuietly(what)
+        return null
+    }
+
+    private fun trashDir(parent: File, storeName: String): File =
+        File(parent, "$storeName$TRASH_MARKER${System.nanoTime()}-${trashSeq.incrementAndGet()}")
+
+    private fun trashDirs(parent: File, storeName: String): List<File> {
+        val prefix = "$storeName$TRASH_MARKER"
+        return parent.listFiles { f -> f.name.startsWith(prefix) }?.toList().orEmpty()
+    }
+
+    private fun deleteInBackground(dir: File, what: String = dir.path) {
+        cleanup.execute { dir.deleteQuietly(what) }
+    }
+
+    /** Waits for queued background deletions so their disk space is available before a new import or reset. */
+    private fun awaitCleanup() {
+        runCatching { cleanup.submit {}.get() }
+    }
+
+    private inline fun <R> runBackupNative(block: () -> R): R = try {
+        block()
+    } catch (e: IOException) {
+        throw mapBackupError(e)
+    }
+
+    private fun File.deleteQuietly(what: String) {
+        if (exists() && !deleteRecursively()) Log.w(TAG, "cannot delete $what")
+    }
+
+    internal fun mapBackupError(e: IOException): IOException = when (val msg = e.message) {
+        "backup:canceled" -> Cancelled()
+        "backup:nospace" -> BackupError(BackupFailure.NO_SPACE, msg, e)
+        "backup:unsupported_distro" -> BackupError(BackupFailure.UNSUPPORTED_DISTRO, msg, e)
+        "backup:wrong_architecture" -> BackupError(BackupFailure.WRONG_ARCHITECTURE, msg, e)
+        "backup:invalid_archive" -> BackupError(BackupFailure.INVALID_ARCHIVE, msg, e)
+        else -> e
+    }
+
+    /**
      * Imports [distro] into store [store] (by default the one the app uses). It is first imported
      * into a temporary directory and renamed when done, so a kill midway means starting over next
      * time, with the same distro ([importing]). The tarball to download stays in the cache
@@ -215,7 +449,6 @@ internal object Rootfs {
      * retrying a failed or killed import needs no new download. Blocks; call it on a background
      * thread.
      */
-    @SuppressLint("ApplySharedPref") // The record must be on disk before the import starts
     @Throws(IOException::class)
     fun prepare(
         context: Context,
@@ -224,11 +457,16 @@ internal object Rootfs {
         store: File = store(context),
         startMirrorProbes: (Distro) -> Map<String, Future<Double?>> = { emptyMap() },
     ) {
+        recoverSwap(store)
         if (isReady(store)) return
+        awaitCleanup()
+        store.parentFile?.let { parent ->
+            for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
+        }
         // The next launch resumes this distro if the app is killed before the store is in place,
         // and once the store is there, the record is its own. Only the app's own store has one (the
         // instrumentation tests import into others)
-        if (store == store(context)) prefs(context).edit(commit = true) { putString(KEY_DISTRO, distro.name) }
+        if (store == store(context)) commitDistro(context, distro)
         val tmp = File(store.parentFile, "${store.name}.tmp")
         tmp.deleteRecursively()
         val tarball = tarball(context, distro)
@@ -244,8 +482,8 @@ internal object Rootfs {
             Native.importRootfs(tmp.path, tarball.path)
             withStore(tmp.path) { access ->
                 configure(context, access, distro)
-                val (path, content) = sources(distro, selectMirror(distro, probes))
-                write(access, path, content)
+                val mirror = selectMirror(distro, probes)
+                write(access, distro.sourcesPath, distro.sources(mirror))
             }
         } finally {
             probes.values.forEach { it.cancel(true) }
@@ -330,33 +568,112 @@ internal object Rootfs {
         )
     }
 
-    /** The package manager's sources: which file they are written in and what the content is. */
-    private fun sources(distro: Distro, mirror: String): Pair<String, String> = when (distro) {
-        Distro.ALPINE -> "/etc/apk/repositories" to
-            "$mirror/${BuildConfig.ALPINE_BRANCH}/main\n$mirror/${BuildConfig.ALPINE_BRANCH}/community\n"
-        // The rootfs has no ca-certificates, so apt uses http (the packages are signed)
-        Distro.DEBIAN -> "/etc/apt/sources.list.d/debian.sources" to
-            """
-            Types: deb
-            URIs: http://$mirror/debian
-            Suites: trixie trixie-updates
-            Components: main
-            Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+    /** The complete package source preset shared by import and Settings. */
+    private fun Distro.sources(mirror: Mirror): String {
+        val address = address(mirror)
+        return when (this) {
+            Distro.ALPINE ->
+                "$address/${BuildConfig.ALPINE_BRANCH}/main\n$address/${BuildConfig.ALPINE_BRANCH}/community\n"
+            // The rootfs has no ca-certificates, so apt uses http (the packages are signed)
+            Distro.DEBIAN ->
+                """
+                Types: deb
+                URIs: http://$address/debian
+                Suites: trixie trixie-updates
+                Components: main
+                Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
 
-            Types: deb
-            URIs: http://$mirror/debian-security
-            Suites: trixie-security
-            Components: main
-            Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+                Types: deb
+                URIs: http://$address/debian-security
+                Suites: trixie-security
+                Components: main
+                Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
 
             """.trimIndent()
         // The rootfs has the Arch Linux ARM keyring and ca-certificates, so https everywhere; `$arch`
         // and `$repo` are pacman's own variables, expanded by it. Every mirror is written, the
         // selected one first: pacman tries them in order
-        Distro.ARCH -> "/etc/pacman.d/mirrorlist" to
-            (listOf(mirror) + distro.mirrors.filter { it != mirror })
+        Distro.ARCH ->
+            (listOf(mirror) + mirrors.filter { it != mirror })
                 .joinToString("") { "Server = $it/${'$'}arch/${'$'}repo\n" }
+        }
     }
+
+    data class PackageSources(val mirror: Mirror?, val fingerprint: String)
+
+    /** Use the same guest path for inspection and publication, including any guest mounts. */
+    fun packageSources(machine: Long, distro: Distro): PackageSources {
+        val fingerprint = sourceFingerprint(machine, distro.sourcesPath)
+        val mirror = Mirror.entries.firstOrNull {
+            val content = distro.sources(it).toByteArray()
+            hex(MessageDigest.getInstance("SHA-256").digest(content)) == fingerprint
+        }
+        return PackageSources(mirror, fingerprint)
+    }
+
+    private fun sourceFingerprint(machine: Long, path: String): String {
+        val console = Native.openConsole(machine, 1, 100)
+        return try {
+            val argv = arrayOf("sh", "-c", SOURCE_FINGERPRINT + "\nfingerprint \"\$1\"", "appine-mirror", path)
+            val pid = Native.spawn(machine, console, "/bin/sh", argv, ConsolePty.ENVIRONMENT)
+            val output = StringBuilder()
+            val buf = ByteArray(128)
+            while (true) {
+                val n = Native.read(machine, console, buf)
+                if (n <= 0) break
+                if (output.length < 128) output.append(buf.decodeToString(0, n))
+            }
+            if (Native.waitFor(machine, pid) != 0) throw IOException("Cannot inspect package sources")
+            output.toString().trim()
+        } finally {
+            Native.closeConsole(machine, console)
+        }
+    }
+
+    // A symlink is custom even if its target contains a preset. A confirmed replacement changes
+    // the directory entry itself and leaves the target file alone.
+    private val SOURCE_FINGERPRINT = $$"""
+        fingerprint() {
+            if [ -L "$1" ]; then
+                link=$(readlink "$1") || return 1
+                sum=$(printf '%s' "$link" | sha256sum) || return 1
+                printf 'link:%s\n' "${sum%% *}"
+            elif [ -f "$1" ]; then
+                sum=$(sha256sum < "$1") || return 1
+                printf '%s\n' "${sum%% *}"
+            elif [ ! -e "$1" ]; then
+                echo missing
+            else
+                return 1
+            fi
+        }
+    """.trimIndent()
+
+    /** Publish through the running kernel so package readers see one complete file. */
+    fun applyMirror(machine: Long, distro: Distro, mirror: Mirror, previous: PackageSources): Boolean {
+        val argv = arrayOf(
+            "sh", "-c", APPLY_MIRROR, "appine-mirror", distro.sourcesPath,
+            distro.sources(mirror), previous.fingerprint,
+        )
+        val pid = Native.spawn(machine, -1, "/bin/sh", argv, ConsolePty.ENVIRONMENT)
+        return when (val status = Native.waitFor(machine, pid)) {
+            0 -> true
+            3 -> false // The file changed since the picker or confirmation was shown.
+            else -> throw IOException("Cannot apply package source preset (exit $status)")
+        }
+    }
+
+    private val APPLY_MIRROR = SOURCE_FINGERPRINT + "\n" + $$"""
+        set -eu
+        path=$1
+        tmp=$(mktemp "${1%/*}/.appine-mirror.XXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        printf '%s' "$2" > "$tmp"
+        chmod 644 "$tmp"
+        current=$(fingerprint "$path")
+        [ "$current" = "$3" ] || exit 3
+        mv -fT "$tmp" "$path"
+    """.trimIndent()
 
     /** Copies a bundle from the APK to the guest's package cache. */
     @Throws(IOException::class)
@@ -756,12 +1073,12 @@ esac
     }
 
     /** Only completed measurements count. Distro order breaks ties and puts the official fallback first. */
-    private fun selectMirror(distro: Distro, probes: Map<String, Future<Double?>>): String {
+    private fun selectMirror(distro: Distro, probes: Map<String, Future<Double?>>): Mirror {
         val speeds = probes.filterValues { it.isDone }.mapValues { (_, result) ->
             runCatching { result.get() }.getOrNull()
         }
-        val mirror = distro.mirrors.maxBy { speeds[it] ?: -1.0 }
-        if (probes.isNotEmpty()) Log.i(TAG, "mirror speeds at import: $speeds, using $mirror")
+        val mirror = Mirror.entries.maxBy { speeds[distro.address(it)] ?: -1.0 }
+        if (probes.isNotEmpty()) Log.i(TAG, "mirror speeds at import: $speeds, using ${distro.address(mirror)}")
         return mirror
     }
 
@@ -770,11 +1087,12 @@ esac
      * Alpine and Arch list full base URLs.
      */
     fun probeMirrors(distro: Distro): Map<String, Future<Double?>> {
-        val urls = distro.mirrors.map { mirror ->
+        val mirrors = distro.mirrors
+        val urls = mirrors.map { mirror ->
             val base = if (distro == Distro.DEBIAN) "https://$mirror" else mirror
             "$base/${distro.probe}"
         }
-        return distro.mirrors.zip(startProbes(urls)).toMap()
+        return mirrors.zip(startProbes(urls)).toMap()
     }
 
     /**
@@ -1091,6 +1409,7 @@ netns = "host"
         "a8ab98eda14fd8438be521001373eb177b37c0d7229b288a2ae46298ff55b972",
         "bc9b601ec28f299ce3277bdc9187660e756b2ad47d12fa8d29dd5bda96f632c1",
         "2d5e818130b598104b81a5265e27d3e98b2459cfc109e2c77685e7725dc26860",
+        "dea18539e7abc28cddf05d43641622e2e3ddb71bd56b3032c84d64fbd0593f0f",
     )
 
     /**
@@ -1280,8 +1599,8 @@ netns = "host"
         return String(passwd).lines().mapNotNull { line ->
             val f = line.split(':')
             if (f.size < 7) return@mapNotNull null
-            val uid = f[2].toIntOrNull() ?: return@mapNotNull null
-            val gid = f[3].toIntOrNull() ?: return@mapNotNull null
+            val uid = f[2].toIntOrNull()?.takeIf { it >= 0 } ?: return@mapNotNull null
+            val gid = f[3].toIntOrNull()?.takeIf { it >= 0 } ?: return@mapNotNull null
             Account(f[0], uid, gid, f[5]) to f[6]
         }
     }
@@ -1295,9 +1614,15 @@ netns = "host"
         private var appliedInputs: LongArray? = null
         private var pendingRefresh: Thread? = null
 
-        fun poll(context: Context): Thread? {
-            if (pendingRefresh?.isAlive == true) return null
-            val inputs = Native.loginRuleInputs(machine)
+        internal val isRefreshing: Boolean get() = pendingRefresh?.isAlive == true
+
+        fun poll(
+            context: Context,
+            sampledInputs: LongArray? = null,
+            hasSampledInputs: Boolean = false,
+        ): Thread? {
+            if (isRefreshing) return null
+            val inputs = if (hasSampledInputs) sampledInputs else Native.loginRuleInputs(machine)
             if (inputs != null && inputs.contentEquals(appliedInputs)) return null
             appliedInputs = null
             val pid = try {
@@ -1459,10 +1784,35 @@ netns = "host"
 
     private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
 
-    /** Deletes the app's store (distro switch, rootfs reset). The kernel must be stopped first. */
-    fun reset(context: Context) = access.write {
-        generation++
-        File(context.filesDir, "rootfs.tmp").deleteRecursively()
-        if (!store(context).deleteRecursively()) Log.w(TAG, "cannot delete all of the rootfs")
+    /**
+     * Retires the app's store (distro switch, rootfs reset). The kernel must be stopped first.
+     * Stages the store and any leftover trees aside under [access] and deletes them asynchronously
+     * so replacement does not block on synchronous directory removal. Throws [IOException] if the
+     * store directory still exists afterward.
+     */
+    @Throws(IOException::class)
+    fun reset(context: Context) {
+        val dir = store(context)
+        val parent = dir.parentFile ?: throw IOException("store has no parent directory")
+        val toRetire = access.write {
+            generation++
+            val tmp = File(parent, "${dir.name}.tmp")
+            val old = File(parent, "${dir.name}.old")
+            val staged = buildList {
+                for (stale in listOf(tmp, old)) {
+                    stageForCleanup(stale, dir.name, "stale ${stale.path}")?.let(::add)
+                }
+                stageForCleanup(dir, dir.name, "rootfs ${dir.path}")?.let(::add)
+            }
+            if (dir.exists()) throw IOException("cannot remove existing rootfs ${dir.path}")
+            syncDir(parent)
+            buildList {
+                addAll(staged)
+                for (trash in trashDirs(parent, dir.name)) {
+                    if (trash !in this) add(trash)
+                }
+            }
+        }
+        for (trash in toRetire) deleteInBackground(trash, "retired ${trash.path}")
     }
 }

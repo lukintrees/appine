@@ -207,6 +207,9 @@ pub struct Executable {
     /// The size of the file.
     len: usize,
     file: Option<Arc<File>>,
+    /// Backed by ephemeral storage (tmpfs or a FUSE program snapshot): never persisted in the
+    /// store's on-disk DBT cache.
+    ephemeral: bool,
 }
 
 impl Executable {
@@ -224,7 +227,15 @@ impl Executable {
             head: head.into(),
             len,
             file: Some(Arc::new(file)),
+            ephemeral: false,
         })
+    }
+
+    /// Marks this executable as ephemeral (tmpfs or FUSE snapshot) so its segments skip persistent
+    /// DBT disk-cache tracking.
+    pub(crate) fn ephemeral(mut self) -> Self {
+        self.ephemeral = true;
+        self
     }
 
     /// Another handle to the same file ([`ExeCache`]).
@@ -233,6 +244,7 @@ impl Executable {
             head: self.head.clone(),
             len: self.len,
             file: self.file.clone(),
+            ephemeral: self.ephemeral,
         }
     }
 
@@ -243,6 +255,7 @@ impl Executable {
             len: data.len(),
             head: data.into(),
             file: None,
+            ephemeral: true,
         }
     }
 
@@ -576,8 +589,19 @@ impl<'a> Elf<'a> {
             match self.fd {
                 Some(fd) => {
                     let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
-                    mm.mmap(start, len, seg.prot, fixed, Some((fd, offset, false)))
-                        .map_err(LoadError::Memory)?;
+                    let source = self
+                        .exe
+                        .ephemeral
+                        .then_some(crate::mm::FileSource::Ephemeral);
+                    mm.map(
+                        start,
+                        len,
+                        seg.prot,
+                        fixed,
+                        Some((fd, offset, false)),
+                        source,
+                    )
+                    .map_err(LoadError::Memory)?;
                 }
                 None => {
                     mm.munmap(start, len).map_err(LoadError::Memory)?;
@@ -1025,6 +1049,8 @@ fn memop_kind_for(name: &[u8], bind: u8) -> u32 {
         b"memcmp" => appine_engine::MEMOP_MEMCMP,
         b"memchr" => appine_engine::MEMOP_MEMCHR,
         b"strncmp" => appine_engine::MEMOP_STRNCMP,
+        b"strlen" => appine_engine::MEMOP_STRLEN,
+        b"strcmp" => appine_engine::MEMOP_STRCMP,
         _ => 0,
     }
 }
@@ -1340,14 +1366,14 @@ impl BundledLibc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::uaccess::UserSlice;
 
     /// Builds a minimal ELF with a single PT_LOAD segment, with code at 0x400000 + 0x78.
-    fn tiny_elf(e_type: u16, code: &[u8]) -> Vec<u8> {
+    pub(crate) fn tiny_elf(e_type: u16, code: &[u8]) -> Vec<u8> {
         let mut f = vec![0u8; 0x78];
         f[..4].copy_from_slice(b"\x7fELF");
         f[4] = 2;
@@ -1763,6 +1789,8 @@ mod tests {
         let s_memset = add_str(b"memset");
         let s_memmove_ifunc = add_str(b"memmove");
         let s_strlen = add_str(b"strlen");
+        let s_strcmp = add_str(b"strcmp");
+        let s_strcpy = add_str(b"strcpy");
 
         let mut symtab = vec![0u8; 24]; // STN_UNDEF
         let mut add_sym = |name: u32, bind: u8, typ: u8, value: u64| {
@@ -1781,8 +1809,12 @@ mod tests {
         add_sym(s_memset, STB_WEAK, STT_FUNC, p_vaddr + 0x300);
         // Global STT_GNU_IFUNC (10) memmove -> must be ignored.
         add_sym(s_memmove_ifunc, STB_GLOBAL, 10, p_vaddr + 0x400);
-        // Global strlen -> not in the length-gated memop set, must be ignored.
+        // Global STT_FUNC strlen -> accepted at file offset 0x1500.
         add_sym(s_strlen, STB_GLOBAL, STT_FUNC, p_vaddr + 0x500);
+        // Global STT_FUNC strcmp -> accepted at file offset 0x1600.
+        add_sym(s_strcmp, STB_GLOBAL, STT_FUNC, p_vaddr + 0x600);
+        // Global strcpy -> not in the supported memop set, must be ignored.
+        add_sym(s_strcpy, STB_GLOBAL, STT_FUNC, p_vaddr + 0x700);
 
         let sym_off: u64 = 0x2000;
         let str_off: u64 = 0x2400;
@@ -1858,6 +1890,16 @@ mod tests {
                     p_offset + 0x300,
                     appine_engine::MEMOP_MEMSET
                 ),
+                (
+                    p_vaddr + 0x500,
+                    p_offset + 0x500,
+                    appine_engine::MEMOP_STRLEN
+                ),
+                (
+                    p_vaddr + 0x600,
+                    p_offset + 0x600,
+                    appine_engine::MEMOP_STRCMP
+                ),
             ]
         );
 
@@ -1886,7 +1928,7 @@ mod tests {
         assert_ne!(image.entry, 0);
         assert!(mm.memops.is_empty());
         let dbt = mm
-            .code_space(&Default::default())
+            .code_space(&Default::default(), None)
             .and_then(|cs| appine_engine::Dbt::attach(&cs.space, cs.tag));
         // SAFETY: the address space outlives the CPU.
         let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };

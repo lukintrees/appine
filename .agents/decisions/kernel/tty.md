@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/tty"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D8 were seeded by hand from the retired design doc
 > §9 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -77,13 +77,6 @@
 - **Tradeoffs**: Any holder of a master fd can read the slave's foreground group and session, exactly as on Linux.
 - **Watch out**: TIOCSPGRP keeps its ctty check on the master, also as on Linux.
 - **Source**: d8136b6
-
-### D11: TIOCSTI follows Linux 6.1: one's own controlling terminal or `CAP_SYS_ADMIN`
-- **What**: TIOCSTI returns `EPERM` unless the fd is a slave that is the caller's controlling terminal or the caller has `CAP_SYS_ADMIN`; a master is never a controlling terminal, and with the capability its byte goes to what the master reads, ahead of held output.
-- **Why**: Typing into another session's terminal is a privilege-escalation path (a root shell reading a terminal that an unprivileged process still holds).
-- **Tradeoffs**: Newer distribution kernels refuse TIOCSTI to everyone without `CAP_SYS_ADMIN`, while Appine keeps 6.1's rule for one's own terminal.
-- **Watch out**: None known.
-- **Source**: ef5f836
 
 ### D12: Terminal files read in the order their code runs
 - **What**: `impl Tty` follows the module docs' data flow (input, slave read, output, master read, ioctl helpers) with outside accessors last; syscall/tty.rs runs allocation and opening, I/O, ioctls, job control and hangup; terminal.rs puts the consoles `Machine` calls in lifecycle order, then the appine-run bridge, then shared helpers.
@@ -193,6 +186,46 @@
 - **Watch out**: Revisit (for example with a `ttynull`-style sink) only if a concrete guest daemon or init workload fails from `ENXIO` on `/dev/console`.
 - **Source**: 8e6c5df1
 
+### D27: `Tty::write_output` batches raw and printable-ASCII output runs
+
+- **What**: `Tty::write_output` bulk-extends directly when `!OPOST`, and when `OPOST && !OLCUC` scans maximal printable ASCII runs (`0x20..=0x7e`) clamped to remaining `OUTPUT_MAX` room with inline `ONLCR` handling while delegating remaining bytes to `processed_len` and `output_char`.
+- **Why**: Byte-by-byte processing through `processed_len`, `output_char`, and `push_back` dominated PTY throughput during bulk terminal output.
+- **Tradeoffs**: Adds fast-path scanning logic in `Tty::write_output` while keeping the Starnix-derived `output_char` unchanged.
+- **Watch out**: Exclude any future `output_char` flag affecting printable ASCII without `OLCUC` from `write_output`'s fast-path guard.
+- **Source**: de152464
+
+### D28: Console wake objects stay stack-allocated and foreground identity uses a zero-allocation `ConsoleForegroundKey`
+
+- **What**: `terminal::wake_object` returns a stack `Option<wake::Object>` instead of a heap `Vec`, and `ConsoleRead` carries `password_input`, `fg_pgrp`, and a zero-allocation `ConsoleForegroundKey` (with `take_output_run_state` now `#[cfg(test)]` as production console reads moved lock-free per D30).
+- **Why**: The Android terminal pump previously took separate BKL acquisitions for wake objects, output runs, password mode, and foreground process state, and `wake_objects` heap-allocated a one-element `Vec` on every wait.
+- **Tradeoffs**: Refreshing `ConsoleForegroundKey` does two `BTreeMap` lookups and copies a 16-byte `comm` under the BKL when metadata is sampled.
+- **Watch out**: `ConsoleForegroundKey` detects `execve` and `PR_SET_NAME` via `Rc::as_ptr(&res.mm)`, `mm.args`, and `comm`, so in-place guest `argv` overwrites without `execve` are not detected by the key.
+- **Source**: 2f321b12
+
+### D29: TIOCSTI requires CAP_SYS_ADMIN by default
+
+- **What**: Unless `dev.tty.legacy_tiocsti` is enabled, `TIOCSTI` returns `EIO` to callers without `CAP_SYS_ADMIN`, even on their own controlling terminal.
+- **Why**: The Linux 6.12 guest ABI follows the modern default that restricts terminal input injection.
+- **Tradeoffs**: Restoring legacy behavior lets an unprivileged caller inject input into its own controlling slave.
+- **Watch out**: Check the sysctl and capability before the controlling-terminal check (`EPERM`) and before reading the user byte (`EFAULT`).
+- **Source**: f4ad3cf3
+
+### D30: `TtyOutput` decouples the output ring for lock-free console reads and BKL-free foreground slave writes
+
+- **What**: Extract `TtyOutput` (`Mutex<TtyOutputState>` + `Option<Arc<Event>>`) from `Tty` for lock-free `TtyOutput::read_blocking` (direct buffer copies, `console_meta_epoch`-keyed `CachedConsoleMeta`, signaling `host_wake` outside the mutex, and `guest_waiting` tracking) and single-pass `TtyOutput::try_fast_write` (with coalesced 8-second `fast_mtime_sec` folding), mirroring BKL-owned flags (`fg`/`oflag`/`iflag`/`stopped`/`echoes_pending`/`masters`/`slaves`/`hung_up`/`slave_vhangup`) under strict BKL -> `TtyOutput::state` lock order.
+- **Why**: Keeping the output buffer inside BKL-owned `Tty` serialized every host `vt-pump` read and foreground slave write on the BKL, causing `vt-pump` to spend 52% of its CPU waiting on `Shared::lock`.
+- **Tradeoffs**: Mirroring BKL-owned flags adds a short uncontended mutex acquisition on termios, foreground, hangup, and open/close transitions, and `Tty::mtime_ns` folds `fast_mtime_sec` dynamically instead of updating inline.
+- **Watch out**: Violating the BKL -> `TtyOutput::state` lock order or signaling `host_wake` while holding `TtyOutput::state` or `FastPipeGate` can deadlock or stall readers, and missing a mirror update on a future `Tty` mutation exposes stale state to `try_fast_write`.
+- **Source**: 3fb3c170
+
+### D31: `TtyOutput::read_blocking` checks `bug::host_call_armed()` under lock and drops it before trapping
+
+- **What**: Check `bug::host_call_armed()` inside `TtyOutput::read_blocking` while holding `self.state` (resetting `waited = false` after decrementing `host_waiters` and dropping `st` before calling `bug::trap`) and expose `#[cfg(any(debug_assertions, feature = "test-hooks"))]` `TtyOutput::wake_host`.
+- **Why**: A host reader parked in `TtyOutput::read_blocking` could otherwise miss a newly armed `Trap::HostCall` or go back to sleep on wakeup.
+- **Tradeoffs**: Adds a `#[cfg]`-gated hook method and an inlineable check in `read_blocking` that compiles away in release builds without `test-hooks`.
+- **Watch out**: Calling `bug::trap` while still holding `self.state` would poison the console output mutex on unwind, so `drop(st)` must stay before `bug::trap`.
+- **Source**: 9e8077b7
+
 ## Superseded
 
 - ~~Output stopped by ^S kept in the queue behind a mark (`held_from`, D7 in part, round 75)~~ → replaced by **D13** in 8dc166b (2026-11-07)
@@ -200,3 +233,5 @@
 - ~~The bridge resends `VEOF` when the program left canonical mode before reading it (D8 in part, rounds 05, 102)~~ → replaced by **D16** in 117f927 (2026-11-07)
 - ~~`VTIME` with `VMIN` above 0 is a total timer from the first byte (D17's tradeoff, 5d23297)~~ → replaced by **D17** in ae1b507 (2026-11-10, no SUPERSEDES declared)
 - ~~Echoes held by a full queue wait for the next input and go out behind a slave write's data (D19's watch-out, 5d7b936, d9e1f0c)~~ → replaced by **D19** in e5aae61 (2026-11-10, no SUPERSEDES declared)
+- ~~D11 allowed unprivileged `TIOCSTI` on the caller's controlling slave by default (ef5f836)~~ → replaced by **D29** in f4ad3cf3 (2026-11-29)
+- ~~Per-read BKL acquisition and foreground sampling inside `terminal::take_output_run_state` (D28 in part, 2f321b12)~~ → replaced by **D30** in 3fb3c170 (2026-12-05)

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across credential updates, capability and access checks, exec, filter publication and listener lifetime)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: seccomp `NEW_LISTENER` now reserves and grows the fd table before publishing the filter chain)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 LSM module listing and self-attribute calls)
 
 ## Responsibilities
 
@@ -14,6 +14,8 @@
 - the credential structure (four uids, four gids, supplementary groups, five capability sets,
   securebits, user namespace) and the id syscalls (`set*uid`, `set*gid`, `setfs*`, groups);
 - capability checks in their different scopes, `capget`/`capset` and the capability prctls;
+- Linux Security Module (LSM) enumeration and self-attribute queries and updates for a
+  capability-only stack;
 - the execve credential transition (setuid/setgid bits, file capabilities, ambient sets,
   no_new_privs and tracer suppression, `AT_SECURE`);
 - access-decision helpers: DAC `permission`, ownership, sticky deletion, new-file ownership,
@@ -52,6 +54,7 @@ procfs views of credentials (`kernel/procfs`); the cgroup device eBPF (`kernel/c
 - Id syscalls: `getuid`…`getresgid`, `setuid`, `setreuid`, `setresuid`, `setfsuid` and the gid
   forms, `getgroups`, `setgroups`; `capget`, `capset`; prctl `PR_*KEEPCAPS`, `PR_*SECUREBITS`,
   `PR_CAPBSET_READ/DROP`, `PR_CAP_AMBIENT`, `PR_*NO_NEW_PRIVS`.
+- LSM syscalls: `lsm_get_self_attr` (459), `lsm_set_self_attr` (460) and `lsm_list_modules` (461).
 - Checks: `Cred::capable` (initial namespace), `capable_here` (own namespace), `ns_capable`,
   `capable_wrt` (with respect to an inode's owner), `caps_subset_of`, `permission`, `owns`,
   `may_delete`, `new_owner`, `for_access`, `searches_all`, `in_group`, `may_signal`, `may_ptrace`;
@@ -84,7 +87,7 @@ procfs views of credentials (`kernel/procfs`); the cgroup device eBPF (`kernel/c
   main thread's) for kill and signals to a process, wait's `si_uid`, OOM reports and the core
   file's process info.
 - Set syscalls map guest ids through the caller's user namespace (`-1` means unchanged; unmapped
-  `EINVAL`), apply Linux 6.1's rules with `capable_here` (`CAP_SETUID`/`CAP_SETGID` in the caller's
+  `EINVAL`), authorize changes with `capable_here` (`CAP_SETUID`/`CAP_SETGID` in the caller's
   own namespace), and commit through `update`, which — like `commit_creds` — sets the process's
   dumpable mode to `/proc/sys/fs/suid_dumpable` (0/1/2) and clears the calling thread's pdeathsig
   when effective or filesystem ids change or
@@ -96,6 +99,11 @@ procfs views of credentials (`kernel/procfs`); the cgroup device eBPF (`kernel/c
   entering a foreign user namespace, matching Linux's `commit_creds`). Both `0` (`SUID_DUMP_DISABLE`)
   and `2` (`SUID_DUMP_ROOT`) leave `ThreadGroup.dumpable = false` so procfs ownership and ptrace
   checks treat them as non-user-dumpable.
+- `setresuid` and `setresgid` preserve the filesystem ID, dumpability and parent-death
+  signal when real and saved IDs are unchanged and the effective argument is omitted.
+  An explicit effective ID must also match the filesystem ID for a no-op. An actual
+  update synchronizes the filesystem ID to the resulting effective ID. `setreuid` and
+  `setregid` do this even when both arguments are omitted.
 - Capability fixups on uid changes (`cap_emulate_setxuid`, root meaning uid 0 of the credential's
   namespace): losing the last root real, effective or saved uid clears ambient.
   Without `KEEP_CAPS` it also clears permitted and effective. Losing a root euid separately
@@ -124,6 +132,23 @@ procfs views of credentials (`kernel/procfs`); the cgroup device eBPF (`kernel/c
   ambient raise needs the capability in permitted and
   inheritable and no `NO_CAP_AMBIENT_RAISE`; securebits need `CAP_SETPCAP`, cannot change locked
   bits or unlock; keepcaps fails when locked.
+
+### Linux Security Modules
+
+- `lsm_list_modules` rejects nonzero flags with `EINVAL`, then reads the caller's 32-bit byte
+  count and writes back 8. A smaller input count gives `E2BIG` without accessing the ID buffer.
+  Otherwise it writes the single 64-bit ID (`LSM_ID_CAPABILITY = 100`) and returns 1.
+- `lsm_get_self_attr` rejects attribute zero or a null size pointer with `EINVAL`. It then reads
+  the 32-bit size before checking flags. Zero flags skip the context. `LSM_FLAG_SINGLE` requires
+  a non-null context, a readable 32-byte header even at size zero, and a nonzero ID. Invalid
+  flags, a missing single context or an undefined ID give `EINVAL` before size writeback.
+  Capability has no get hook, so every nonzero attribute that passes validation writes back
+  size zero and returns `EOPNOTSUPP`. Guest memory faults during any read or write give `EFAULT`.
+- `lsm_set_self_attr` rejects nonzero flags (`EINVAL`), sizes over one guest page (`E2BIG`) and
+  sizes below 32 (`EINVAL`). It reads the entire supplied buffer before checking the header.
+  An unreadable byte gives `EFAULT`. The header must satisfy `32 + ctx_len <= len <= size`
+  without overflow, or the call returns `EINVAL`. Capability has no set hook, so a valid buffer
+  gives `EOPNOTSUPP` for any attribute, module ID or header flags.
 
 ### execve
 

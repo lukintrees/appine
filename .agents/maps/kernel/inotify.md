@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 12 claims independently checked across watch identity and limits, queue delivery, open and exec lifetimes, overlay and host events)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: slab-backed open records with intrusive per-key lists and reusable name buffers)
+> Maintained: 2026-12-12 (targeted verification since the full mapping: repointed browse Change records dependency from kernel/store to kernel/store-host)
 
 ## Responsibilities
 
@@ -28,7 +28,7 @@ Outside the module: where the hooks are called — the file syscalls and renames
 opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kernel/fileio`, FUSE operations in `kernel/fuse`, cgroup2 file changes in
 `kernel/cgroup`; readiness, epoll and `O_ASYNC` of inotify fds (`kernel/poll`);
 `/proc/sys/fs/inotify/*` (`kernel/sysctl`) and the fdinfo text's place (`kernel/procfs`); the Files app's change list
-(`kernel/store`) and the machine's `store_changed`, which finds each kernel and takes its BKL
+(`kernel/store-host`) and the machine's `store_changed`, which finds each kernel and takes its BKL
 (`kernel/process`); overlay node lifetime and the sweep that keeps watched nodes (`kernel/overlay`).
 
 ## Key types
@@ -112,8 +112,11 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
   matching consecutive events can merge. Removal queues `IN_IGNORED` even when the watch
   omitted `IN_DELETE_SELF`. A matching one-shot event also removes the watch. The ignored
   record goes through the same capacity check as other queued records. Directory events carry `IN_ISDIR`, `IN_DELETE_SELF` and `IN_MOVE_SELF` never do.
-- Hooks follow the fsnotify call sites: open (`IN_CREATE`, or `IN_MODIFY` for any truncating open
-  including `O_RDONLY|O_TRUNC`, then `IN_OPEN`), mkdir, mknod, symlink and AF_UNIX bind, link
+- Hooks follow the fsnotify call sites: creating a named file reports `IN_CREATE` then `IN_OPEN`.
+  Linux 6.12.115 and Appine deliver this order on FUSE, including sshfs. The `fuse-tools`
+  differential test compares the events in delivery order.
+  Truncating an existing regular file reports `IN_OPEN` then `IN_MODIFY`, even for an empty file
+  or `O_RDONLY|O_TRUNC`. Other hooks cover mkdir, mknod, symlink and AF_UNIX bind, link
   (`IN_ATTRIB` on the source, then `IN_CREATE`), unlink (`IN_ATTRIB`, delete-self, `IN_DELETE`),
   rmdir (delete-self, `IN_DELETE`), rename (a cookie pair, then as `fsnotify_move`: a replaced
   object's `IN_ATTRIB`, with `IN_ISDIR` for a directory, the moved one's `IN_MOVE_SELF`, the
@@ -126,7 +129,8 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
   `file_io_event`, `Opened::drop`) on both directory and file watches when the dentry is
   marked unlinked (by `unlinked` on unlink, rmdir, overwriting rename, or host removal across store,
   overlay and FUSE, or when reopened from an unlinked fd); metadata and truncation calls
-  (`file_event`: fchmod, fchown, futimens, ftruncate, fsetxattr/fremovexattr) are not filtered.
+  (fchmod, fchown, futimens, ftruncate, fsetxattr/fremovexattr) and the `IN_MODIFY` from
+  open-time truncation still reach both watches.
   Cgroup2 attribute changes through a path or a regular cgroup file descriptor also notify the directory.
   Cgroup2 nodes are never excluded.
 - Path-based operations resolve the path a second time to find the directory, only when watches
@@ -181,7 +185,9 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
 - `kernel/files`: the hooks from opens (`opened`) and closes, and `FIONREAD`; `kernel/fileio`:
   I/O hooks and the instance's read.
 - `kernel/exec`: logical opens and reads during execve and execveat.
-- `kernel/fuse`: hooks for FUSE namespace changes; `watched` in `in_use`.
+- `kernel/fuse`: hooks for FUSE namespace changes, including marking open descriptions disconnected
+  on ordinary daemon entry invalidation. Expire-only notifications retain those descriptions.
+  FUSE uses `watched` in `in_use`.
 - `kernel/cgroup`: `kernfs_modified` for cgroup2 file changes.
 - `kernel/sysctl`: the registry's limits behind `/proc/sys/fs/inotify/*`; `kernel/procfs`: the
   instance's fdinfo lines.
@@ -193,7 +199,7 @@ opens in `kernel/files`, executable loading in `kernel/exec`, file I/O in `kerne
 
 - `kernel/vfs`: `Node`, path resolution (`read_path`, `watched_at`'s second walk), overlay and
   FUSE keys; `kernel/files`: `OpenFile`; `kernel/fileio`: `host_unshared`.
-- `kernel/store`: the `Change` records of the browse API.
+- `kernel/store-host`: the `Change` records of the browse API.
 - Credentials supply the final `MAY_READ` check on store, overlay and FUSE targets.
 - The kernel's wake objects (`request_wake_object`).
 

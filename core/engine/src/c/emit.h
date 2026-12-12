@@ -36,6 +36,16 @@ static inline uint32_t enc_str_w(unsigned rt, unsigned rn, size_t off)
     return 0xb9000000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
 }
 
+static inline uint32_t enc_ldr_h(unsigned rt, unsigned rn, size_t off)
+{
+    return 0x79400000u | (uint32_t)(off / 2) << 10 | rn << 5 | rt;
+}
+
+static inline uint32_t enc_str_h(unsigned rt, unsigned rn, size_t off)
+{
+    return 0x79000000u | (uint32_t)(off / 2) << 10 | rn << 5 | rt;
+}
+
 /* LDRB/LDRH/LDR Wt/LDR Xt, [Xn] (size = log2 of the byte count) */
 static inline uint32_t enc_ldr_size(unsigned size, unsigned rt, unsigned rn)
 {
@@ -94,6 +104,12 @@ static inline uint32_t enc_stlxr(unsigned size, unsigned rs, unsigned rt, unsign
     return 0x0800fc00u | size << 30 | rs << 16 | rn << 5 | rt;
 }
 
+/* CASALB/CASALH/CASAL Rs, Rt, [Xn] (LSE acquire-release compare-and-swap) */
+static inline uint32_t enc_casal(unsigned size, unsigned rs, unsigned rt, unsigned rn)
+{
+    return 0x08e0fc00u | size << 30 | rs << 16 | rn << 5 | rt;
+}
+
 static inline uint32_t enc_clrex(void)
 {
     return 0xd503305fu;
@@ -147,6 +163,17 @@ static inline uint32_t enc_movz(unsigned rd, uint32_t imm16, unsigned hw)
 static inline uint32_t enc_movk(unsigned rd, uint32_t imm16, unsigned hw)
 {
     return 0xf2800000u | hw << 21 | imm16 << 5 | rd;
+}
+
+static inline uint32_t enc_movn(unsigned rd, uint32_t imm16, unsigned hw)
+{
+    return 0x92800000u | hw << 21 | imm16 << 5 | rd;
+}
+
+/* ORR Xd, XZR, #bitmask (64-bit logical immediate, rd < 31; NZCV-free) */
+static inline uint32_t enc_orr_imm_xzr(unsigned rd, unsigned n, unsigned immr, unsigned imms)
+{
+    return 0xb20003e0u | n << 22 | immr << 16 | imms << 10 | rd;
 }
 
 /* AND Xd, Xn, #((1 << bits) - 1) */
@@ -403,6 +430,11 @@ static inline uint32_t enc_mrs_fpsr(unsigned rt)
 static inline uint32_t enc_msr_fpsr(unsigned rt)
 {
     return 0xd51b4420u | rt;
+}
+
+static inline uint32_t enc_nop(void)
+{
+    return 0xd503201fu;
 }
 
 static inline uint32_t enc_ret(void)

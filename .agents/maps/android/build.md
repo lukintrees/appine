@@ -1,11 +1,11 @@
 # android/build Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/build.md` for the paired decision history (not yet created; pre-split decisions D2–D7, D10, D12–D14, D20–D22, D24–D26 and D28 stay in `.agents/decisions/android/native.md`).
+> See `.agents/decisions/android/build.md` for the paired decision history (pre-split decisions D2–D7, D10, D12–D14, D20–D22, D24–D26 and D28 stay in `.agents/decisions/android/native.md`).
 >
 > Verified: 2026-11-15 (split out of the android/native full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: `scripts/release-sources` resolves Alpine aports across `main/` and `community/` and documents workspace vendoring accurately)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: Android and Cargo release versions updated to 1.4.0 / versionCode 6)
 
 ## Responsibilities
 
@@ -54,11 +54,21 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   ignored by Git, and its contents are read through a Gradle file provider for configuration-cache
   tracking; both tasks declare the selected executable as an input.
 - `scripts/fetch-virglrenderer` checks the 1.3.0 source archive against its SHA-256. SDK CMake
-  3.22.1, Ninja, Python and patch build the Venus decoder in Cargo’s output directory. The static
+  3.22.1, Ninja, Python and patch build the Venus decoder in Cargo’s output directory. `build.rs`
+  emits `cargo:rerun-if-changed` for `gpu` and every sorted file under `gpu/`, skips CMake
+  reconfiguration when `.appine-cmake-stamp` (recording `ANDROID_NDK_HOME`) matches and `build.ninja`
+  is newer than `CMakeLists.txt`, `*.patch`, `build.rs` and `virglrenderer-1.3.0/src/venus/vkr_renderer.c`,
+  and skips `cmake --build` (Ninja) when `!needs_configure` and `libappine_venus.a` is newer than all
+  `gpu/` files and `build.ninja`. Inside `gpu/CMakeLists.txt`, a SHA-256 `.patch-stamp` over sorted
+  `vkr_*.c`/`vkr_*.h`, both patch files and `vkr_device_object.{py,json}` skips copying, patching and
+  code generation when unchanged, and `config.h` is rewritten only when its content changes. The static
   archive and Android Vulkan, log and Hardware Buffer libraries link into `libappine.so`.
 - On an Android target `build.rs` asserts the libghostty-vt source (`build.zig` in
-  `target/ghostty/libghostty-vt-1.0.0`, or `APPINE_GHOSTTY_SRC`) and the release's Zig packages
-  beside it (the same path with `-deps`), panics on any architecture but aarch64, and runs `$ZIG`
+  `target/ghostty/libghostty-vt-1.1.0`, or `APPINE_GHOSTTY_SRC`) and the release's Zig packages
+  beside it (the same path with `-deps`), panics on any architecture but aarch64, and skips invoking
+  Zig when `include/ghostty/vt.h` exists, `.appine-zig-stamp` (recording `ZIG`, `src` and target)
+  matches, and `libghostty-vt.a` is newer than `LIB_VERSION`, `build.zig.zon`, `build.zig` and
+  `build.rs`. Otherwise it runs `$ZIG`
   (or `zig` on `PATH`) `build -Demit-lib-vt -Dcpu=baseline -Doptimize=ReleaseFast
   -Dtarget=aarch64-linux-android --system <deps>` into `OUT_DIR`, so Zig takes the packages from
   that directory and never fetches. Its global cache is the source's `.zig-global-cache`, beside
@@ -68,7 +78,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   source's `pkg/wuffs/build.zig.zon`; vt.c decodes PNG images with the Wuffs in the archive), and
   links `libghostty-vt.a` statically into `libappine.so` (with uucode, simdutf, Highway, Wuffs, the
   translate-c helpers and Zig's compiler_rt); `vt.rs` also links the system's libjnigraphics. The
-  build finds the NDK through `ANDROID_NDK_HOME`, and libghostty-vt 1.0.0 requires Zig 0.17.x,
+  build finds the NDK through `ANDROID_NDK_HOME`, and libghostty-vt 1.1.0 requires Zig 0.17.x,
   which its own build checks (`minimum_zig_version`). Every Android build, CI's included,
   therefore needs Zig and the fetched release.
 - `scripts/fetch-ghostty [dir]` handles the release's source tarball and its dependency tarball
@@ -99,7 +109,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   included) treats compiler warnings as errors, and lint treats its warnings as errors, except
   `GradleDependency`, `AndroidGradlePluginVersion`, `OldTargetApi`, `ExpiringTargetSdkVersion` and
   `OutdatedLibrary`, which follow data outside the repository and are informational.
-- Release: versionCode 3 and versionName 1.1.0. The Cargo workspace shares the release version. R8 uses the
+- Release: versionCode 6 and versionName 1.4.0. The Cargo workspace shares the release version. R8 uses the
   optimized Android defaults and shrinks unused resources. `app/proguard-rules.pro` keeps app
   JNI declarations, the GPU service connection lookup and the public void `VtSession.on*` callbacks looked up by the native pump;
   callbacks outside that pattern need a matching keep rule. The release mapping is under
@@ -113,7 +123,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   without a Gradle generation task. The catalog lists, in order: Appine (its notice and the
   repository's `LICENSE`); Fuchsia's
   BSD-style licence for the line-discipline parts adapted from Starnix (`kernel/tty`); virglrenderer; the
-  terminal's components with their texts from `android/licenses/` (libghostty-vt 1.0.0, uucode
+  terminal's components with their texts from `android/licenses/` (libghostty-vt 1.1.0, uucode
   with the Unicode and Hoehrmann licences, simdutf, Highway and Wuffs under their MIT or BSD option,
   translate-c, Zig's compiler_rt, JetBrains Mono's OFL); Alpine (each package's version, licence, origin and commit
   from the tarball's `lib/apk/db/installed`, then the bundled packages' from their `.PKGINFO`, doas
@@ -143,7 +153,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   the app's resources rather than dependency translations. Android 11–12
   ignore the attribute and keep following the system language; the application suppresses
   lint's `UnusedAttribute` for this intentional version-specific behavior.
-- Manifest application `MainApplication` lives in its own file and installs android/privacy's shared page gate with `Privacy.install` in `onCreate`; non-exported `NotificationActivity` (android/privacy) authenticates private report-copy actions, while non-exported `Notifications.ReportReceiver` (android/reports) copies ordinary reports without opening a page. AndroidX Biometric is listed in the static Android library notice; both runtime dependency inventories were checked.
+- Manifest application `MainApplication` lives in its own file and installs android/privacy's shared page gate with `Privacy.install` in `onCreate`; non-exported `NotificationActivity` (android/privacy) authenticates private report and address copy actions, while non-exported `Notifications.ReportReceiver` (android/reports) copies reports and addresses without opening a page. AndroidX Biometric is listed in the static Android library notice; both runtime dependency inventories were checked.
 - `MainApplication` also installs `Diagnostics` (android/reports) after the privacy gate. Non-exported
   `DiagnosticProvider` (android/reports) uses the existing AndroidX FileProvider with manifest path metadata,
   granting only generated archives from `cache/diagnostic-exports`; no new permission or
@@ -155,6 +165,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   the `specialUse` foreground service with its subtype property, the
   documents provider, backup turned off (`allowBackup`, `fullBackupContent`, data extraction
   rules), normal permissions plus `POST_NOTIFICATIONS`, which `MainActivity` and Settings can request at run time,
+  `ACCESS_LOCAL_NETWORK` (runtime, Android 17/API 37, which `MainActivity` and Settings can request on tap so guest programs can reach LAN peers),
   and `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` for the terminal banner’s user-initiated system dialog.
   The app requests no storage permission. The debug source set's network security config allows cleartext to
   127.0.0.1 only (for the download tests), and its `colors.xml` overrides `ic_foreground_stroke_color` to `#F5DF4D`.
@@ -197,7 +208,7 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
 ### Outbound
 
 - cargo-ndk, NDK 29, AGP, Gradle and the Android libraries listed above.
-- Zig 0.17.x, libghostty-vt 1.0.0 source/dependency archives and `cc`.
+- Zig 0.17.x, libghostty-vt 1.1.0 source/dependency archives and `cc`.
 - `android/native` runtime sources, terminal sources and `android/setup`'s `scripts/fetch-rootfs` output.
 - Release archives use git, `cargo vendor`, `fetch-ghostty`, `fetch-rootfs`,
   gitlab.alpinelinux.org, distfiles.alpinelinux.org, curl, tar, awk and a SHA-512 tool.
@@ -212,8 +223,10 @@ fetch/provisioning `android/setup`. CI orchestration remains `harness`.
   `target/ghostty/libghostty-vt-*` lives inside Appine's repository, `build.rs` clears `GIT_DIR` /
   `GIT_WORK_TREE` and sets `GIT_CEILING_DIRECTORIES` to the canonical parent of the source tree so
   Appine's commits and release tags (e.g. `v1.1.0-3`) never leak into the Zig build.
-- `build.rs` reruns when the `gpu/` sources, `vt.c`, the source's `LIB_VERSION` or `build.zig.zon`,
-  `APPINE_GHOSTTY_SRC` or `ZIG` change, not for other libghostty-vt files or `ANDROID_NDK_HOME`.
+- `build.rs` reruns when `gpu/` or any file under it, `vt.c`, the source's `LIB_VERSION` or
+  `build.zig.zon`, `APPINE_GHOSTTY_SRC` or `ZIG` change, not for other libghostty-vt files or
+  `ANDROID_NDK_HOME` (though `.appine-cmake-stamp` detects a changed `ANDROID_NDK_HOME` when
+  `build.rs` does rerun).
 - vt.c's Wuffs header is found through the release's layout: the dependency named `wuffs` in
   `pkg/wuffs/build.zig.zon`, the dependency tarball's `<hash>` directories and the file
   `wuffs-v0.4.c`. An upgrade that changes any of them fails the build ("no Wuffs …" or no hash)

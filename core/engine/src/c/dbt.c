@@ -37,52 +37,28 @@
 
 #ifdef DBT_SUPPORTED
 
-static const struct regs reg_sets[] = {
+const struct regs dbt_reg_sets[] = {
     [APPINE_DBT_REGS_DEFAULT] = {.ctx = 28, .t0 = 16, .t1 = 17, .t2 = 27, .sp = 26},
     [APPINE_DBT_REGS_GO] = {.ctx = 25, .t0 = 21, .t1 = 22, .t2 = 23, .sp = 24},
 };
 
-/* Registered memop kind for pc, or APPINE_MEMOP_NONE (without the lock) */
-static uint32_t find_memop(const struct appine_dbt *d, uint64_t pc)
-{
-    const struct memop_table *m = __atomic_load_n(&d->memops, __ATOMIC_ACQUIRE);
-    if (!m || !m->n)
-        return APPINE_MEMOP_NONE;
-    unsigned lo = 0, hi = m->n;
-    while (lo < hi) {
-        unsigned mid = (lo + hi) / 2;
-        if (pc < m->ops[mid].pc)
-            hi = mid;
-        else if (pc > m->ops[mid].pc)
-            lo = mid + 1;
-        else
-            return m->ops[mid].kind;
-    }
-    return APPINE_MEMOP_NONE;
-}
 
-
-static void sync_add(struct syncs *s, const uint32_t *start, const uint32_t *end)
-{
-    if (UNLIKELY(s->n >= sizeof(s->start) / sizeof(s->start[0])))
-        appine_guard_fail();
-    s->start[s->n] = (void *)start;
-    s->end[s->n] = (void *)end;
-    s->n++;
-}
 
 /*
- * Refill stub: T1 points to the info word and the refill routine is entered; the info word is
- * followed by this instruction's guest pc. On success the routine sets T2 = addend and jumps back
- * to the access itself; on failure it exits with the pc and the reason in the info word, and
- * Tier 0 executes this instruction.
+ * Refill stub: moves the guest address into T0 when the inline check used a non-stolen base
+ * directly, sets T1 to the info word and enters the refill routine; the info word is followed by
+ * this instruction's guest pc. On success the routine sets T2 = addend and jumps back to the
+ * access itself; on failure it exits with the pc and the reason in the info word, and Tier 0
+ * executes this instruction.
  *
- *     adr T1, 8   b <refill routine>   .word info   .quad pc
+ *     [mov T0, base_reg]   adr T1, 8   b <refill routine>   .word info   .quad pc
  */
 static void emit_refill_stub(struct xlate *x, const struct stub *s)
 {
     if (s->bytes > 1u << REFILL_REASON_SHIFT || s->fail >> (REFILL_RESUME_SHIFT - REFILL_REASON_SHIFT))
         appine_guard_fail(); /* the info word cannot hold it: an engine bug */
+    if (s->base_reg != T0)
+        emit(x, enc_mov(T0, s->base_reg));
     emit(x, enc_adr(T1, 8));
     emit_to_routine(x, s->write ? TO_REFILL_WRITE : TO_REFILL_READ);
     intptr_t resume = s->resume - here(x);
@@ -91,34 +67,64 @@ static void emit_refill_stub(struct xlate *x, const struct stub *s)
     emit(x, (uint32_t)(s->pc >> 32));
 }
 
-/* Return values of install: the code cache or the translation table is full and a full flush
+void dbt_emit_stubs(struct xlate *x)
+{
+    for (unsigned i = 0; i < x->nstubs; i++)
+        x->stubs[i].sites = 0;
+    for (unsigned k = 0; k < x->nfixups; k++) {
+        struct stub *s = &x->stubs[x->fixups[k].stub];
+        s->branch = x->fixups[k].site;
+        s->sites++;
+    }
+    for (unsigned i = 0; i < x->nstubs; i++) {
+        struct stub *s = &x->stubs[i];
+        s->addr = here(x);
+        if (s->reason == STUB_REFILL) {
+            emit_refill_stub(x, s);
+            continue;
+        }
+        if (s->reason == STUB_LOAD_FP) {
+            emit(x, enc_adr(T0, (intptr_t)s->resume - (intptr_t)here(x)));
+            emit_to_routine(x, TO_LOAD_FP);
+            continue;
+        }
+        if (s->reason == STUB_RET_MISS) {
+            emit_to_routine(x, TO_RET_MISS);
+            continue;
+        }
+        if (s->reason == STUB_BR_MISS) {
+            unsigned reg = (unsigned)s->pc;
+            emit_jc_probe(x, reg);
+            uint32_t *miss = here(x);
+            emit(x, enc_cbnz_x(T2));
+            emit(x, enc_br(T1));
+            patch_local(x, miss, here(x));
+            if (reg != T0)
+                emit(x, enc_mov(T0, reg));
+            emit_to_routine(x, TO_LOOKUP);
+            continue;
+        }
+        bool link = s->reason == R_CHAIN || s->reason == R_CHAIN_FWD;
+        emit_link_stub(x, s->reason, s->pc, link && s->sites == 1 ? s->branch : NULL);
+    }
+    for (unsigned i = 0; i < x->nfixups; i++) {
+        struct fixup *f = &x->fixups[i];
+        intptr_t off = (intptr_t)x->stubs[f->stub].addr - (intptr_t)f->site;
+        if (f->kind == FIX_IMM19)
+            *f->site |= ((uint32_t)(off >> 2) & 0x7ffff) << 5;
+        else
+            *f->site |= ((uint32_t)(off >> 2) & 0x3fff) << 5;
+    }
+    dbt_tmp_reset(x);
+}
+
+/* Return values of install_batch: the code cache or the translation table is full and a full flush
  * (flush_world) is needed first; the guest code was rewritten after translation and must be
  * retranslated */
 #define NEED_FLUSH ((uint32_t *)(uintptr_t)1)
 #define STALE ((uint32_t *)(uintptr_t)2)
 
-/* A block built by install but not yet put in the translation table: it can only be put in after
- * the instruction cache is synced, since other threads look up the table without the lock */
-struct fresh {
-    uint64_t pc;
-    unsigned tag;
-    uint32_t *code;
-    const uint32_t *guest;
-    uint32_t nguest;
-};
-
-/* Whether insn may touch host V0–V31, FPCR or FPSR when executed inline by Tier 1 */
-static inline bool insn_uses_fp(uint32_t insn)
-{
-    unsigned top = FIELD(insn, 28, 25);
-    if ((top & 7) == 7)
-        return true; /* SIMD&FP data processing */
-    if ((top == 0x4 || top == 0x6 || top == 0xc || top == 0xe) && BIT(insn, 26))
-        return true; /* SIMD&FP load/store */
-    if ((insn & 0xffd00000) == 0xd5100000 && FIELD(insn, 20, 5) == SYSREG_FPSR)
-        return true; /* MRS/MSR FPSR */
-    return false;
-}
+#define PRETRANS_MAX 2
 
 /* Whether an instruction always terminates a translated block */
 static inline bool insn_is_terminator(uint32_t insn)
@@ -135,7 +141,7 @@ static bool scan_block_uses_fp(struct xlate *x)
 {
     for (unsigned i = 0; i < x->limit; i++) {
         uint32_t insn = fetch_guest(x, i);
-        if (insn_uses_fp(insn))
+        if (dbt_insn_uses_fp(insn))
             return true;
         if (insn_is_terminator(insn))
             return false;
@@ -148,12 +154,15 @@ static bool scan_block_uses_fp(struct xlate *x)
  * template), recording the result in t->prep. Translation takes the longest, and when translating
  * under the lock the JVM's main thread often had to wait for the compiler threads. The guest
  * instruction words are copied first and then translated, and the copy is compared with memory
- * before installing (install). Returns false if the instructions cannot be fetched.
+ * before publication. Returns false if the instructions cannot be fetched.
  */
-static bool prepare(struct appine_dbt_thread *t, struct appine_cpu *c, uint64_t pc)
+static bool prepare(struct appine_dbt_thread *t, struct appine_cpu *c, uint64_t pc, unsigned index)
 {
     struct appine_dbt *d = t->d;
-    struct prep *p = t->prep;
+    struct prep *p = &t->prep[index];
+    uint32_t *scratch = t->scratch + index * MAX_BLOCK_WORDS;
+    p->inval_seq = atomic_load_explicit(&d->inval_seq, memory_order_acquire);
+    p->shared = __atomic_load_n(&d->shared, __ATOMIC_ACQUIRE);
     /* A block does not cross a page (it ends at a page boundary), and the whole page has the same
      * permissions */
     const uint32_t *page = NULL;
@@ -168,13 +177,14 @@ static bool prepare(struct appine_dbt_thread *t, struct appine_cpu *c, uint64_t 
     /* Blocks a group member translates outside the registered mappings are valid only for that
      * member (TAG_SHIFT) */
     p->tag = t->tag && !in_shared(d, pc) ? t->tag : 0;
-    p->guest = page + (pc & PAGE_MASK) / 4;
-    p->guest1 = NULL;
+    const uint32_t *guest = page + (pc & PAGE_MASK) / 4;
+    p->guest = guest;
     unsigned copied = limit < 32 ? limit : 32;
-    memcpy(p->words, p->guest, copied * 4);
+    memcpy(p->words, guest, copied * 4);
     /* Read the grouping records without the lock: reading stale ones only affects grouping, which
      * is undone again when a check fails (ungroup) */
-    uint64_t key = d->nogroup_count ? dbt_nogroup_key(d, pc) : 0;
+    unsigned count = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
+    uint64_t key = count ? dbt_nogroup_key(d, pc) : 0;
     /* Blocks at registered memop entry PCs emit a threshold check and bypass the process-global
      * template arena so they never pollute other address spaces or miss the check. In a code group,
      * only shared (tag 0) mappings carry group-admitted memops. */
@@ -182,8 +192,8 @@ static bool prepare(struct appine_dbt_thread *t, struct appine_cpu *c, uint64_t 
     p->memop_kind = memop_kind;
     t->stats.blocks++;
     if (!memop_kind &&
-        dbt_template_fetch(pc, p->guest, p->words, &copied, limit, c->mmu, d, key, d->r, !p->tag, p,
-                       t->scratch, &t->stats))
+        dbt_template_fetch(pc, guest, p->words, &copied, limit, c->mmu, d, key, d->r, !p->tag, p,
+                       scratch, &t->stats))
         return true;
 
     struct appine_dbt_stats before = t->stats;
@@ -191,7 +201,7 @@ static bool prepare(struct appine_dbt_thread *t, struct appine_cpu *c, uint64_t 
     bool force_fp = false;
 retry_prepare:
     x->d = d;
-    x->buf = t->scratch;
+    x->buf = scratch;
     x->wdelta = 0;
     x->st = &t->stats;
     x->probe = t->probe;
@@ -202,13 +212,16 @@ retry_prepare:
     x->nrelocs = 0;
     x->nlinks = 0;
     x->pc = pc;
-    x->src = p->guest;
+    x->src = guest;
     x->mmu = c->mmu;
     x->src1 = NULL;
     x->words = p->words;
     x->copied = copied;
     x->limit = limit;
     x->tried_src1 = false;
+    x->trace = NULL;
+    x->trace_len = 0;
+    x->hoist = NULL;
     x->shared = !p->tag;
     x->sp_aligned = false;
     x->konst = 0;
@@ -216,18 +229,22 @@ retry_prepare:
     x->active_groups = 0;
     memset(x->grouped_bits, 0, sizeof(x->grouped_bits));
     x->t2_group = -1;
+    dbt_tmp_reset(x);
 
     /* Check for a kick at the block entry, so that linked loops can be kicked too */
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, pending)));
     emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_KICK, pc);
     _Static_assert(ENTRY_CHECK_WORDS == 2, "the length of the block entry check");
 
-    bool uses_fp = force_fp || scan_block_uses_fp(x);
+    bool memop_uncond =
+        memop_kind == APPINE_MEMOP_STRLEN || memop_kind == APPINE_MEMOP_STRCMP;
+    bool uses_fp = !memop_uncond && (force_fp || scan_block_uses_fp(x));
 
     if (memop_kind) {
-        /* Try the in-cache same-page fast path first (avoiding exit/enter and V0-V31 spill/reload
-         * while preserving NZCV and all non-return guest registers); on cross-page, TLB miss, or
-         * watched pages, fall back to R_INTERP (n >= 128) or guest code (n < 128). */
+        /* Try the in-cache 4 KiB TLB / 2 MiB STLB fast path first (avoiding exit/enter and V0-V31
+         * spill/reload while preserving NZCV and all non-return guest registers); on miss, cap
+         * overflow, cross-superpage span, or watchpoints, fall back to R_INTERP (when n >= 128
+         * for bounded ops, or unconditionally for strlen/strcmp) or guest code. */
         switch (memop_kind) {
         case APPINE_MEMOP_MEMSET:
         case APPINE_MEMOP_MEMCPY:
@@ -253,19 +270,22 @@ retry_prepare:
             patch_local(x, tiny, here(x));
             break;
         }
-        case APPINE_MEMOP_MEMCHR: {
+        case APPINE_MEMOP_MEMCHR:
+        case APPINE_MEMOP_STRNCMP: {
             uint32_t *tiny = here(x);
             emit(x, enc_cbz_x(2)); /* n == 0 stays in guest code */
             emit(x, enc_adr(T0, 8));
-            emit_to_routine(x, TO_MEMOP_MEMCHR);
+            emit_to_routine(x, memop_kind == APPINE_MEMOP_MEMCHR ? TO_MEMOP_MEMCHR : TO_MEMOP_STRNCMP);
             emit(x, enc_ubfx(T0, 2, 7, 57));
             emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
             patch_local(x, tiny, here(x));
             break;
         }
-        default:
-            emit(x, enc_ubfx(T0, 2, 7, 57));
-            emit_to_stub(x, enc_cbnz_x(T0), FIX_IMM19, R_INTERP, pc);
+        case APPINE_MEMOP_STRLEN:
+        case APPINE_MEMOP_STRCMP:
+            emit(x, enc_adr(T0, 8));
+            emit_to_routine(x, memop_kind == APPINE_MEMOP_STRLEN ? TO_MEMOP_STRLEN : TO_MEMOP_STRCMP);
+            emit_exit_stub(x, R_INTERP, pc);
             break;
         }
     }
@@ -286,38 +306,43 @@ retry_prepare:
     uint32_t fl_nguest = 0;
     if (!memop_kind) {
         fl_nguest = dbt_try_fast_loop(x);
-        if (fl_nguest) {
-            if (!uses_fp && fl_nguest > x->limit) {
-                for (unsigned i = x->limit; i < fl_nguest; i++) {
-                    if (insn_uses_fp(x->words[i])) {
-                        force_fp = true;
-                        t->stats = before;
-                        goto retry_prepare;
-                    }
+        if (!uses_fp && fl_nguest > x->limit) {
+            for (unsigned i = x->limit; i < fl_nguest; i++) {
+                if (dbt_insn_uses_fp(x->words[i])) {
+                    force_fp = true;
+                    t->stats = before;
+                    goto retry_prepare;
                 }
             }
-            p->guest1 = x->src1;
         }
     }
 
     uint32_t nguest = 0;
-    for (;; nguest++) {
-        uint64_t va = pc + 4ull * nguest;
-        bool budget_full =
-            nguest > 0 &&
-            (x->n + (size_t)(x->nstubs + INSN_MAX_STUBS) * MAX_STUB_WORDS + INSN_MAX_WORDS > MAX_BLOCK_WORDS ||
-             x->nstubs + INSN_MAX_STUBS > MAX_STUBS ||
-             x->nfixups + INSN_MAX_FIXUPS > MAX_FIXUPS ||
-             x->nrelocs + x->nstubs + INSN_MAX_STUBS + 2 > MAX_RELOCS);
-        if (nguest == MAX_BLOCK_INSNS || budget_full || (nguest > 0 && (va & PAGE_MASK) == 0)) {
-            emit_exit_stub(x, R_CHAIN_FWD, va);
-            break;
-        }
-        x->st->insns++;
-        x->idx = nguest;
-        if (!dbt_translate_insn(x, fetch_guest(x, nguest), va)) {
-            nguest++;
-            break;
+    dbt_tmp_reset(x);
+    if (memop_uncond) {
+        /* Unconditional memop gate never falls through to guest code here; snapshot the entry word
+         * so publication and content-based invalidation still track code changes at pc. */
+        (void)fetch_guest(x, 0);
+        nguest = 1;
+    } else {
+        for (;; nguest++) {
+            uint64_t va = pc + 4ull * nguest;
+            bool budget_full =
+                nguest > 0 &&
+                (x->n + (size_t)(x->nstubs + INSN_MAX_STUBS) * MAX_STUB_WORDS + INSN_MAX_WORDS > MAX_BLOCK_WORDS ||
+                 x->nstubs + INSN_MAX_STUBS > MAX_STUBS ||
+                 x->nfixups + INSN_MAX_FIXUPS > MAX_FIXUPS ||
+                 x->nrelocs + x->nstubs + INSN_MAX_STUBS + 2 > MAX_RELOCS);
+            if (nguest == MAX_BLOCK_INSNS || budget_full || (nguest > 0 && (va & PAGE_MASK) == 0)) {
+                emit_exit_stub(x, R_CHAIN_FWD, va);
+                break;
+            }
+            x->st->insns++;
+            x->idx = nguest;
+            if (!dbt_translate_insn(x, fetch_guest(x, nguest), va)) {
+                nguest++;
+                break;
+            }
         }
     }
 
@@ -325,42 +350,17 @@ retry_prepare:
     if (x->nstubs > MAX_STUBS || x->nfixups > MAX_FIXUPS ||
         x->n + (size_t)x->nstubs * MAX_STUB_WORDS > MAX_BLOCK_WORDS)
         appine_guard_fail();
-    for (unsigned i = 0; i < x->nstubs; i++)
-        x->stubs[i].sites = 0;
-    for (unsigned k = 0; k < x->nfixups; k++) {
-        struct stub *s = &x->stubs[x->fixups[k].stub];
-        s->branch = x->fixups[k].site;
-        s->sites++;
-    }
-    for (unsigned i = 0; i < x->nstubs; i++) {
-        struct stub *s = &x->stubs[i];
-        s->addr = here(x);
-        if (s->reason == STUB_REFILL) {
-            emit_refill_stub(x, s);
-            continue;
-        }
-        if (s->reason == STUB_LOAD_FP) {
-            emit(x, enc_adr(T0, (intptr_t)s->resume - (intptr_t)here(x)));
-            emit_to_routine(x, TO_LOAD_FP);
-            continue;
-        }
-        bool link = s->reason == R_CHAIN || s->reason == R_CHAIN_FWD;
-        emit_link_stub(x, s->reason, s->pc, link && s->sites == 1 ? s->branch : NULL);
-    }
-    for (unsigned i = 0; i < x->nfixups; i++) {
-        struct fixup *f = &x->fixups[i];
-        intptr_t off = (intptr_t)x->stubs[f->stub].addr - (intptr_t)f->site;
-        if (f->kind == FIX_IMM19)
-            *f->site |= ((uint32_t)(off >> 2) & 0x7ffff) << 5;
-        else
-            *f->site |= ((uint32_t)(off >> 2) & 0x3fff) << 5;
-    }
+    dbt_emit_stubs(x);
 
     if (x->nrelocs > MAX_RELOCS || x->nlinks > MAX_LINKS)
         appine_guard_fail();
     uint32_t total_nguest = fl_nguest > nguest ? fl_nguest : nguest;
-    if (!memop_kind)
+    /* A concurrent FIFO replacement must not put code under a different nogroup key. */
+    atomic_thread_fence(memory_order_acquire);
+    if (!memop_kind && !(p->inval_seq & 1) &&
+        p->inval_seq == atomic_load_explicit(&d->inval_seq, memory_order_relaxed))
         dbt_template_store(pc, p->words, total_nguest, key, x, &before, x->links, x->nlinks);
+    p->guest1 = x->src1;
     p->nguest = total_nguest;
     p->host = x->buf;
     p->nhost = (uint32_t)x->n;
@@ -368,57 +368,80 @@ retry_prepare:
     p->nrelocs = x->nrelocs;
     memcpy(p->links, x->links, x->nlinks * sizeof(x->links[0]));
     p->nlinks = x->nlinks;
+    p->fast_loop = fl_nguest > 0;
     return true;
 }
 
-/*
- * With the lock held: install a prepared block (prepare) in the code cache and link the exits
- * that are already translated. The new code's range is recorded in `sync` and the block in `f`,
- * and the caller puts it in the translation table (table_insert) after syncing the instruction
- * cache.
- */
-static uint32_t *install(struct appine_dbt *d, const struct prep *p, struct syncs *sync, struct fresh *f)
+/* Validate under the instance lock before allocation and again after an unlocked sync. */
+static bool valid_prep(const struct appine_dbt *d, const struct appine_mmu *mmu,
+                       const struct prep *p, bool alone)
 {
-    /* This block was not in the cache when another thread changed its code or registration.
-     * Recheck both under the lock before publishing it. */
-    uint32_t memop_kind = p->tag ? APPINE_MEMOP_NONE : find_memop(d, p->pc);
+    if (atomic_load_explicit(&d->inval_seq, memory_order_relaxed) != p->inval_seq ||
+        d->shared != p->shared ||
+        (!p->tag && find_memop(d, p->pc) != p->memop_kind))
+        return false;
+    /* A peer may have changed the executable mapping before this block reached the page buckets. */
+    const uint32_t *guest = alone ? p->guest : appine_mmu_translate(mmu, p->pc, APPINE_PROT_EXEC);
     unsigned n0 = (unsigned)((APPINE_PAGE_SIZE - (p->pc & PAGE_MASK)) / 4);
-    bool words_match = p->nguest <= n0
-                           ? memcmp(p->guest, p->words, p->nguest * 4) == 0
-                           : (p->guest1 != NULL && memcmp(p->guest, p->words, n0 * 4) == 0 &&
-                              memcmp(p->guest1, p->words + n0, (p->nguest - n0) * 4) == 0);
-    if (memop_kind != p->memop_kind || !words_match)
-        return STALE;
+    if (n0 > p->nguest)
+        n0 = p->nguest;
+    if (!guest || memcmp(guest, p->words, n0 * 4))
+        return false;
+    if (n0 == p->nguest)
+        return true;
+    const uint32_t *next =
+        alone ? p->guest1 : appine_mmu_translate(mmu, p->pc + n0 * 4, APPINE_PROT_EXEC);
+    return next && !memcmp(next, p->words + n0, (p->nguest - n0) * 4);
+}
+
+static bool table_fits(const struct appine_dbt *d, unsigned blocks, unsigned guest_words)
+{
+    return d->table_count + blocks <= TABLE_LIMIT && d->words_used + guest_words <= WORDS_LIMIT &&
+           d->table_occupied + blocks <= ((size_t)3 << d->table->bits) / 4;
+}
+
+bool dbt_make_table_room(struct appine_dbt *d, unsigned nguest)
+{
     /* When three quarters of the table are non-empty, rebuild it at the same size if tombstones
      * are at least half, otherwise double it; when blocks is full, remove the invalidated blocks'
      * records, or do a full flush if few are invalidated */
     if (d->table_count == TABLE_LIMIT &&
         (d->blocks_dead * 8 < d->table_count || !dbt_compact_blocks(d)))
-        return NEED_FLUSH;
-    if (d->words_used + p->nguest > WORDS_LIMIT &&
+        return false;
+    if (d->words_used + nguest > WORDS_LIMIT &&
         (d->blocks_dead * 8 < d->table_count || !dbt_compact_blocks(d) ||
-         d->words_used + p->nguest > WORDS_LIMIT))
-        return NEED_FLUSH;
+         d->words_used + nguest > WORDS_LIMIT))
+        return false;
     unsigned bits = d->table->bits;
     if (d->table_occupied >= ((size_t)3 << bits) / 4) {
         bool purge = d->table_dead * 2 >= d->table_occupied || bits == TABLE_BITS;
         if (!dbt_table_resize(d, purge ? bits : bits + 1) ||
             d->table_occupied >= ((size_t)3 << d->table->bits) / 4)
-            return NEED_FLUSH;
+            return false;
     }
-    if (d->used_words + p->nhost > d->cache_words)
-        return NEED_FLUSH;
-    uint32_t *code = d->cache + d->used_words;
+    return true;
+}
+
+static void write_block(struct appine_dbt *d, struct appine_dbt_thread *t, uint32_t *code,
+                        const struct prep *p, const struct fresh *peers, unsigned npeers,
+                        bool self_prof, bool defer_sync)
+{
     memcpy(rw(d, code), p->host, p->nhost * 4);
     for (unsigned i = 0; i < p->nrelocs; i++) {
         uint32_t *site = code + (p->relocs[i] >> 4);
         *rw(d, site) = enc_b((intptr_t)routine(d, p->relocs[i] & 15) - (intptr_t)site);
     }
-    d->used_words += p->nhost;
-    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks);
-    dbt_perf_map(code, p->nhost * 4, p->pc);
-    sync_add(sync, code, code + p->nhost);
-    *f = (struct fresh){p->pc, p->tag, code, p->words, p->nguest};
+    dbt_link_block(d, code, p->pc, p->tag, p->links, p->nlinks, peers, npeers, t, self_prof,
+                   defer_sync);
+}
+
+static uint32_t *stage_block(struct appine_dbt *d, struct appine_dbt_thread *t,
+                             const struct prep *p, const struct fresh *peers, unsigned npeers,
+                             bool self_prof, bool defer_sync)
+{
+    uint32_t *code = d->cache + d->used_words;
+    __atomic_store_n(&d->used_words, d->used_words + p->nhost, __ATOMIC_RELAXED);
+    write_block(d, t, code, p, peers, npeers, self_prof, defer_sync);
     return code;
 }
 
@@ -436,8 +459,8 @@ static uint32_t *install(struct appine_dbt *d, const struct prep *p, struct sync
  * instance, so the pool must have room for them. The total code kept in the pool is capped, and
  * when the cap is exceeded the least recently used go first. An emptied instance marks the used
  * part of its code cache MADV_FREE, so the host can reclaim it directly under memory pressure (a
- * later write just faults again). The thread parts (jump cache, shadow return stack) have a pool
- * of their own.
+ * later write just faults again). The translation workspace and shadow return stack have a
+ * separate thread pool.
  */
 #define POOL_SIZE 16
 #define POOL_KEEP_WORDS ((size_t)(64u << 20) / 4) /* at most 64 MB of code kept in the pool */
@@ -512,6 +535,7 @@ static void release(struct appine_dbt *d)
     dbt_zfree(d->words, WORDS_LIMIT * sizeof(*d->words));
     dbt_zfree(d->page_head, sizeof(*d->page_head) << PAGE_BUCKET_BITS);
     dbt_zfree(d->page_parked, sizeof(*d->page_parked) << PAGE_BUCKET_BITS);
+    dbt_trace_free(d);
     pthread_mutex_destroy(&d->lock);
     pthread_cond_destroy(&d->flushed);
     dbt_zfree(d, sizeof(*d));
@@ -519,7 +543,7 @@ static void release(struct appine_dbt *d)
 
 struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
 {
-    const struct regs *r = &reg_sets[regs];
+    const struct regs *r = &dbt_reg_sets[regs];
     pthread_mutex_lock(&pool.lock);
     int best = -1;
     for (unsigned i = 0; i < pool.n; i++) {
@@ -588,6 +612,8 @@ static void drop_private(struct appine_dbt *d)
             dbt_kill_parked(d, b);
             continue;
         }
+        if (b->trace)
+            dbt_trace_on_retire(d, b);
         dbt_table_remove(d, block_key(b));
         b->code = NULL;
         d->blocks_dead++;
@@ -608,7 +634,8 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
     /* Keep the translations when there are not many blocks: checking them once before the next
      * user running the same program runs (recheck) is much cheaper than copying templates block by
      * block, relinking and syncing the instruction cache */
-    bool keep = key && d->table_count <= KEEP_MAX_BLOCKS && words <= POOL_KEEP_WORDS && !d->flush_wanted;
+    bool keep = key && d->table_count <= POOL_KEEP_MAX_BLOCKS && words <= POOL_KEEP_WORDS &&
+                !(dbt_flush_flags_relaxed(d) & DBT_FLUSH_WANTED);
     /* A large instance using more than half of the pool (one JVM run takes 40–50 MB) is kept only
      * if it does not push others out: otherwise one java run would push out all the translations
      * left by frequently used programs such as node and python */
@@ -636,6 +663,10 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         }
     }
     drop_memops(d);
+    /* Disarm any armed profiling trampolines before pooling while keeping valid tag-0 traces so
+     * dbt_recheck can reuse matching traces across warm sessions without recompilation churn. */
+    if (keep && d->prof)
+        dbt_trace_prepare_pool(d);
     if (keep) {
         drop_private(d);
         d->stale = d->table_count > 0;
@@ -644,7 +675,7 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         words = 0;
         size_t nblocks = d->table_count, nguest = d->words_used;
         dbt_flush_locked(d);
-        d->nogroup_count = 0;
+        d->nogroup_count = d->nogroup_next = 0;
         memset(d->strikes, 0, sizeof(d->strikes));
         d->strikes_next = 0;
         if (d->table->bits > TABLE_MIN_BITS) /* next user is most likely a short-lived process */
@@ -717,22 +748,26 @@ uint64_t appine_dbt_written_bytes(void)
 {
     uint64_t pages = 0;
     pthread_mutex_lock(&pool.lock);
-    for (struct appine_dbt *d = pool.all; d; d = d->next_instance)
-        if (d->written)
-            pages += __atomic_load_n(&d->written->pages, __ATOMIC_RELAXED);
+    for (struct appine_dbt *d = pool.all; d; d = d->next_instance) {
+        if (d->written) {
+            int32_t p = __atomic_load_n(&d->written->pages, __ATOMIC_RELAXED);
+            if (p > 0)
+                pages += (uint64_t)p;
+        }
+    }
     pthread_mutex_unlock(&pool.lock);
     return pages * dbt_host_page_size();
 }
 
 static void release_thread(struct appine_dbt_thread *t)
 {
-    dbt_zfree(t->jc, JC_SIZE * sizeof(*t->jc));
     dbt_zfree(t->rs, APPINE_PAGE_SIZE);
     free(t->xlate);
-    dbt_zfree(t->scratch, MAX_BLOCK_WORDS * sizeof(*t->scratch));
+    dbt_zfree(t->scratch, (1 + PRETRANS_MAX) * MAX_BLOCK_WORDS * sizeof(*t->scratch));
     dbt_zfree(t->probe, sizeof(*t->probe));
     dbt_zfree(t->defined, DEFINED_CACHE * sizeof(*t->defined));
-    free(t->prep);
+    dbt_zfree(t->prep, (1 + PRETRANS_MAX) * sizeof(*t->prep));
+    dbt_zfree(t->trace_buf, sizeof(*t->trace_buf));
     dbt_zfree(t, sizeof(*t));
 }
 
@@ -753,30 +788,21 @@ void appine_dbt_trim(void)
     for (unsigned i = 0; i < nthreads; i++)
         release_thread(evicted_threads[i]);
     dbt_template_trim();
+    dbt_trim_spare_cpus();
 }
 
 /* Take d's lock, recording whom this round's translations and invalidations are charged to. The
  * lock is always held only briefly (installing a block, invalidating a batch of blocks), so spin
  * for a while first rather than sleep and be woken again (tens of microseconds each time in a
  * virtual machine) */
-static void lock_dbt(struct appine_dbt *d, struct appine_dbt_stats *st)
+static inline void lock_dbt(struct appine_dbt *d, struct appine_dbt_stats *st)
 {
-    unsigned spin = 0;
-    while (pthread_mutex_trylock(&d->lock) != 0) {
-        if (++spin == 200) {
-            pthread_mutex_lock(&d->lock);
-            break;
-        }
-        __asm__ volatile("yield");
-    }
-    appine_guard_hold(&d->lock, false);
-    d->st = st;
+    dbt_lock(d, st);
 }
 
-static void unlock_dbt(struct appine_dbt *d)
+static inline void unlock_dbt(struct appine_dbt *d)
 {
-    appine_guard_drop();
-    pthread_mutex_unlock(&d->lock);
+    dbt_unlock(d);
 }
 
 unsigned appine_dbt_new_tag(struct appine_dbt *d)
@@ -829,6 +855,17 @@ static struct appine_dbt_thread *find_tag(struct appine_dbt_thread *t, unsigned 
     return t;
 }
 
+/* A CPU can outlive both its attachment and its code cache (including reuse at the
+ * same addresses). Rotate this opaque identity on attach and on every generation change. */
+static uintptr_t new_jc_cookie(void)
+{
+    static uintptr_t next;
+    uintptr_t cookie = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+    if (!cookie)
+        abort();
+    return cookie;
+}
+
 struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
 {
     pthread_mutex_lock(&pool.lock);
@@ -838,27 +875,25 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
         t = dbt_zalloc(sizeof(*t));
         if (!t)
             return NULL;
-        t->jc = dbt_zalloc(JC_SIZE * sizeof(*t->jc));
         t->rs = dbt_zalloc(APPINE_PAGE_SIZE); /* page-aligned, and so also 1 KB-aligned */
         t->xlate = malloc(sizeof(*t->xlate));
-        t->scratch = dbt_zalloc(MAX_BLOCK_WORDS * sizeof(*t->scratch));
+        t->scratch = dbt_zalloc((1 + PRETRANS_MAX) * MAX_BLOCK_WORDS * sizeof(*t->scratch));
         t->probe = dbt_zalloc(sizeof(*t->probe)); /* TLB is over 100 KB; unused pages take no memory */
         t->defined = dbt_zalloc(DEFINED_CACHE * sizeof(*t->defined));
-        t->prep = malloc(sizeof(*t->prep));
-        if (!t->jc || !t->rs || !t->xlate || !t->scratch || !t->probe || !t->defined || !t->prep) {
+        t->prep = dbt_zalloc((1 + PRETRANS_MAX) * sizeof(*t->prep));
+        if (!t->rs || !t->xlate || !t->scratch || !t->probe || !t->defined || !t->prep) {
             release_thread(t);
             return NULL;
         }
-        appine_cpu_init(t->probe, NULL);
-        t->jc_dirty = true;
+        /* t->probe is freshly dbt_zalloc'd (demand-zero with mmu == NULL and TLB_INVALID == 0),
+         * so it already matches appine_cpu_init(t->probe, NULL) without faulting unused pages. */
     }
     t->d = d;
     t->tag = tag;
     t->cpu = NULL;
     t->parked = false;
     t->stats = (struct appine_dbt_stats){0};
-    if (t->jc_dirty)
-        dbt_clear_jump_cache(t);
+    t->jc_cookie = new_jc_cookie();
     lock_dbt(d, &t->stats);
     t->generation = d->generation;
     dbt_rs_reset(t);
@@ -868,6 +903,7 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *d, unsigned tag)
             __atomic_store_n(&peer->sole_tag, false, __ATOMIC_RELAXED);
         __atomic_store_n(&t->sole_tag, !peer, __ATOMIC_RELAXED);
     }
+    d->had_peers = d->threads != NULL;
     t->next = d->threads;
     d->threads = t;
     __atomic_store_n(&d->nthreads, d->nthreads + 1, __ATOMIC_RELAXED);
@@ -890,6 +926,9 @@ void appine_dbt_detach(struct appine_dbt_thread *t)
                     __atomic_store_n(&peer->sole_tag, true, __ATOMIC_RELAXED);
             }
             t->npending_relinks = 0;
+            /* The remaining thread may have saved guest pointers while this peer was active. */
+            if (d->nthreads == 2)
+                dbt_advance_inval_seq(d);
             __atomic_store_n(&d->nthreads, d->nthreads - 1, __ATOMIC_RELAXED);
             break;
         }
@@ -906,7 +945,7 @@ void appine_dbt_detach(struct appine_dbt_thread *t)
 
 void appine_dbt_flush(struct appine_dbt_thread *t)
 {
-    __atomic_store_n(&t->d->flush_wanted, true, __ATOMIC_SEQ_CST);
+    dbt_request_flush(t->d);
 }
 
 void appine_dbt_invalidate(struct appine_dbt_thread *t, const struct appine_cpu *cpu, uint64_t start,
@@ -943,7 +982,7 @@ void appine_dbt_set_memops(struct appine_dbt *d, const struct appine_dbt_memop *
     for (size_t i = 0; i < n && count < APPINE_DBT_MEMOPS; i++) {
         uint64_t pc = ops[i].pc;
         uint32_t kind = ops[i].kind;
-        if (!kind || kind > APPINE_MEMOP_STRNCMP || (pc & (3 | ~PC_MASK)))
+        if (!kind || kind > APPINE_MEMOP_STRCMP || (pc & (3 | ~PC_MASK)))
             continue;
         sorted[count++] = (struct appine_dbt_memop){.pc = pc, .kind = kind, .reserved = 0};
     }
@@ -996,29 +1035,34 @@ void appine_dbt_set_memops(struct appine_dbt *d, const struct appine_dbt_memop *
         ok = dbt_retire_pc(d, &r, pc);
     }
     if (!ok)
-        __atomic_store_n(&d->flush_wanted, true, __ATOMIC_SEQ_CST);
+        dbt_request_flush(d);
     dbt_retire_flush(d, &r);
     pthread_mutex_unlock(&d->lock);
 }
 
 #define MEMOP_MAX_BYTES (UINT64_C(64) << 20)
 
-static uint8_t *memop_translate_span(const struct appine_mmu *mmu, uint64_t addr, uint32_t prot,
-                                     uint64_t *span_out)
+struct memop_span {
+    uint8_t *hp;
+    uint64_t len;
+    uintptr_t pte;
+    bool is_super;
+};
+
+static bool memop_translate_span(const struct appine_mmu *mmu, uint64_t addr, uint32_t prot,
+                                 struct memop_span *out)
 {
     bool is_super = false;
     uintptr_t pte = appine_mmu_lookup_super(mmu, addr, &is_super);
     if (!(pte & PTE_PROT_MASK) || (pte & prot) != prot)
-        return NULL;
+        return false;
     uintptr_t base = pte & ~(uintptr_t)PAGE_MASK;
-    if (is_super) {
-        uint64_t off = addr & MMU_SUPER_MASK;
-        *span_out = MMU_SUPER_SIZE - off;
-        return (uint8_t *)(base + off);
-    }
-    uint64_t off = addr & PAGE_MASK;
-    *span_out = APPINE_PAGE_SIZE - off;
-    return (uint8_t *)(base + off);
+    uint64_t off = is_super ? (addr & MMU_SUPER_MASK) : (addr & PAGE_MASK);
+    out->hp = (uint8_t *)(base + off);
+    out->len = (is_super ? MMU_SUPER_SIZE : APPINE_PAGE_SIZE) - off;
+    out->pte = pte;
+    out->is_super = is_super;
+    return true;
 }
 
 static uint8_t *memop_translate_span_back(const struct appine_mmu *mmu, uint64_t end_addr,
@@ -1048,23 +1092,24 @@ static bool memop_check_range(const struct appine_mmu *mmu, uint64_t addr, uint6
         return false;
     uint64_t cur = addr, rem = n;
     while (rem > 0) {
-        uint64_t span = 0;
-        if (!memop_translate_span(mmu, cur, prot, &span))
+        struct memop_span sp;
+        if (!memop_translate_span(mmu, cur, prot, &sp))
             return false;
-        if (span >= rem)
+        if (sp.len >= rem)
             return true;
-        cur += span;
-        rem -= span;
+        cur += sp.len;
+        rem -= sp.len;
     }
     return true;
 }
 
-static inline void memop_warm_tlb(struct appine_cpu *c, uint64_t raw_va, uint32_t access)
+static inline void memop_warm_tlb_pte(struct appine_cpu *c, uint64_t raw_va, uint32_t access,
+                                      uintptr_t pte, bool is_super)
 {
     /* Only warm untagged 48-bit VAs so the TLB tag matches inline checks (emit_refill stores
      * top-byte tags in the TLB tag and folds them into the addend). */
-    if ((raw_va >> APPINE_VA_BITS) == 0)
-        appine_tlb_fill(c, raw_va, access);
+    if ((raw_va >> APPINE_VA_BITS) == 0 && pte)
+        appine_tlb_fill_from_pte(c, raw_va, access, pte, is_super);
 }
 
 static bool exec_memop(struct appine_cpu *c, uint32_t kind)
@@ -1076,22 +1121,34 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
     case APPINE_MEMOP_MEMSET: {
         uint64_t raw_dst = c->x[0], dst = untag(raw_dst), n = c->x[2];
         int val = (int)(c->x[1] & 0xff);
-        if (n > MEMOP_MAX_BYTES || !memop_check_range(mmu, dst, n, APPINE_PROT_WRITE))
+        if (n > MEMOP_MAX_BYTES)
             return false;
-        uint64_t cur = dst, rem = n;
+        if (n == 0)
+            return true;
+        if (dst + n < dst)
+            return false;
+        struct memop_span first;
+        if (!memop_translate_span(mmu, dst, APPINE_PROT_WRITE, &first))
+            return false;
+        if (LIKELY(first.len >= n)) {
+            memset(first.hp, val, n);
+            memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, first.pte, first.is_super);
+            return true;
+        }
+        if (!memop_check_range(mmu, dst + first.len, n - first.len, APPINE_PROT_WRITE))
+            return false;
+        memset(first.hp, val, first.len);
+        uint64_t cur = dst + first.len, rem = n - first.len;
         while (rem > 0) {
-            uint64_t chunk = 0;
-            uint8_t *hp = memop_translate_span(mmu, cur, APPINE_PROT_WRITE, &chunk);
-            if (UNLIKELY(!hp))
+            struct memop_span sp;
+            if (UNLIKELY(!memop_translate_span(mmu, cur, APPINE_PROT_WRITE, &sp)))
                 return false;
-            if (chunk > rem)
-                chunk = rem;
-            memset(hp, val, chunk);
+            uint64_t chunk = sp.len < rem ? sp.len : rem;
+            memset(sp.hp, val, chunk);
             cur += chunk;
             rem -= chunk;
         }
-        if (n > 0)
-            memop_warm_tlb(c, raw_dst, APPINE_ACCESS_WRITE);
+        memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, first.pte, first.is_super);
         return true;
     }
     case APPINE_MEMOP_MEMCPY:
@@ -1102,11 +1159,25 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
             return false;
         if (n == 0)
             return true;
-        if (!memop_check_range(mmu, dst, n, APPINE_PROT_WRITE) ||
-            !memop_check_range(mmu, src, n, APPINE_PROT_READ))
+        if (dst + n < dst || src + n < src)
+            return false;
+        struct memop_span d0, s0;
+        if (!memop_translate_span(mmu, dst, APPINE_PROT_WRITE, &d0) ||
+            !memop_translate_span(mmu, src, APPINE_PROT_READ, &s0))
+            return false;
+        if (LIKELY(d0.len >= n && s0.len >= n)) {
+            if (dst != src)
+                memmove(d0.hp, s0.hp, n);
+            memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, d0.pte, d0.is_super);
+            if (dst != src)
+                memop_warm_tlb_pte(c, raw_src, APPINE_ACCESS_READ, s0.pte, s0.is_super);
+            return true;
+        }
+        if ((d0.len < n && !memop_check_range(mmu, dst + d0.len, n - d0.len, APPINE_PROT_WRITE)) ||
+            (s0.len < n && !memop_check_range(mmu, src + s0.len, n - s0.len, APPINE_PROT_READ)))
             return false;
         if (dst == src) {
-            memop_warm_tlb(c, raw_dst, APPINE_ACCESS_WRITE);
+            memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, d0.pte, d0.is_super);
             return true;
         }
         if (dst > src && dst < src + n) {
@@ -1124,24 +1195,43 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
                 rem -= chunk;
             }
         } else {
-            uint64_t d_cur = dst, s_cur = src, rem = n;
+            uint64_t chunk0 = d0.len < s0.len ? d0.len : s0.len;
+            if (chunk0 > n)
+                chunk0 = n;
+            memmove(d0.hp, s0.hp, chunk0);
+            uint64_t d_cur = dst + chunk0, s_cur = src + chunk0, rem = n - chunk0;
+            uint8_t *dh = d0.hp + chunk0, *sh = s0.hp + chunk0;
+            uint64_t d_rem = d0.len - chunk0, s_rem = s0.len - chunk0;
             while (rem > 0) {
-                uint64_t d_span = 0, s_span = 0;
-                uint8_t *dh = memop_translate_span(mmu, d_cur, APPINE_PROT_WRITE, &d_span);
-                uint8_t *sh = memop_translate_span(mmu, s_cur, APPINE_PROT_READ, &s_span);
-                if (UNLIKELY(!dh || !sh))
-                    return false;
-                uint64_t chunk = d_span < s_span ? d_span : s_span;
+                if (d_rem == 0) {
+                    struct memop_span ds;
+                    if (UNLIKELY(!memop_translate_span(mmu, d_cur, APPINE_PROT_WRITE, &ds)))
+                        return false;
+                    dh = ds.hp;
+                    d_rem = ds.len;
+                }
+                if (s_rem == 0) {
+                    struct memop_span ss;
+                    if (UNLIKELY(!memop_translate_span(mmu, s_cur, APPINE_PROT_READ, &ss)))
+                        return false;
+                    sh = ss.hp;
+                    s_rem = ss.len;
+                }
+                uint64_t chunk = d_rem < s_rem ? d_rem : s_rem;
                 if (chunk > rem)
                     chunk = rem;
                 memmove(dh, sh, chunk);
+                dh += chunk;
+                sh += chunk;
+                d_rem -= chunk;
+                s_rem -= chunk;
                 d_cur += chunk;
                 s_cur += chunk;
                 rem -= chunk;
             }
         }
-        memop_warm_tlb(c, raw_dst, APPINE_ACCESS_WRITE);
-        memop_warm_tlb(c, raw_src, APPINE_ACCESS_READ);
+        memop_warm_tlb_pte(c, raw_dst, APPINE_ACCESS_WRITE, d0.pte, d0.is_super);
+        memop_warm_tlb_pte(c, raw_src, APPINE_ACCESS_READ, s0.pte, s0.is_super);
         return true;
     }
     case APPINE_MEMOP_MEMCMP: {
@@ -1149,30 +1239,53 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
         uint64_t a_cur = untag(raw_a), b_cur = untag(raw_b), rem = c->x[2];
         if (rem > MEMOP_MAX_BYTES)
             return false;
+        uintptr_t a0_pte = 0, b0_pte = 0;
+        bool a0_super = false, b0_super = false;
+        uint8_t *ah = NULL, *bh = NULL;
+        uint64_t a_rem = 0, b_rem = 0;
         while (rem > 0) {
-            uint64_t a_span = 0, b_span = 0;
-            uint8_t *ah = memop_translate_span(mmu, a_cur, APPINE_PROT_READ, &a_span);
-            uint8_t *bh = memop_translate_span(mmu, b_cur, APPINE_PROT_READ, &b_span);
-            if (UNLIKELY(!ah || !bh))
-                return false;
-            uint64_t chunk = a_span < b_span ? a_span : b_span;
+            if (a_rem == 0) {
+                struct memop_span as;
+                if (UNLIKELY(!memop_translate_span(mmu, a_cur, APPINE_PROT_READ, &as)))
+                    return false;
+                if (!a0_pte) {
+                    a0_pte = as.pte;
+                    a0_super = as.is_super;
+                }
+                ah = as.hp;
+                a_rem = as.len;
+            }
+            if (b_rem == 0) {
+                struct memop_span bs;
+                if (UNLIKELY(!memop_translate_span(mmu, b_cur, APPINE_PROT_READ, &bs)))
+                    return false;
+                if (!b0_pte) {
+                    b0_pte = bs.pte;
+                    b0_super = bs.is_super;
+                }
+                bh = bs.hp;
+                b_rem = bs.len;
+            }
+            uint64_t chunk = a_rem < b_rem ? a_rem : b_rem;
             if (chunk > rem)
                 chunk = rem;
             int r = memcmp(ah, bh, chunk);
             if (r != 0) {
-                memop_warm_tlb(c, raw_a, APPINE_ACCESS_READ);
-                memop_warm_tlb(c, raw_b, APPINE_ACCESS_READ);
+                memop_warm_tlb_pte(c, raw_a, APPINE_ACCESS_READ, a0_pte, a0_super);
+                memop_warm_tlb_pte(c, raw_b, APPINE_ACCESS_READ, b0_pte, b0_super);
                 c->x[0] = (uint64_t)(int64_t)r;
                 return true;
             }
+            ah += chunk;
+            bh += chunk;
+            a_rem -= chunk;
+            b_rem -= chunk;
             a_cur += chunk;
             b_cur += chunk;
             rem -= chunk;
         }
-        if (c->x[2] > 0) {
-            memop_warm_tlb(c, raw_a, APPINE_ACCESS_READ);
-            memop_warm_tlb(c, raw_b, APPINE_ACCESS_READ);
-        }
+        memop_warm_tlb_pte(c, raw_a, APPINE_ACCESS_READ, a0_pte, a0_super);
+        memop_warm_tlb_pte(c, raw_b, APPINE_ACCESS_READ, b0_pte, b0_super);
         c->x[0] = 0;
         return true;
     }
@@ -1182,17 +1295,21 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
         /* Scan up to MEMOP_MAX_BYTES even when callers pass SIZE_MAX (e.g., musl strnlen); only
          * fall back to guest code if the budget is exhausted without finding a match. */
         uint64_t rem = total > MEMOP_MAX_BYTES ? MEMOP_MAX_BYTES : total;
+        uintptr_t pte0 = 0;
+        bool super0 = false;
         while (rem > 0) {
-            uint64_t chunk = 0;
-            uint8_t *hp = memop_translate_span(mmu, cur, APPINE_PROT_READ, &chunk);
-            if (UNLIKELY(!hp))
+            struct memop_span sp;
+            if (UNLIKELY(!memop_translate_span(mmu, cur, APPINE_PROT_READ, &sp)))
                 return false;
-            if (chunk > rem)
-                chunk = rem;
-            uint8_t *f = (uint8_t *)memchr(hp, ch, chunk);
+            if (!pte0) {
+                pte0 = sp.pte;
+                super0 = sp.is_super;
+            }
+            uint64_t chunk = sp.len < rem ? sp.len : rem;
+            uint8_t *f = (uint8_t *)memchr(sp.hp, ch, chunk);
             if (f) {
-                memop_warm_tlb(c, base, APPINE_ACCESS_READ);
-                c->x[0] = base + (cur - start) + (uint64_t)(f - hp);
+                memop_warm_tlb_pte(c, base, APPINE_ACCESS_READ, pte0, super0);
+                c->x[0] = base + (cur - start) + (uint64_t)(f - sp.hp);
                 return true;
             }
             cur += chunk;
@@ -1200,40 +1317,92 @@ static bool exec_memop(struct appine_cpu *c, uint32_t kind)
         }
         if (total > MEMOP_MAX_BYTES)
             return false;
-        if (total > 0)
-            memop_warm_tlb(c, base, APPINE_ACCESS_READ);
+        memop_warm_tlb_pte(c, base, APPINE_ACCESS_READ, pte0, super0);
         c->x[0] = 0;
         return true;
     }
-    case APPINE_MEMOP_STRNCMP: {
-        uint64_t a_cur = untag(c->x[0]), b_cur = untag(c->x[1]), total = c->x[2];
-        uint64_t rem = total > MEMOP_MAX_BYTES ? MEMOP_MAX_BYTES : total;
+    case APPINE_MEMOP_STRLEN: {
+        uint64_t raw_s = c->x[0], start = untag(raw_s), cur = start, rem = MEMOP_MAX_BYTES;
+        uintptr_t pte0 = 0;
+        bool super0 = false;
         while (rem > 0) {
-            uint64_t a_span = 0, b_span = 0;
-            uint8_t *ah = memop_translate_span(mmu, a_cur, APPINE_PROT_READ, &a_span);
-            uint8_t *bh = memop_translate_span(mmu, b_cur, APPINE_PROT_READ, &b_span);
-            if (UNLIKELY(!ah || !bh))
+            struct memop_span sp;
+            if (UNLIKELY(!memop_translate_span(mmu, cur, APPINE_PROT_READ, &sp)))
                 return false;
-            uint64_t chunk = a_span < b_span ? a_span : b_span;
+            if (!pte0) {
+                pte0 = sp.pte;
+                super0 = sp.is_super;
+            }
+            uint64_t chunk = sp.len < rem ? sp.len : rem;
+            uint8_t *f = (uint8_t *)memchr(sp.hp, 0, chunk);
+            if (f) {
+                memop_warm_tlb_pte(c, raw_s, APPINE_ACCESS_READ, pte0, super0);
+                c->x[0] = (cur - start) + (uint64_t)(f - sp.hp);
+                return true;
+            }
+            cur += chunk;
+            rem -= chunk;
+        }
+        return false;
+    }
+    case APPINE_MEMOP_STRNCMP:
+    case APPINE_MEMOP_STRCMP: {
+        bool bounded = kind == APPINE_MEMOP_STRNCMP;
+        uint64_t raw_a = c->x[0], raw_b = c->x[1];
+        uint64_t a_cur = untag(raw_a), b_cur = untag(raw_b);
+        uint64_t total = bounded ? c->x[2] : MEMOP_MAX_BYTES;
+        uint64_t rem = total > MEMOP_MAX_BYTES ? MEMOP_MAX_BYTES : total;
+        uintptr_t a0_pte = 0, b0_pte = 0;
+        bool a0_super = false, b0_super = false;
+        uint8_t *ah = NULL, *bh = NULL;
+        uint64_t a_rem = 0, b_rem = 0;
+        while (rem > 0) {
+            if (a_rem == 0) {
+                struct memop_span as;
+                if (UNLIKELY(!memop_translate_span(mmu, a_cur, APPINE_PROT_READ, &as)))
+                    return false;
+                if (!a0_pte) {
+                    a0_pte = as.pte;
+                    a0_super = as.is_super;
+                }
+                ah = as.hp;
+                a_rem = as.len;
+            }
+            if (b_rem == 0) {
+                struct memop_span bs;
+                if (UNLIKELY(!memop_translate_span(mmu, b_cur, APPINE_PROT_READ, &bs)))
+                    return false;
+                if (!b0_pte) {
+                    b0_pte = bs.pte;
+                    b0_super = bs.is_super;
+                }
+                bh = bs.hp;
+                b_rem = bs.len;
+            }
+            uint64_t chunk = a_rem < b_rem ? a_rem : b_rem;
             if (chunk > rem)
                 chunk = rem;
             uint8_t *za = (uint8_t *)memchr(ah, 0, chunk);
             uint64_t span = za ? (uint64_t)(za - ah) + 1 : chunk;
             int r = memcmp(ah, bh, span);
-            if (r != 0) {
-                c->x[0] = (uint64_t)(int64_t)r;
+            if (r != 0 || za) {
+                memop_warm_tlb_pte(c, raw_a, APPINE_ACCESS_READ, a0_pte, a0_super);
+                memop_warm_tlb_pte(c, raw_b, APPINE_ACCESS_READ, b0_pte, b0_super);
+                c->x[0] = r != 0 ? (uint64_t)(int64_t)r : 0;
                 return true;
             }
-            if (za) {
-                c->x[0] = 0;
-                return true;
-            }
+            ah += chunk;
+            bh += chunk;
+            a_rem -= chunk;
+            b_rem -= chunk;
             a_cur += chunk;
             b_cur += chunk;
             rem -= chunk;
         }
-        if (total > MEMOP_MAX_BYTES)
+        if (!bounded || total > MEMOP_MAX_BYTES)
             return false;
+        memop_warm_tlb_pte(c, raw_a, APPINE_ACCESS_READ, a0_pte, a0_super);
+        memop_warm_tlb_pte(c, raw_b, APPINE_ACCESS_READ, b0_pte, b0_super);
         c->x[0] = 0;
         return true;
     }
@@ -1270,11 +1439,13 @@ void appine_dbt_trust(struct appine_dbt *d, const struct appine_dbt_source *s, s
 void appine_dbt_retire_outside(struct appine_dbt *d, const struct appine_dbt_source *s, size_t n)
 {
     pthread_mutex_lock(&d->lock);
+    dbt_advance_inval_seq(d);
     d->st = &d->spare_stats; /* the previous thread holding the lock may have detached already */
     struct retire_batch r = {.n = 0};
+    bool ok = true;
     for (size_t i = 0; i < d->table_count; i++) {
         struct block *b = &d->blocks[i];
-        if (!b->code || b->tag) /* private blocks are found only by their member */
+        if (!b->code || b->tag || b->trace) /* private blocks are found only by their member */
             continue;
         bool inside = false;
         for (size_t j = 0; j < n && !inside; j++)
@@ -1284,10 +1455,14 @@ void appine_dbt_retire_outside(struct appine_dbt *d, const struct appine_dbt_sou
         if (b->parked) {
             dbt_kill_parked(d, b);
         } else if (!dbt_retire_add(d, &r, b, false)) {
-            __atomic_store_n(&d->flush_wanted, true, __ATOMIC_SEQ_CST);
+            ok = false;
             break;
         }
     }
+    if (ok && !dbt_trace_retire_outside(d, s, n, &r))
+        ok = false;
+    if (!ok)
+        dbt_request_flush(d);
     dbt_retire_flush(d, &r);
     pthread_mutex_unlock(&d->lock);
 }
@@ -1296,7 +1471,7 @@ void appine_dbt_retire_outside(struct appine_dbt *d, const struct appine_dbt_sou
 static void park(struct appine_dbt *d, struct appine_dbt_thread *self)
 {
     self->parked = true;
-    while (__atomic_load_n(&d->flushing, __ATOMIC_ACQUIRE) && !d->poisoned)
+    while (dbt_is_flushing_acquire(d) && !d->poisoned)
         pthread_cond_wait(&d->flushed, &d->lock);
     self->parked = false;
 }
@@ -1329,11 +1504,11 @@ static bool others_running(const struct appine_dbt *d, const struct appine_dbt_t
  */
 static void flush_world(struct appine_dbt *d, struct appine_dbt_thread *self)
 {
-    if (__atomic_load_n(&d->flushing, __ATOMIC_RELAXED)) {
+    if (dbt_flush_flags_relaxed(d) & DBT_FLUSHING) {
         park(d, self);
         return;
     }
-    __atomic_store_n(&d->flushing, true, __ATOMIC_SEQ_CST);
+    dbt_set_flushing(d);
     for (struct appine_dbt_thread *t = d->threads; t; t = t->next) {
         struct appine_cpu *c = __atomic_load_n(&t->cpu, __ATOMIC_SEQ_CST);
         if (t != self && c)
@@ -1345,17 +1520,22 @@ static void flush_world(struct appine_dbt *d, struct appine_dbt_thread *self)
         lock_dbt(d, &self->stats);
     }
     dbt_flush_locked(d);
-    __atomic_store_n(&d->flushing, false, __ATOMIC_SEQ_CST);
+    dbt_clear_flushing(d);
     pthread_cond_broadcast(&d->flushed);
 }
 
 /* The guest changed code in the page containing `addr` (ic ivau): invalidate the blocks in it
  * whose instruction words changed */
-static void code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr)
+void dbt_code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr)
 {
     lock_dbt(t->d, &t->stats);
     dbt_invalidate_locked(t->d, c->mmu, addr & ~(uint64_t)PAGE_MASK, APPINE_PAGE_SIZE);
     unlock_dbt(t->d);
+}
+
+static inline void code_changed(struct appine_dbt_thread *t, const struct appine_cpu *c, uint64_t addr)
+{
+    dbt_code_changed(t, c, addr);
 }
 
 /*
@@ -1380,15 +1560,9 @@ static bool can_relink_branch(const struct appine_dbt *d, const struct appine_db
 
 /* Retirement also patches code[ENTRY_CHECK_WORDS]. At that site the CAS replaces only
  * the original unlinked B, preserving any forwarding branch installed by retirement. */
-static void patch_stub(const struct appine_dbt *d, uint32_t *site, uint32_t b, bool at_entry)
+static inline void patch_stub(const struct appine_dbt *d, uint32_t *site, uint32_t b, bool at_entry)
 {
-    if (at_entry) {
-        uint32_t unlinked = enc_b(4);
-        __atomic_compare_exchange_n(rw(d, site), &unlinked, b, false,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-    } else {
-        __atomic_store_n(rw(d, site), b, __ATOMIC_RELAXED);
-    }
+    dbt_patch_stub(d, site, b, at_entry);
 }
 
 /* Only B -> B is published lazily. If this thread still executed an already-patched stub,
@@ -1413,7 +1587,7 @@ static void drain_relinks(struct appine_dbt_thread *t, struct syncs *sync)
         for (unsigned i = 0; i < t->npending_relinks; i++) {
             const struct pending_relink *r = &t->pending_relinks[i];
             if (can_relink_branch(d, t, r->shared) && dbt_relink_word(d, r->branch, r->target))
-                sync_add(sync, r->branch, r->branch + 1);
+                dbt_sync_add(sync, r->branch, r->branch + 1);
         }
     }
     t->npending_relinks = 0;
@@ -1439,7 +1613,6 @@ static void queue_relink(struct appine_dbt_thread *t, uint32_t *branch, const ui
     }
 }
 
-#define PRETRANS_MAX 2
 #define PRETRANS_MAX_HOST 512
 #define PRETRANS_MAX_RELOCS 128
 #define PRETRANS_MAX_LINKS 32
@@ -1447,23 +1620,22 @@ static void queue_relink(struct appine_dbt_thread *t, uint32_t *branch, const ui
 /*
  * When post-publication conditional-branch relinking is disallowed (nthreads > 1 under CMODX),
  * pre-translate up to PRETRANS_MAX same-page conditional branch targets before installing the
- * prepared block so install()'s dbt_link_block can relink its conditional branches directly while
- * still invisible to other threads. Kept noinline to avoid stack overhead on single-threaded runs.
+ * main block so dbt_link_block can relink its conditional branches directly while
+ * still invisible to other threads. Each result has its own thread-owned scratch slice.
  */
-static __attribute__((noinline)) void pretranslate_cond_targets(struct appine_dbt_thread *t,
-                                                                struct appine_cpu *c)
+static unsigned pretranslate_cond_targets(struct appine_dbt_thread *t, struct appine_cpu *c)
 {
     struct appine_dbt *d = t->d;
     struct prep *p = t->prep;
     if (p->nhost > PRETRANS_MAX_HOST || p->nrelocs > PRETRANS_MAX_RELOCS ||
         p->nlinks > PRETRANS_MAX_LINKS)
-        return;
+        return 0;
     if (__atomic_load_n(&d->used_words, __ATOMIC_RELAXED) > d->cache_words * 3 / 4 ||
         __atomic_load_n(&d->table_count, __ATOMIC_RELAXED) > TABLE_LIMIT * 3 / 4)
-        return;
+        return 0;
     uint64_t page = p->pc >> APPINE_PAGE_SHIFT;
     if (__atomic_load_n(&d->page_parked[page_bucket(page)], __ATOMIC_RELAXED))
-        return;
+        return 0;
 
     uint64_t targets[PRETRANS_MAX];
     unsigned ntargets = 0;
@@ -1482,89 +1654,171 @@ static __attribute__((noinline)) void pretranslate_cond_targets(struct appine_db
             continue;
         targets[ntargets++] = l->pc;
     }
-    if (!ntargets)
-        return;
 
-    struct {
-        uint64_t pc;
-        unsigned tag;
-        uint32_t memop_kind;
-        const uint32_t *guest;
-        const uint32_t *guest1;
-        uint32_t nguest;
-        uint32_t nhost;
-        unsigned nrelocs;
-        unsigned nlinks;
-        uint32_t words[MAX_BLOCK_INSNS];
-        uint32_t host[PRETRANS_MAX_HOST];
-        uint32_t relocs[PRETRANS_MAX_RELOCS];
-        struct link links[PRETRANS_MAX_LINKS];
-    } saved;
-    saved.pc = p->pc;
-    saved.tag = p->tag;
-    saved.memop_kind = p->memop_kind;
-    saved.guest = p->guest;
-    saved.guest1 = p->guest1;
-    saved.nguest = p->nguest;
-    saved.nhost = p->nhost;
-    saved.nrelocs = p->nrelocs;
-    saved.nlinks = p->nlinks;
-    memcpy(saved.words, p->words, p->nguest * 4);
-    memcpy(saved.host, p->host, p->nhost * 4);
-    memcpy(saved.relocs, p->relocs, p->nrelocs * 4);
-    memcpy(saved.links, p->links, p->nlinks * sizeof(p->links[0]));
+    unsigned prepared = 0;
+    for (unsigned k = 0; k < ntargets; k++)
+        if (prepare(t, c, targets[k], 1 + prepared))
+            prepared++;
+    return prepared;
+}
 
-    for (unsigned k = 0; k < ntargets; k++) {
-        if (!prepare(t, c, targets[k]))
+static void publish(struct appine_dbt *d, const struct prep *p, uint32_t *code)
+{
+    dbt_perf_map(code, p->nhost * 4, p->pc);
+    struct block *b = dbt_table_insert(d, p->pc, p->tag, code, p->words, p->nguest);
+    if (p->fast_loop)
+        b->fast_loop = 1;
+}
+
+/* A speculative peer is useful only if its key is still absent and its snapshot is current. */
+static inline bool can_publish_peer(const struct appine_dbt *d, const struct appine_mmu *mmu,
+                                    const struct prep *p)
+{
+    unsigned tag;
+    return !dbt_table_find_for(d->table, p->pc, p->tag, &tag) && valid_prep(d, mmu, p, false);
+}
+
+/* Enter and return holding d->lock. Speculative blocks link only to the live table and
+ * themselves. The main block may additionally link to any of these unpublished peers. */
+static uint32_t *install_batch(struct appine_dbt_thread *t, const struct appine_mmu *mmu,
+                               unsigned nspec, bool alone, struct syncs *sync, unsigned *found)
+{
+    struct appine_dbt *d = t->d;
+    const struct prep *main = t->prep;
+    if (!valid_prep(d, mmu, main, alone))
+        return STALE;
+    if (d->used_words + main->nhost > d->cache_words || !dbt_make_table_room(d, main->nguest))
+        return NEED_FLUSH;
+    unsigned guest_words = main->nguest, nfresh = 0;
+    struct fresh fresh[PRETRANS_MAX];
+    uint32_t *start = d->cache + d->used_words;
+    for (unsigned k = 1; !alone && k <= nspec; k++) {
+        const struct prep *p = &t->prep[k];
+        if (!can_publish_peer(d, mmu, p) ||
+            d->used_words + p->nhost + main->nhost > d->cache_words ||
+            !table_fits(d, nfresh + 2, guest_words + p->nguest))
             continue;
-        lock_dbt(d, &t->stats);
-        if (__atomic_load_n(&d->flushing, __ATOMIC_RELAXED) || d->flush_wanted) {
-            unlock_dbt(d);
-            break;
-        }
-        unsigned found;
-        if (!dbt_table_find_for(d->table, targets[k], t->tag, &found)) {
-            struct syncs sync;
-            sync.n = 0;
-            struct fresh f = {.code = NULL};
-            uint32_t *code = install(d, t->prep, &sync, &f);
-            if (code == NEED_FLUSH) {
-                unlock_dbt(d);
-                break;
-            }
-            if (code != STALE && f.code) {
-                dbt_sync_all(d, &sync);
-                dbt_table_insert(d, f.pc, f.tag, f.code, f.guest, f.nguest);
-            }
-        }
-        unlock_dbt(d);
+        fresh[nfresh++] = (struct fresh){p, stage_block(d, t, p, NULL, 0, false, false)};
+        guest_words += p->nguest;
     }
+    uint32_t *code = stage_block(d, t, main, fresh, nfresh, alone && !main->fast_loop, alone);
+    *found = main->tag;
+    dbt_sync_add(sync, start, alone ? d->cache + d->used_words : code + main->nhost);
+    if (alone)
+        return code; /* caller includes live patches in the sync, then publishes */
 
-    p->pc = saved.pc;
-    p->tag = saved.tag;
-    p->memop_kind = saved.memop_kind;
-    p->guest = saved.guest;
-    p->guest1 = saved.guest1;
-    p->nguest = saved.nguest;
-    p->host = t->scratch;
-    p->nhost = saved.nhost;
-    p->nrelocs = saved.nrelocs;
-    p->nlinks = saved.nlinks;
-    memcpy(p->words, saved.words, saved.nguest * 4);
-    memcpy(t->scratch, saved.host, saved.nhost * 4);
-    memcpy(p->relocs, saved.relocs, saved.nrelocs * 4);
-    memcpy(p->links, saved.links, saved.nlinks * sizeof(p->links[0]));
+    uint64_t generation = d->generation;
+    for (;;) {
+        unlock_dbt(d);
+        /* Our registered cpu is active and unparked. flush_world cannot recycle these addresses
+         * until we reach park or leave dbt_run. The ranges in sync are still unpublished. */
+        dbt_sync_all(d, sync);
+        lock_dbt(d, &t->stats);
+        if (t->npending_relinks) {
+            drain_relinks(t, sync);
+            dbt_sync_all(d, sync);
+        }
+        if (dbt_flush_pending_relaxed(d) || d->generation != generation)
+            return STALE;
+
+        uint32_t *winner = dbt_table_find_for(d->table, main->pc, t->tag, found);
+        bool reserve_main = !winner && valid_prep(d, mmu, main, false);
+        bool repair = false;
+        if (reserve_main && !dbt_make_table_room(d, main->nguest))
+            return NEED_FLUSH;
+        for (unsigned k = 0; k < nfresh; k++) {
+            const struct prep *p = fresh[k].prep;
+            if (!can_publish_peer(d, mmu, p) ||
+                !table_fits(d, reserve_main ? 2 : 1, p->nguest + (reserve_main ? main->nguest : 0))) {
+                repair = true;
+                continue;
+            }
+            publish(d, p, fresh[k].code);
+        }
+        if (winner)
+            return winner;
+        if (!reserve_main)
+            return STALE;
+        if (!repair) {
+            *found = main->tag;
+            publish(d, main, code);
+            return code;
+        }
+        /* A direct edge to a discarded peer would bypass future retirement. The peers
+         * never link to main, so its reservation is still private. Rebuild its exits
+         * against the live table and sync again. With no staged peers this retry is final. */
+        nfresh = 0;
+        write_block(d, t, code, main, NULL, 0, false, false);
+        dbt_sync_add(sync, code, code + main->nhost);
+    }
+}
+
+static void bind_jump_cache(struct appine_dbt_thread *t, struct appine_cpu *c)
+{
+    if (!dbt_cpu_has_clean_tail(c))
+        dbt_clear_jump_cache(c);
+    /* Zero hashes only to slot 0. Its sentinel 5 hashes to slot 1, so even raw
+     * misaligned or tagged targets cannot hit an empty entry. */
+    struct appine_cpu_jc_ext *ext = dbt_cpu_jc_ext(c);
+    dbt_jc_mark_used(ext, 0);
+    ext->slots[0].pc = 5;
+    ext->cookie = t->jc_cookie;
+    c->dbt_jump_cache = DBT_JC_DIRTY(c);
+}
+
+static void service_flush(struct appine_dbt_thread *t)
+{
+    struct appine_dbt *d = t->d;
+    lock_dbt(d, &t->stats);
+    uint32_t flags = dbt_flush_flags_relaxed(d);
+    if (flags & DBT_FLUSHING)
+        park(d, t);
+    else if (flags & DBT_FLUSH_WANTED)
+        flush_world(d, t);
+    unlock_dbt(d);
+}
+
+static bool catch_up_generation(struct appine_dbt_thread *t)
+{
+    uint64_t generation = __atomic_load_n(&t->d->generation, __ATOMIC_ACQUIRE);
+    if (LIKELY(t->generation == generation))
+        return false;
+    t->generation = generation;
+    t->npending_relinks = 0;
+    dbt_rs_reset(t);
+    t->jc_cookie = new_jc_cookie();
+    return true;
+}
+
+/* A caller-owned ABI prefix participates in flushes and ic ivau through Tier 0. */
+static enum appine_exit dbt_run_abi_fallback(struct appine_dbt_thread *t, struct appine_cpu *c)
+{
+    for (;;) {
+        if (UNLIKELY(dbt_flush_pending(t->d)))
+            service_flush(t);
+        catch_up_generation(t);
+        enum appine_exit r = appine_cpu_run_unguarded(c);
+        if (r == APPINE_EXIT_CODE) {
+            code_changed(t, c, c->fault_addr);
+            continue;
+        }
+        if (r == APPINE_EXIT_KICK && dbt_flush_pending(t->d))
+            continue;
+        return r;
+    }
 }
 
 static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
 {
     struct appine_dbt_thread *t = ctx;
     struct appine_dbt *d = t->d;
+    if (UNLIKELY(!dbt_cpu_has_tail(c)))
+        return dbt_run_abi_fallback(t, c);
     uint64_t (*enter)(struct appine_cpu *, uint32_t *) =
         (uint64_t(*)(struct appine_cpu *, uint32_t *))(uintptr_t)d->enter;
     uint32_t *patch_site = NULL, *patch_branch_site = NULL;
     uint64_t patch_generation = 0, patch_retire_gen = 0;
-    bool patch_forward = false, patch_shared = false, patch_at_entry = false;
+    bool patch_forward = false, patch_shared = false, patch_at_entry = false, patch_no_prof = false;
     bool fill_jump_cache = false;
 
     /* Model ERET -> BranchAddr(ELR_EL1) on entry to guest code (TBI0). */
@@ -1575,23 +1829,21 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             dbt_recheck(d, c);
         unlock_dbt(d);
     }
-    c->dbt_jump_cache = t->jc;
+    struct appine_cpu_jc_ext *ext = dbt_cpu_jc_ext(c);
+    struct dbt_slot *jc = ext->slots;
+    if (UNLIKELY(!dbt_cpu_has_dirty_tail(c) || ext->cookie != t->jc_cookie))
+        bind_jump_cache(t, c);
     c->dbt_tag = t->tag;
     if (((uintptr_t)c->dbt_rs & ~(uintptr_t)((1u << RS_SHIFT) - 1)) != (uintptr_t)t->rs)
         c->dbt_rs = t->rs;
     for (;;) {
         /* Someone wants a full flush: stop along with the others, or do it ourselves */
-        if (UNLIKELY(__atomic_load_n(&d->flushing, __ATOMIC_SEQ_CST) ||
-                     __atomic_load_n(&d->flush_wanted, __ATOMIC_SEQ_CST))) {
-            lock_dbt(d, &t->stats);
-            if (d->flushing)
-                park(d, t);
-            else if (d->flush_wanted)
-                flush_world(d, t);
-            unlock_dbt(d);
+        if (UNLIKELY(dbt_flush_pending(d))) {
+            service_flush(t);
             patch_site = NULL;
         }
-        dbt_thread_catch_up(t);
+        if (UNLIKELY(catch_up_generation(t)))
+            bind_jump_cache(t, c);
         if (UNLIKELY(__atomic_load_n(&c->pending, __ATOMIC_RELAXED)) &&
             __atomic_exchange_n(&c->pending, 0, __ATOMIC_ACQUIRE)) {
             clear_exclusive(c);
@@ -1605,11 +1857,10 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         uint32_t *code = NULL;
         bool jc_hit = false;
         if (!patch_site) {
-            /* Fast path (e.g., syscall re-entry): probe thread-local jump cache before
+            /* On syscall re-entry, probe the CPU jump cache before
              * dbt_table_lookup, skipping SEQ_CST dbt_lookup_seq and shared d->table probe on hits.
-             * Full flushes cleared t->jc via dbt_thread_catch_up; retired blocks still exit via
-             * their forwarding stubs (R_CHAIN) and refresh t->jc below. */
-            const struct slot *js = &t->jc[jc_index(c->pc)];
+             * Full flushes rotate the cookie. Retired blocks exit via their forwarding stubs. */
+            const struct dbt_slot *js = &jc[jc_index(c->pc)];
             if (LIKELY(js->pc == c->pc && js->code != NULL)) {
                 code = js->code;
                 jc_hit = true;
@@ -1622,7 +1873,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         if (!code && __atomic_load_n(&d->page_parked[page_bucket(c->pc >> APPINE_PAGE_SHIFT)],
                                      __ATOMIC_RELAXED)) {
             lock_dbt(d, &t->stats);
-            if (!__atomic_load_n(&d->flushing, __ATOMIC_RELAXED) && !d->flush_wanted) {
+            if (!dbt_flush_pending_relaxed(d)) {
                 code = dbt_table_find_for(d->table, c->pc, t->tag, &found);
                 if (!code) {
                     dbt_revive(d, c, c->pc);
@@ -1633,26 +1884,27 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         }
         if (!code) {
             /* Translate without the lock, install with it */
-            bool fetched = prepare(t, c, c->pc);
+            bool fetched = prepare(t, c, c->pc, 0);
+            unsigned nspec = 0;
             if (fetched && t->prep->nlinks && !can_relink_branch(d, t, !t->prep->tag))
-                pretranslate_cond_targets(t, c);
+                nspec = pretranslate_cond_targets(t, c);
             lock_dbt(d, &t->stats);
-            if (__atomic_load_n(&d->flushing, __ATOMIC_RELAXED) || d->flush_wanted) {
+            if (dbt_flush_pending_relaxed(d)) {
                 unlock_dbt(d);
                 continue;
             }
             struct syncs sync;
             sync.n = 0;
-            struct fresh f = {.code = NULL};
+            bool publish_alone = false;
             /* When this is the only thread, sync the new block and the link point together once;
              * otherwise sync the new block first and put it in the table, only after which other
              * threads can jump there */
             bool alone = d->threads == t && !t->next;
-            /* Another thread may have just installed the same block */
-            code = dbt_table_find_for(d->table, c->pc, t->tag, &found);
+            /* Another attachment or a disk prewarm could have published after our table miss. */
+            if (d->had_peers)
+                code = dbt_table_find_for(d->table, c->pc, t->tag, &found);
             if (!code && fetched) {
-                code = install(d, t->prep, &sync, &f);
-                found = t->prep->tag;
+                code = install_batch(t, c->mmu, nspec, alone, &sync, &found);
                 if (code == NEED_FLUSH) {
                     flush_world(d, t);
                     unlock_dbt(d);
@@ -1663,40 +1915,50 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
                     unlock_dbt(d);
                     continue;
                 }
-                if (t->npending_relinks)
-                    drain_relinks(t, &sync);
-                if (!alone) {
-                    dbt_sync_all(d, &sync);
-                    dbt_table_insert(d, f.pc, f.tag, f.code, f.guest, f.nguest);
-                }
+                publish_alone = alone;
             }
+            if (alone && t->npending_relinks)
+                drain_relinks(t, &sync);
             /* While the lock is held the table has only live blocks: the patch target is never an
              * invalidated block (whose entry jumps to itself) */
             uint32_t *target = code && patch_forward ? code + ENTRY_CHECK_WORDS : code;
-            if (code && patch_site && patch_generation == d->generation && target != patch_site &&
+            if (alone && code && patch_site && patch_generation == d->generation && target != patch_site &&
                 !(patch_shared && found)) {
-                patch_stub(d, patch_site, enc_b((intptr_t)target - (intptr_t)patch_site), patch_at_entry);
+                uint32_t *link_target = target;
+                size_t tramp_before = d->used_words;
+                if (!patch_forward && !patch_no_prof && (!publish_alone || !t->prep->fast_loop))
+                    link_target = dbt_trace_trampoline_locked(
+                        d, t, c->pc, target, patch_site,
+                        patch_retire_gen == d->retire_gen ? patch_branch_site : NULL, found,
+                        publish_alone, true);
+                if (d->used_words > tramp_before)
+                    dbt_sync_add(&sync, d->cache + tramp_before, d->cache + d->used_words);
+                patch_stub(d, patch_site, enc_b((intptr_t)link_target - (intptr_t)patch_site),
+                           patch_at_entry);
                 /* Conditional branches are not among the instructions CMODX allows to be modified
                  * concurrently: only relink when no other thread can execute this block, and finish
                  * icache sync before unlocking so no newly attached thread can fetch it
                  * concurrently */
-                bool branch = patch_branch_site && patch_retire_gen == d->retire_gen &&
+                bool branch = patch_branch_site &&
+                              patch_retire_gen == d->retire_gen &&
                               can_relink_branch(d, t, patch_shared) &&
-                              dbt_relink_word(d, patch_branch_site, target);
+                              dbt_relink_word(d, patch_branch_site, link_target);
                 if (sync.n || branch) {
-                    sync_add(&sync, patch_site, patch_site + 1);
+                    dbt_sync_add(&sync, patch_site, patch_site + 1);
                     if (branch)
-                        sync_add(&sync, patch_branch_site, patch_branch_site + 1);
+                        dbt_sync_add(&sync, patch_branch_site, patch_branch_site + 1);
                 } else {
                     dbt_publish_link(d, patch_site);
                 }
             }
             dbt_sync_all(d, &sync);
-            if (f.code && alone)
-                dbt_table_insert(d, f.pc, f.tag, f.code, f.guest, f.nguest);
+            if (publish_alone)
+                publish(d, t->prep, code);
             unlock_dbt(d);
-            patch_site = NULL;
-        } else if (patch_site) {
+            if (alone || !code)
+                patch_site = NULL;
+        }
+        if (code && patch_site) {
             /*
              * The target is already translated: patch the link without the lock. Changing a b
              * into a b may be done concurrently; a full flush waits for this thread to stop, so
@@ -1708,8 +1970,13 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
              */
             uint32_t *target = patch_forward ? code + ENTRY_CHECK_WORDS : code;
             if (patch_generation == t->generation && target != patch_site && !(patch_shared && found)) {
-                patch_existing_link(d, patch_site, target, patch_at_entry);
-                if (patch_branch_site && patch_retire_gen == retire_gen &&
+                uint32_t *link_target = target;
+                if (!patch_forward && !patch_no_prof)
+                    link_target = dbt_trace_maybe_trampoline(
+                        t, c->pc, target, patch_site,
+                        patch_retire_gen == retire_gen ? patch_branch_site : NULL, found);
+                patch_existing_link(d, patch_site, link_target, patch_at_entry);
+                if (link_target == target && patch_branch_site && patch_retire_gen == retire_gen &&
                     can_relink_branch(d, t, patch_shared))
                     queue_relink(t, patch_branch_site, target, patch_shared, retire_gen);
             }
@@ -1726,14 +1993,16 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
         if (!jc_hit) {
             unsigned ji = jc_index(c->pc);
             if (fill_jump_cache) {
-                t->jc[ji] = (struct slot){c->pc, code};
+                dbt_jc_mark_used(ext, ji);
+                jc[ji] = (struct dbt_slot){c->pc, code};
                 fill_jump_cache = false;
-            } else if (UNLIKELY(t->jc[ji].pc == c->pc && t->jc[ji].code != code)) {
-                t->jc[ji].code = code;
+            } else if (UNLIKELY(jc[ji].pc == c->pc && jc[ji].code != code)) {
+                jc[ji].code = code;
             }
         }
-        t->jc_dirty = true; /* translated code's d->lookup may also fill t->jc */
 
+        if (!t->rs_prof_dirty && atomic_load_explicit(&d->prof_tramps, memory_order_relaxed) != 0)
+            t->rs_prof_dirty = true;
         uint64_t reason = enter(c, code);
         switch (reason & REASON_MASK) {
         case R_CHAIN:
@@ -1742,7 +2011,9 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             patch_site = (uint32_t *)(uintptr_t)c->dbt_site;
             unsigned delta = (reason >> REASON_BITS) & BRANCH_MASK;
             patch_at_entry = delta == LINK_AT_ENTRY;
-            patch_branch_site = delta && !patch_at_entry ? patch_site - delta : NULL;
+            patch_no_prof = delta == LINK_NO_PROF_DELTA;
+            patch_branch_site =
+                delta && !patch_at_entry && !patch_no_prof ? patch_site - delta : NULL;
             patch_shared = reason & LINK_SHARED;
             patch_generation = t->generation;
             patch_retire_gen = retire_gen;
@@ -1809,9 +2080,17 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             c->exit_info = 0;
             clear_exclusive(c);
             return APPINE_EXIT_SVC;
-        default:
+        default: {
+            unsigned delta = (reason >> REASON_BITS) & BRANCH_MASK;
+            if (delta == TRACE_HOT_DELTA) {
+                enum appine_exit r = dbt_trace_handle_hot(t, c, reason);
+                if (r != APPINE_EXIT_NONE)
+                    return r;
+                break;
+            }
             t->stats.exits_kick++;
             break;
+        }
         }
     }
 }
@@ -1834,7 +2113,7 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
          * must not wait forever */
         pthread_mutex_lock(&d->lock);
         d->poisoned = true;
-        __atomic_store_n(&d->flushing, false, __ATOMIC_SEQ_CST);
+        dbt_clear_flushing(d);
         pthread_cond_broadcast(&d->flushed);
         pthread_mutex_unlock(&d->lock);
         dbt_template_clear(false);
@@ -1846,6 +2125,11 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
 void appine_dbt_get_stats(const struct appine_dbt_thread *t, struct appine_dbt_stats *out)
 {
     *out = t->stats;
+}
+
+bool appine_dbt_tier0_base_defined(uint32_t insn)
+{
+    return dbt_tier0_base_defined(insn);
 }
 
 
@@ -1954,6 +2238,12 @@ void appine_dbt_get_stats(const struct appine_dbt_thread *t, struct appine_dbt_s
 {
     (void)t;
     memset(out, 0, sizeof(*out));
+}
+
+bool appine_dbt_tier0_base_defined(uint32_t insn)
+{
+    (void)insn;
+    return false;
 }
 
 #endif

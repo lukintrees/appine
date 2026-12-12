@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across CPU layout, Tier 0 dispatch, atomics, features, native code and fault recovery)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: move `nwatch` and `dbt_fp_loaded` into the pre-TLB hot header of `appine_cpu` and clear `dbt_fp_loaded` on host-fault recovery in `guard.c`)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: sparse itlb_used bitmap flush, odd dbt_lookup_seq recovery in guard.c, and aarch64 guard on host_dit)
 
 ## Responsibilities
 
@@ -23,18 +23,20 @@ translator, so the engine never jumps to guest code directly:
 - The host fault guard (`guard.c`), which turns a host fault or internal check failure inside
   engine code (both Tier 0 and `engine/dbt`) into an exit.
 
-Root: `core/engine/` except `kernel/mmu`'s page table and TLB fill/flush and `engine/dbt`'s Tier 1
-translator (`interp.c`, `simd.c`, `atomic.c`, `native.c`, `cpu.c`, `features.c`, `guard.c`,
-`internal.h`, `build.rs`, `include/appine/engine.h` except its MMU and Tier 1 sections, `src/lib.rs`
-except its Page table and Tier 1 sections, `tests/interp.rs`, `tests/guard.rs`) plus
-`tests/lockstep`.
+Root: `core/engine/` except `kernel/mmu`'s page table and TLB fill/flush and `engine/dbt` +
+`engine/dbt-opt`'s Tier 1 translator (`interp.c`, `simd.c`, `atomic.c`, `native.c`, `cpu.c`,
+`features.c`, `guard.c`, `internal.h`, `build.rs`, `include/appine/engine.h` except its MMU and
+Tier 1 sections, `src/lib.rs` except its Page table and Tier 1 sections, `tests/interp.rs`,
+`tests/guard.rs`) plus `tests/lockstep`.
 
-Outside the module: the Tier 1 dynamic binary translator, its code cache, templates, pooling and
-`DbtSpace`/`Dbt` bindings (`engine/dbt`); the radix page table (`mmu.c`), the TLB entry layout and
-Tier 0 TLB fill/flush, and the mm-side code-group policy (`kernel/mmu`); the kernel layer decides
-which tier runs and what each exit means to the guest (`kernel/process`). Build:
+Outside the module: the Tier 1 dynamic binary translator core, its code cache, templates, pooling
+and `DbtSpace`/`Dbt` bindings (`engine/dbt`); strip-mined fast loops and hot multi-block traces
+(`engine/dbt-opt`); the radix page table (`mmu.c`), the TLB entry layout and Tier 0 TLB fill/flush,
+and the mm-side code-group policy (`kernel/mmu`); the kernel layer decides which tier runs and what
+each exit means to the guest (`kernel/process`). Build:
 `core/engine/build.rs` compiles the C files with the `cc` crate (`-std=c17`, warnings as errors);
-non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
+the build fingerprints the ordered C sources and four engine headers for persistent DBT image
+compatibility. Non-aarch64 hosts select stubs (no native stubs, no Tier 1, only CPUID advertised).
 
 ## Key types
 
@@ -43,7 +45,8 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
   exclusive monitor (`excl_addr`, `excl_value`, `excl_size`; size 0 means none), Tier 1 scratch,
   `dbt_fp_loaded`, `nwatch` and group slots (`dbt_groups[8]`), `ivau_page`, 4096 data TLB entries
   for 4 KiB pages, 512 instruction TLB entries, and 1024 superpage TLB entries for 2 MiB mappings.
-  Each data TLB has a used-entry bitmap. The state also holds V0–V31, DIT and 16 slots each for
+  Each TLB (`tlb`, `itlb`, `stlb`) has a used-entry bitmap (`itlb_used[8]` sits in existing
+  alignment padding before `stlb`). The state also holds V0–V31, DIT and 16 slots each for
   breakpoints and watchpoints. Fields before the TLB (`TLB_OFF = 480`) are addressed by
   `engine/dbt` with immediate offsets.
 - `Cpu` — owns one state (pooled: up to 8 spares); `Send`, not `Sync`.
@@ -77,10 +80,19 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
 
 ### CPU state and exits
 
-- `Cpu::new` takes a pooled state or maps a new one. Initialization clears the prefix before
+- `Cpu::new` takes a pooled allocation or maps a new one. On supported Tier 1 hosts it appends 4096
+  jump-cache slots, a 64-word `used` bitmap and a binding cookie beyond the public CPU struct.
+  `dbt_jump_cache` is an address-bound ownership marker. A copied public state runs Tier 0 inside
+  the DBT guard and still services flushes and guest code invalidations.
+- Hot reset or spare reuse clears only filled jump-cache entries via the `used` bitmap without
+  `MADV_DONTNEED` or faulting untouched tail pages; `dbt_trim_spare_cpus` (invoked from
+  `trim_dbt_pool`) discards idle spare tails back to demand-zero with `MADV_DONTNEED` and zeroes
+  any fragment sharing a host page with the ABI prefix (falling back to zeroing the whole tail if
+  discard fails). Initialization clears the prefix before
   the first TLB and the vector registers, resets DIT and both debug slot counts, and binds the
-  page table. A flush clears used entries in both data TLBs and the entire instruction TLB.
-  Changing active watch ranges or types flushes translations. A breakpoint-only update keeps them.
+  page table. A flush clears only used entries in both data TLBs and the instruction TLB via their
+  `*_used` bitmaps. Changing active watch ranges or types flushes translations. A breakpoint-only
+  update keeps them.
 - `run` syncs host PSTATE.DIT with the guest's, arms the fault guard, and loops; each iteration
   consumes `pending` (a kick ends the run with `Kick`) and executes one instruction.
 - The C exit code is decoded from the state's exit and fault fields; `HostFault` reads the
@@ -103,8 +115,8 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
   to register 31.
 - A failing or undefined instruction leaves PC and registers untouched; only `svc` and `ic ivau`
   exits advance PC.
-- Data addresses have the top byte ignored (TBI). Instruction addresses follow Linux 6.1's TBI0
-  configuration (`TCR_EL1.TBI0 = 1`, `TBID0 = 0`, `TBI1 = 0`): `untag_pc` clears bits 63:56 of
+- Data addresses have the top byte ignored (TBI). Instruction addresses follow Linux 6.12's TBI0
+  configuration (`TCR_EL1.TBI0 = 1`, `TBID0 = 0`): `untag_pc` clears bits 63:56 of
   TTBR0 targets (bit 55 == 0) on register branches (`BR`, `BLR`, `RET`) and on entry to guest
   execution (`run`, `step`, modeling `ERET` -> `BranchAddr`), while preserving bits 63:56 when
   bit 55 == 1. Alignment checks, hardware breakpoint matching, instruction fetch and PC-relative
@@ -170,7 +182,7 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
 - Adding a SIMD/FP extension only needs whitelisting its encodings: Tier 0 executes them through
   native stubs and `engine/dbt` copies them.
 - The same set feeds `AT_HWCAP`/`AT_HWCAP2`, `/proc/cpuinfo` and `mrs` of the ID registers
-  (op0=3, op1=0, CRn=0, matching Linux 6.1 `is_emulated`/`emulate_id_reg`): CRm=0 allows only
+  (op0=3, op1=0, CRn=0, matching Linux 6.12 `is_emulated`/`emulate_id_reg`): CRm=0 allows only
   MIDR (op2=0, host value or 0 without CPUID), MPIDR (op2=5, bit 31 only) and REVIDR (op2=6,
   reads 0) with all other CRm=0 encodings undefined; CRm=1 is undefined; CRm=2–7 expose PFR0
   (AArch64-only EL0/EL1 plus FP, AdvSIMD, DIT) and ISAR0/ISAR1 from the set and read 0 otherwise;
@@ -182,7 +194,8 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
 - `install_fault_guard` installs SIGSEGV, SIGBUS and SIGILL handlers (chained after ART's); the
   machine installs it only when kernel bugs are contained (release builds by default, or
   `APPINE_ON_BUG`). During a guarded run, a host fault with `si_code > 0` long-jumps back: the host
-  FPCR is restored, `dbt_fp_loaded` is cleared on the thread's active CPU, registered locks are
+  FPCR is restored, `dbt_fp_loaded` is cleared and an odd `dbt_lookup_seq` is advanced by 1
+  (release store) on the thread's active CPU, registered locks are
   released newest first (the outer four of those held;
   deeper ones are counted so drops still pair), the signal is unblocked, and the run returns
   `HostFault`. The locks taken during a run are registered: the native-stub lock, plus `engine/dbt`'s
@@ -194,9 +207,10 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
   allocated, the run proceeds unguarded.
 - Guarded code must not allocate or call back into the kernel layer (`engine/dbt`'s opt-in
   `APPINE_PERF_MAP` is the one documented exception).
-- Guest state is not reconstructed from the host context; after a host fault the kernel kills the
+- Guest state is not reconstructed from the host context; after a host fault while executing guest code the kernel kills the
   guest process (`kernel/bug`), and `engine/dbt` poisons the Tier 1 instance and clears the template
-  arena.
+  arena. Disk prewarm checks `appine_guard_armed()` before reading guest code. A host fault while
+  verifying those bytes releases the instance lock and rejects the image.
 - Internal overflow checks (native stub length and `engine/dbt`'s translation/stub checks) call
   `appine_guard_fail`: under an armed guard the run ends as after a host fault, recorded as
   `SIGABRT` with the caller's address; with no guard armed (debug builds, unguarded calls) it
@@ -209,6 +223,9 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
 
 - `engine/dbt`: `struct appine_cpu` layout, `appine_interp_step`/`exec`, `appine_simd_dp_decode`,
   `appine_map_code` and the fault guard (`appine_guard_run`/`hold`/`hold_fn`/`drop`/`fail`).
+- `engine/dbt-opt`: `struct appine_cpu` fields (`dbt_groups[8]`, `dbt_rs`, `dbt_site`,
+  `dbt_fp_loaded`, `nwatch`, `ivau_page`), `appine_interp_step`, `appine_simd_dp_decode`,
+  `appine_guard_fail`, and `build.rs` source fingerprinting.
 - `kernel/process`: task run loop (`Cpu::run`/`step`, exit handling, `ivau_page`, kicks).
 - `kernel/mmu`: `Cpu::tlb_flush`, `Kicker`; `kernel/exec` (`AT_HWCAP`); `kernel/signal` and
   `kernel/ptrace` (FP registers, `fpcr_write_mask`, kicks, hardware debug slots); `kernel/procfs`
@@ -249,10 +266,6 @@ non-aarch64 hosts get stubs (no native stubs, no Tier 1, only CPUID advertised).
   processes sharing a page get correct atomicity for free.
 - The `llvm-mc` whitelist check follows LLVM on should-be-one fields: exclusives and LDAR/STLR
   ignore them, CAS/CASP require Rt2 all ones.
-
-## Confirmed bugs / technical debt
-
-None.
 
 ## Open questions
 

@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/netlink.md` for the paired decision history; decisions from before the split are D3, D24, D26 and the netlink halves of D19 and D23 in `.agents/decisions/kernel/net.md`.
 >
 > Verified: 2026-11-26 (full refresh: 4 research concerns; 15 claims checked by an independent verifier — 15 confirmed, 0 partial, 0 refuted, plus 5 map-audit refinements and 2 additional confirmed bugs folded in)
+>
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 rule dump packing and rtnetlink and address-family limits)
 
 ## Responsibilities
 
@@ -19,8 +21,9 @@ operations. Shared syscall dispatch, ioctl implementation and the `net.rs` unit-
 ## Key types
 
 - `NetlinkSocket` holds protocol/type, local and connected addresses, creation namespace, inode owner,
-  memberships, options and timeouts. Its FIFO, `queued_bytes`, `arrivals` and `overrun` govern receive
-  and readiness.
+  memberships, options and timeouts. It retains classic BPF instructions in `filter` and the
+  `SO_LOCK_FILTER` state in `filter_locked`. Its FIFO, `queued_bytes`, `arrivals` and `overrun`
+  govern receive and readiness.
 - `NetlinkItem` holds an atomic `Datagram(bytes, group)` or a resumable `Dump(NetlinkDump)`. The latter
   contains pre-encoded `DumpMessages` or `nft::SetElemDump`.
 - `Kernel::rtnl_sockets` holds weak references to sockets of all five protocols. Port lookup, listener
@@ -75,9 +78,19 @@ mask, including the initial or disconnected zero pair.
 
 `SOL_SOCKET` reports type, protocol, domain, `SO_ACCEPTCONN` (0), `SO_PEERCRED` (0, −1, −1 even after
 connect), `SO_PASSCRED` and timeouts. Reading `SO_ERROR` takes a pending overrun as positive `ENOBUFS`,
-otherwise zero. Setting PASSCRED needs four bytes. Other names go through `SockOpts`, including its
-length, privilege and read-only checks. Unrecognized setters succeed and unrecognized getters give
-`ENOPROTOOPT`.
+otherwise zero. Setting PASSCRED needs four bytes. `SO_PASSPIDFD` records a boolean without
+adding ancillary data. `SO_PEERPIDFD` gives `ENODATA`. Generic options go through `SockOpts`, including its
+length, privilege and read-only checks. Unknown setters require four bytes before `ENOPROTOOPT`. Unknown getters give `ENOPROTOOPT`.
+
+- `SO_ATTACH_FILTER` copies the guest classic BPF instructions and validates them on a temporary
+  host UDP socket before replacing the retained program. Attach and detach need no guest capability.
+- `SO_GET_FILTER` takes and returns instruction counts. Zero room queries the count. Insufficient
+  nonzero room gives `EINVAL`. Otherwise it copies eight bytes per instruction.
+- `SO_DETACH_FILTER` clears the program or gives `ENOENT` if absent. Once set, `SO_LOCK_FILTER`
+  reads back as one and rejects unlocking, attaching or detaching with `EPERM`.
+- `SO_ATTACH_BPF` checks the guest fd locally. Fewer than four bytes give `EINVAL`, then a set lock
+  gives `EPERM`. An unlocked socket requires exactly four bytes. A missing fd gives `EBADF` and
+  any open guest fd gives `EINVAL` because guest socket-filter eBPF programs are unsupported.
 
 Old and new timeout names use the shared timeval parser. All-zero input or values at least `KTIME_MAX`
 mean no deadline, whereas negative seconds with valid microseconds store a zero duration so an empty
@@ -164,7 +177,7 @@ Single lookups and snapshots can allocate an ID this way.
 | Interface | Sources for the encoded link |
 | --- | --- |
 | Boot namespace, host interface | HAL `getifaddrs` provides names, flags and addresses, `if_nametoindex` the index, six-byte `AF_PACKET` addresses the MAC (zero fallback). MTU is fixed at 65,536 for loopback or 1,500 otherwise. Link statistics use guest traffic counters. Host sysfs supplies transmit queue length with a 1,000 fallback. |
-| New namespace, base loopback | `netns::lo_interface` supplies flags, addresses and configured MTU (default 65,536). MAC and statistics are zero. Transmit queue length is 1,000. |
+| New namespace, base loopback | `netns::lo_interface` supplies the current name, flags, addresses and configured MTU (default 65,536). MAC and statistics are zero. Transmit queue length is 1,000. IPv4 address dumps retain each label and secondary flag. |
 | Virtual device in either namespace | `netdev::link_message` encodes the view's MAC, MTU, configurable transmit queue length and optional peer namespace ID, with zero statistics. `netdev::addr_messages` supplies addresses. |
 
 `netdev::tables` merges virtual-device routes with boot host routes (kernel-supplied, HAL or
@@ -177,7 +190,7 @@ asked. For requests, `KernelHost::configure` calls `netdev::request` first. It r
 NEW/DEL/SETLINK, NEW/DELADDR and NEW/DELROUTE and checks namespace-owner `CAP_NET_ADMIN` before
 dispatch. On an existing host link, `configure_host_link` accepts supported no-op name, MTU and flag
 settings. Actual host changes are unsupported. Private loopback and virtual devices have separate
-change handlers. An unimplemented non-GET type in the 6.1 RTM range (16–123) gives `EPERM` without
+change handlers. An unimplemented non-GET type in the 6.12 RTM range (16–123) gives `EPERM` without
 admin. Other unsupported cases give `EOPNOTSUPP`.
 
 Single-query data and successful change echoes precede an optional, separate success ACK. `NLMSG_ERROR`
@@ -189,10 +202,12 @@ copy of the request.
 
 ### Rtnetlink queries and strict checks
 
-Either bit of `NLM_F_DUMP` selects a supported ROUTE dump. Links and rules each occupy one data
-section. Addresses and routes use one section per selected IP family, IPv4 first. DONE has its own
-section. Single queries have their own validators. The permissive attribute walker stops at an invalid
-length. The strict walker rejects invalid lengths and leftover bytes.
+Either bit of `NLM_F_DUMP` selects a supported ROUTE dump. Links occupy one data section.
+Addresses and routes use one section per selected IP family, IPv4 first. These dumps send DONE in
+its own datagram. A rule dump packs DONE with the last rules when it fits, including for AF_UNSPEC.
+An empty neighbour dump sends only DONE. Linux 6.12 has 36 route multicast groups, RTM_MAX 123 and
+AF_MAX 46. Single queries have their own validators. The permissive attribute walker stops at an
+invalid length. The strict walker rejects invalid lengths and leftover bytes.
 
 - **Links.** Dumps filter by nonzero master and nested link kind. Strict mode needs a 16-byte
   `ifinfomsg` with bytes after family zero. It allows `IFLA_MASTER`, `IFLA_LINKINFO`, `IFLA_EXT_MASK`
@@ -273,8 +288,14 @@ Unmarked link events can still reach a subscribed sender. Two callers use a zero
 queries require namespace-owner `CAP_NET_ADMIN`. Without it only the first parseable message gets an
 `EPERM` ACK.
 
-nftables stages each batch against a copy. A missing batch end discards the unfinished batch. A failed
-batch returns accumulated ACKs and no events. On commit with events, `Events::finish` appends
+nftables handles at most one batch per datagram and ignores messages after its end. `BATCH_BEGIN`
+checks the subsystem and optional nonzero generation ID before queuing a requested `NLM_F_ACK`.
+Operations run on a ruleset copy. Each inner message, including `BATCH_END`, needs `NLM_F_REQUEST`.
+The end gets a success ACK only with `NLM_F_ACK` and no earlier error. A failed or incomplete
+batch returns accumulated ACKs and errors without committing or emitting events. A nested
+`BATCH_BEGIN` silently discards the batch, including its replies.
+
+On commit with events, `Events::finish` appends
 `NFT_MSG_NEWGEN` with generation and requester identity. Events use the low 16 generation bits for
 `res_id`. NEWGEN echoes if the batch begin or any staged event requested echo. Sender echoes are
 group-zero datagrams preceding the batch's ACKs. nftables encodes its own capped ACKs and optional
@@ -354,8 +375,8 @@ two operations and the `notify` group.
 - Base link dumps omit `IFLA_AF_SPEC` and fix host MTUs. Strict link/address dumps validate target
   namespace attributes but use the socket namespace. A header-only single GETNEIGH returns an explicit
   `EINVAL` ACK, a compatibility exception pinned by the guest regression.
-- `SO_ATTACH_FILTER` on netlink falls through `SockOpts`'s unrecognized-setter path and succeeds without
-  installing or running any filter on queued items.
+- Netlink validates and retains classic BPF programs for readback, locking and detachment.
+  The receive path still delivers datagrams without executing the retained program.
 - `mq_notify(SIGEV_THREAD)` cookie delivery ignores queue-admission failure while still waking the
   socket, so a one-shot registration can be consumed without its cookie reaching the receiver.
 

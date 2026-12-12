@@ -1,11 +1,11 @@
 # harness/diff Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/harness/diff.md` for the paired decision history (not yet created; pre-split decisions D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34, D36–D41 stay in `.agents/decisions/harness.md`).
+> See `.agents/decisions/harness/diff.md` for the paired decision history (pre-split decisions D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34, D36–D41 stay in `.agents/decisions/harness.md`).
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-26 (targeted verification only since the split; latest change: tmpfs placement and capability requirements for restored upstream tests)
+> Maintained: 2026-11-30 (targeted verification only since the full mapping; latest change: Linux 6.12 MM and IPC comparisons, I/O priority hints and printk limits)
 
 ## Responsibilities
 
@@ -194,7 +194,16 @@ benchmarks, surveys and crash testing remain `harness`.
   then fail), a CPU with SVE and AArch32 at EL0, and runner settings (`rmem_default` and `rmem_max`
   of 1 MiB, `fs.suid_dumpable` 2, docker's stack limit). Cases print only what both kernels give
   (relations instead of such values, explicit mount options), the suite cases skip the rest, and
-  6.1's answers that newer kernels changed are checked by `tests/guest` programs instead.
+  6.12's epoll error order, unattached FUSE clone and loop block sizes are checked by `linux612.c`.
+- `p2-proc-mm-612` compares pagemap scan results and cursors, membarrier registrations, memory merge across fork and exec, procfs counters, SCHED_EXT policy queries and IPC sysctl permissions across user namespaces. Rust tests cover anonymous VMA names and sched_ext sysfs files because the Debian reference kernel disables their configuration options.
+- `ioprio-klog` compares encoded priority hints and `kmsg` compares 1024-byte writes, their readable bodies and the 1025-byte rejection.
+- The native comparisons cover timerfd/signalfd readv and AIO, default TIOCSTI permissions on both
+  PTY ends, zombie procfs memory entries and bind mounts onto proc fd and fdinfo entries. The
+  process suites compare zombie mm opens, no-op setresuid/setresgid, pidfd signal flags and
+  single-thread pidfd tracking. The runner compares a pass and a successful upstream skip as
+  `ok or unsupported` only for named tests with the exact configured skip reason. Five
+  thread-pidfd notification tests require Linux 6.15, and two Starnix scheduler tests require
+  utilization clamping.
 - `ProcSelfAuxv.EntryValues` stays excluded from the shared selection. On the hosted arm64
   kernel, Linux supplies `AT_HWCAP3` (29) in both auxv copies. During startup, musl 1.2.6's
   `__set_thread_area` rewrites that stack entry to `(AT_IGNORE, 0)`. Procfs retains the
@@ -205,7 +214,7 @@ benchmarks, surveys and crash testing remain `harness`.
   stack entries and 24 map keys. Musl also masks some `AT_HWCAP` and `AT_HWCAP2` bits, so the
   value check can fail on CPUs advertising those bits. The archived hosted runs retained only
   per-test results. `EntryPresence` and `Platform` passed on both sides.
-- Appine's Linux 6.1 auxv uses `AT_HWCAP` and `AT_HWCAP2` with guest feature bits that musl
+- Appine's Linux 6.12 auxv uses `AT_HWCAP` and `AT_HWCAP2` with guest feature bits that musl
   preserves. The loader saves the same words it writes to the initial stack, and procfs exports
   those saved words. The guest test in `mm_mount_pseudo.c` checks both copies in order through
   `AT_NULL` and checks for EOF immediately after it.
@@ -235,6 +244,11 @@ benchmarks, surveys and crash testing remain `harness`.
 - CI must build the release CLI before calling difftest; orchestration belongs to `harness`.
 
 ## Confirmed bugs / technical debt
+
+- On arm64 Linux 6.12.115, `starnix-signal`'s `VdsoProcTest.VdsoMappingCannotBeSplit`
+  fails on both sides. The other 16 vDSO cases and all 288 `SysAdmin_NoSyslog` access cases pass.
+- The same VM reproduced a large-mapping accounting unit failure (`resident_pages() < 16`)
+  on baseline `4acf8787`.
 
 - Three existing starnix-overlay cases fail on both sides before they exercise execution from
   an overlay. `DropUncachedDirEntryDuringExecPassesLockDep` and `ExecutableAccessChecks` lack

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mm"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D17 were seeded by hand from the retired design
+> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D17 were seeded by hand from the retired design
 > doc §5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -46,7 +46,7 @@
 - **D39** — Shootdowns kick threads in guest code without holding later entrants out (only `quiesce` does), so `mprotect` updates per VMA without relying on a prior shootdown: drop write, install RO CoW entries, then restore write in runs around them (f51f688, 04163e7)
 - **D41** — `Mm::code` and `Mm::data` record main-program `start_code`/`end_code`/`start_data`/`end_data` from the loader (copied at fork) alongside `brk_start` and `start_stack` for `/proc/<pid>/stat` (kernel/procfs D34) (6d9a9e8)
 - **D42** — `mremap` moves (`MREMAP_MAYMOVE`, `MREMAP_FIXED`, `MREMAP_DONTUNMAP`) check `move_room` before mutating and re-insert via `place_vma`, so any new `move_range` caller must check `move_room` first (a host PTE allocation failure in `move_entries` still leaves a partial move) (004f5be)
-- **D43** — `READ_IMPLIES_EXEC` (cleared on every execve) adds `PROT_EXEC` to readable mmaps (except noexec mounts), per-VMA `Mm::protect` where `may_exec`, and `Mm::brk`'s heap (splitting differing permissions into a new VMA) (5760479)
+- **D43** — `READ_IMPLIES_EXEC` (cleared on every execve) adds `PROT_EXEC` to readable mmaps (except on noexec mounts or for writable requests under MDWE), per-VMA `Mm::protect` where `may_exec` and MDWE permits the change, and `Mm::brk`'s heap (splitting differing permissions into a new VMA) (5760479, d72bdef7)
 - **D44** — Cgroup `memory.current` uses `mm::Usage` via `Mm::plan` to merge overlapping host spans and measure each shared host page once in one mincore pass (lending across cgroups still charges both, and distinct host addresses per process would double-count) (kernel/procfs D5) (1d3d559)
 
 ## Active (full detail)
@@ -234,6 +234,38 @@
 - **Watch out**: Every future VMA insertion path must enforce `end <= 1 << VA_BITS` so no untranslatable VMA enters the 48-bit soft-MMU.
 - **Source**: 7e2143cf, ee941aed
 
+### D62: Batched `tmpfs` faults, in-place `FilePages` `mprotect`, and pagemap-backed `probe_writes`/`MADV_DONTNEED` fast paths
+
+- **What**: Batch `tmpfs` faults via `Mm::fault_range` and `FilePages::admit`, restrict tracked-file `mprotect` PTEs in place without setting `dirty` on upgrades, start eager writable private anonymous VMAs writable via `Vma::probe_writes`/`finish_write_probe`/`was_written` and keep soft PTEs intact (expiring `PageWatch`es) in `discard_with_pagemap` on pagemap-readable hosts, and skip `reconcile_mapping` when `MappingObject` indicates it is unnecessary.
+- **Why**: Single-page `tmpfs` faults, unconditional lazy `anon_vma` first-write traps, whole-VMA `FilePages` unmaps on `mprotect`, and unconditional private anonymous `MADV_DONTNEED` soft-PTE zapping and shootdowns regressed memory-heavy and multi-threaded workloads.
+- **Tradeoffs**: Splits behavior across pagemap-readable (Linux) and pagemap-denied (Android) hosts and requires resolving `probe_writes` before every VMA split, merge, fork, remap, `mprotect`, or discard.
+- **Watch out**: Read `was_written()`, call `finish_write_probe` before VMA mutations, and inherit `probe_writes` only on pieces at most `EAGER_MAX` long because larger `mremap` extensions exceed the pagemap buffer and must fault on first write.
+- **Source**: b38371ff, 6ee31f08
+
+### D63: VMA seals, MDWE and droppable mappings follow Linux 6.12
+
+- **What**: Seals protect mapping ranges, memory-deny-write-execute (MDWE) blocks writable executable mappings and later execute gains, and `MAP_DROPPABLE` creates unlocked, unreserved anonymous memory that is wiped on fork and excluded from dumps.
+- **Why**: Callers rely on atomic seal checks before unmap, fixed replacement, remap or heap shrink, and on discard advice respecting seals on non-writable private anonymous memory.
+- **Tradeoffs**: `mseal` validates coverage and split capacity and destructive range changes check seals up front, while `mprotect` and discard advice can leave earlier VMAs changed on error.
+- **Watch out**: Preserve seal and droppable flags across VMA edits, reject `MADV_KEEPONFORK` and `MADV_DODUMP` on droppable memory, and keep the post-6.12 `MADV_GUARD_*` operations disabled.
+- **Source**: d72bdef7
+
+### D64: Anonymous VMA names determine region boundaries and procfs labels
+
+- **What**: Keep names on VMA pieces, stop heap extension and stack grouping at name boundaries, use `Mm::memory_merge` to mark eligible private anonymous regions in smaps, and skip holes in `mapped_ranges` for `PAGEMAP_SCAN`.
+- **Why**: Linux distinguishes an empty name (`[anon:]` or `[anon_shmem:]`) from a cleared name, which restores the default label such as `/dev/zero (deleted)` on writable shared anonymous memory.
+- **Tradeoffs**: Special labels for vDSO, vvar, heap and stack take precedence, and shared anonymous mappings still expose zero device, inode and offset fields.
+- **Watch out**: Skip splits on unchanged names and preserve the rename errors for ineligible backing (`EBADF`), split capacity (`EAGAIN`) and a required vDSO or vvar split (`EINVAL`).
+- **Source**: 3dbd72b8, 44857822
+
+### D65: `find_free` enforces `mmap_min()`, `fault_past_eof` uses effective protections, and `is_vdso_start` guards zero bases
+
+- **What**: Unify `find_free` candidate clamping so both intermediate and bottom gaps honor `mmap_min()`, test arm64 effective permissions via `mmu_prot(v.prot)` in `fault_past_eof`, and use `Mm::is_vdso_start(start)` (`self.vdso != 0 && start == self.vdso`) across `dump_regions`, `discard_with_pagemap`, `exec_source`, and `MADV_FREE`.
+- **Why**: Intermediate `find_free` gaps bypassed `mmap_min()`, raw `v.prot` checks in `fault_past_eof` diverged from arm64 effective read rights on write-only mappings, and `start == self.vdso` misidentified address 0 as the vDSO when `self.vdso == 0`.
+- **Tradeoffs**: Unifies the gap-clamping and vDSO-start checks in place while leaving `mremap` post-move failure rollback as tracked technical debt in `.agents/maps/kernel/mm.md`.
+- **Watch out**: `core/kernel/src/signal.rs` still computes `cx.mm().vdso + sigreturn_offset()` without a `vdso != 0` guard when `SA_RESTORER` is unset, and new vDSO base checks must go through `Mm::is_vdso_start`.
+- **Source**: 380ff224
+
 ## Superseded
 
 - ~~Adjacent VMAs joined only for display in maps and in fork's commit estimate (D7 in part, rounds 17, 18)~~ → replaced by **D22** in e03c0cc (2026-11-07)
@@ -254,3 +286,4 @@
 - ~~Approximating anonymous VMA joining without anonymous page offsets~~ → replaced by **D22** in 9d0ad1b6 (2026-11-26)
 - ~~Expiring page watches alone when truncation or FUSE invalidation unmap fails (D59 in part, f2d15cfd)~~ → replaced by **D59** in e9761fd4 (2026-11-26)
 - ~~Always creating a fresh anonymous remnant on `MREMAP_DONTUNMAP` (D22 in part, 9d0ad1b6)~~ → replaced by **D60** in d747205b (2026-11-26)
+- ~~Unconditional write-trapping for lazy `anon_vma`, single-page `tmpfs` faults, whole-VMA `FilePages` `mprotect` unmaps, and unconditional `MADV_DONTNEED` soft-PTE zapping (D22 and D54 in part, plus cross-module `kernel/mmu` D8 and `kernel/oom` D2; 9d0ad1b6, 11816722, 71790fde, e6e88b55)~~ → replaced by **D62** in b38371ff (2026-11-27)

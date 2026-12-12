@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: hal"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857). D1–D7 were seeded by hand from the design doc §3 and
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D7 were seeded by hand from the design doc §3 and
 > the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Active
@@ -127,12 +127,12 @@
 - **Watch out**: None known.
 - **Source**: 16364c0
 
-### D19: Host files in memory come from memfd_create
-- **What**: `memfd(name)` creates a close-on-exec memfd, available on Android 30+ and Linux, for the FUSE files copied for execve and the sparse files FUSE mappings read into (kernel/mm D40, kernel/fuse D1).
-- **Why**: FUSE files have no host object, so their mappings and execve need host files in memory.
-- **Tradeoffs**: The pages copied into them take the app's memory.
-- **Watch out**: None known.
-- **Source**: c008749
+### D19: Host memfds request a non-executable seal
+- **What**: On Linux and Android API 30+, `memfd(name)` tries `MFD_CLOEXEC | MFD_NOEXEC_SEAL` and retries with `MFD_CLOEXEC` alone only on `EINVAL`.
+- **Why**: FUSE guest mappings and execve copies need host storage (kernel/mm D40, kernel/fuse D1), and hosts with `vm.memfd_noexec=2` require an explicit execution policy.
+- **Tradeoffs**: Copied pages consume app memory, and hosts predating the seal pay for one failed syscall per creation.
+- **Watch out**: Callers must use these memfds as data, and names longer than 249 bytes return `EINVAL` after both attempts.
+- **Source**: c008749, d2a4e202
 
 ### D20: Socket options whose optlen is not a byte count get calls of their own
 - **What**: `net::get_filter(fd, count)` allocates count × 8 bytes, passes count as optlen and returns the program's count with the instructions copied (none when count is 0), while `getsockopt` keeps reading optlen as bytes (kernel/net D27).
@@ -149,8 +149,65 @@
 - **Watch out**: Passing destructive advice through `advise` would bypass `discard`/`remove` edge-zeroing and copy-on-write invariants.
 - **Source**: d0945a96
 
+### D22: `Event` uses a hybrid atomic-state futex wait with lazy eventfd fallback
+
+- **What**: `Event` pairs an `AtomicU32` state word (`SIGNALED`, `FUTEX_WAIT`, `FD_WAIT`, `FD_PINNED`, `FD_DIRTY`) with the existing eventfd so `Event::wait` parks via `SYS_futex(FUTEX_WAIT_PRIVATE/WAKE_PRIVATE)`, `Event::poll_with` arms `FD_WAIT` on stack-allocated `pollfd`s, `Event::is_signaled` avoids `ppoll`, `Event::clear` does at most one eventfd read, and `Event::fd` pins `FD_PINNED` for external pollers.
+- **Why**: Looping `read()` until `EAGAIN` in `Event::clear`, calling `ppoll()` in `is_signaled`, and using eventfd plus `ppoll` for no-fd futex/sleep waits wasted host syscalls.
+- **Tradeoffs**: State-bit and eventfd synchronization is more complex, and calling `Event::fd` keeps eventfd writes active for that `Event`.
+- **Watch out**: Preserve `SeqCst` ordering between `Event::signal` and `wait`/`poll_with`/`fd` arming so wakeups cannot be missed across wait modes.
+- **Source**: 8c591916
+
+### D23: Socket I/O avoids unneeded `recvmsg` allocations and exposes vectored stream helpers
+
+- **What**: `appine_hal::net` keeps `recvmsg` as a wrapper over `recvmsg_opt(..., true, ...)`, skips address and control setup when `!need_addr && control_len == 0`, uses a 512-byte stack buffer for `0 < control_len <= 512`, and adds `unsafe sendmsg_iov`/`recvmsg_iov` for direct vectored I/O.
+- **Why**: `recvmsg` previously allocated peer-address and control `Vec`s even when callers needed neither, and stream I/O lacked vectored helpers for direct guest-page transfers.
+- **Tradeoffs**: Expands the public `appine_hal::net` surface by three functions, and control buffers larger than 512 bytes still heap-allocate.
+- **Watch out**: Callers of `sendmsg_iov` and `recvmsg_iov` must guarantee buffer pointer validity for the duration of the nonblocking host syscall.
+- **Source**: 4dd64f02
+
+### D24: `Event::wait` preserves remaining timeout on retries and `poll`/`Event::poll_with` zero caller `revents`
+
+- **What**: `Event::wait` (D22) lazily captures a checked `Instant` deadline before parking on a non-zero timed wait to recompute remaining duration across retries, and both `Event::poll_with` and `poll` zero each caller slot's `revents` while building `pollfd`s before `poll_raw`.
+- **Why**: Re-passing the full relative timeout on `rc == 0`/`EAGAIN` retries extended waits on spurious wakes, and `Event::poll_with` left stale `revents` when `ppoll` returned an error such as `EINTR`.
+- **Tradeoffs**: Timed `Event::wait` calls that park pay one vDSO `Instant::now()` read (none for pre-signaled or infinite waits).
+- **Watch out**: Keep `checked_add` deadline arithmetic so `Duration::MAX` timeouts cannot overflow.
+- **Source**: 2a4010d6
+
+### D25: TCP-AO key queries preserve selectors and use the caller’s record stride
+
+- **What**: `net::get_ao_keys` passes the caller’s selectors and key capacity to `TCP_AO_GET_KEYS` and returns packed records, the host record size and the total match count, including for count-only requests.
+- **Why**: This socket option takes the record stride in `optlen` and the key count in `optval`, so the generic byte-length wrapper in D20 loses query information.
+- **Tradeoffs**: The wrapper caps aggregate key storage at 1 MiB and returns `ENOBUFS` if the requested results exceed it.
+- **Watch out**: Revisit the kernel caller’s 512-byte `TCP_AO_OPT_MAX` if Linux extends its key record beyond that size.
+- **Source**: 390d1d60
+
+### D26: `net::interfaces` deduplicates names and reads indices from `AF_PACKET` `sll_ifindex`
+
+- **What**: `appine_hal::net::interfaces` deduplicates `ifaddrs` entries by borrowed interface name, populates `index` from `AF_PACKET` `sockaddr_ll::sll_ifindex`, and falls back to `if_nametoindex` once after `freeifaddrs` only for interfaces lacking an `AF_PACKET` entry.
+- **Why**: Calling `libc::if_nametoindex` (socket, ioctl, and close) on every `ifaddrs` node without deduplicating names multiplied host syscalls across multi-address interfaces.
+- **Tradeoffs**: Depends on `AF_PACKET` entries appearing for standard Linux and Android links, with a small post-loop fallback scan when absent.
+- **Watch out**: An unusual host reporting a stale `sll_ifindex` would diverge from `if_nametoindex`, which the unit test checks against `if_nametoindex`.
+- **Source**: b0e174f1
+
+### D27: Host CPU sysfs presence probes check readability without reading files to EOF
+
+- **What**: `appine_hal::cpu_sysfs_readable(cpu, path)` returns `true` for directories via `metadata` and verifies regular-file readability with `File::open` plus a 1-byte stack `read`.
+- **Why**: Probing host CPU sysfs presence through `cpu_sysfs` allocated a `Vec<u8>` and read the full file to EOF on every directory entry check.
+- **Tradeoffs**: Adds one small public helper to `appine-hal` alongside `cpu_sysfs`.
+- **Watch out**: Matches `cpu_sysfs().is_some()` on standard Linux and Android sysfs attributes, though a hypothetical attribute failing only after byte 1 would still fail on full read.
+- **Source**: 870c9810
+
+### D28: Asynchronous file readahead hints go through `appine_hal::fadvise`
+
+- **What**: `core/hal/src/lib.rs` exposes `pub fn fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> Result<(), i32>` forwarding `libc::posix_fadvise` across Android bionic and Linux glibc hosts and returning raw positive host errnos on non-zero return.
+- **Why**: `kernel/store` needed a cross-target wrapper to hint asynchronous `meta.db` readahead without duplicating unsafe `libc` calls.
+- **Tradeoffs**: Relies on host kernel best-effort handling of `POSIX_FADV_WILLNEED` rather than guaranteeing pages are resident before the first query.
+- **Watch out**: Host filesystems or kernels that ignore `posix_fadvise` turn warmup into a harmless no-op without affecting correctness.
+- **Source**: 3fb3c170
+
 ## Superseded
 
 - ~~Other hosts keep fallbacks so that they at least compile (design doc §3, round 07)~~ → replaced by **D1** in 7c5e636 (2026-11-08)
 - ~~Other hosts read random bytes from `/dev/urandom` (D9, 9e72dbb)~~ → replaced by **D1** in 7c5e636 (2026-11-08)
 - ~~Linking `libandroid` at startup for Android DNS under D2 (round 07)~~ → replaced by **D2** in 86d7523c (2026-11-21, implicit refinement).
+- ~~D19 always created host memfds with plain `MFD_CLOEXEC` (c008749)~~ → replaced by **D19** in d2a4e202 (2026-11-29).

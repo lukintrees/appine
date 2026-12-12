@@ -1,11 +1,11 @@
 # harness/cli Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/harness/cli.md` for the paired decision history (not yet created; pre-split decisions D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41 stay in `.agents/decisions/harness.md`).
+> See `.agents/decisions/harness/cli.md` for the paired decision history (pre-split decisions D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41 stay in `.agents/decisions/harness.md`).
 >
 > Verified: 2026-11-15 (split out of the harness full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-25 (targeted verification only since the full mapping; latest change: regression coverage for Unix reply addresses, queued signals and overlay executable reopens)
+> Maintained: 2026-12-07 (targeted verification only since the full mapping; latest change: `--export <tar.gz>` CLI option and backup round-trip integration test)
 
 ## Responsibilities
 
@@ -29,7 +29,8 @@ benchmarks are `harness`, differential testing `harness/diff`.
 - `appine-run [options] [--] <program> [args…]`: `--tier 0|1` (default 0), `--rootfs <dir>`,
   `--env N=V` (repeatable), `--pty`/`--no-pty`, `--memory-limit <n[KMG]|none>`,
   `--low-port-offset <n>`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`,
-  `--version`; `appine-run --rootfs <dir> --import <tar.gz>` makes a store.
+  `--version`; `appine-run --rootfs <dir> --import <tar.gz>` makes a store, and
+  `appine-run --rootfs <dir> --export <tar.gz>` streams a PAX `.tar.gz` backup.
 - `cargo test --workspace` (the three integration test files build only on aarch64 Linux).
 
 ## Data flow / lifecycle
@@ -40,8 +41,10 @@ benchmarks are `harness`, differential testing `harness/diff`.
   option with a value takes it as the next argument or after `=`, and a flag given a value
   (`--pty=0`) is a usage error. argv is the program and its arguments as given; the environment is
   only the `--env` values. Usage errors (unknown options, bad values, no program) exit 2.
-- `--import` (only with `--rootfs`) imports and syncs the store, prints its counts and exits (1 on
-  failure, "the inode store already exists" for an existing one); anything after it is ignored.
+- `--import` and `--export` (mutually exclusive, both require `--rootfs`): `--import` imports and
+  syncs the store, prints its counts and exits (1 on failure, "the inode store already exists" for
+  an existing one); `--export` streams a backup tarball, removes the output file on failure, prints
+  entry/byte counts and exits; anything after them is ignored.
 - Without `--rootfs` the program is a host file and the guest has no filesystem (dynamically linked
   programs fail to load); with `--rootfs` the path is resolved in the store.
 - A PTY is used by default when stdin and stdout are both terminals. `--pty` forces one and
@@ -86,11 +89,12 @@ benchmarks are `harness`, differential testing `harness/diff`.
   job control, procfs/sysfs/net, the PTY (interactive shell, ^C/^Z, vi, end of input without a
   store), limits, OOM and cgroups, the Tier 1 code cache, the `Machine` API (low ports, several
   consoles, inittab with `appine-run --init`, the Files app's inotify and writes), importing into
-  an existing store, user namespaces, answers of Linux 6.1 that kernels after 6.8 changed
-  (`tiocsti.c`, and `linux61.c`: timerfd and signalfd reads, epoll_wait's error order, FUSE clones,
-  loop block sizes), and one network test (`apk add`, `git clone`, Python imports
+  an existing store, user namespaces, both settings of `dev.tty.legacy_tiocsti` (`tiocsti.c`),
+  and the Linux 6.12 contract for timerfd/signalfd readv and AIO, epoll_wait error order,
+  FUSE clones and loop block sizes (`linux612.c`), and one network test (`apk add`, `git clone`, Python imports
   at Tier 1 in a store of its own, gated by `APPINE_NETWORK_TESTS=1`, run only by `full.yml`).
-  Most cases run under both tiers.
+  Most cases run under both tiers. The standalone `mm_mount_pseudo.c` guest checks new zombie
+  memory-file opens and the lifetime of descriptors opened while the leader was alive.
 - In debug builds the host-refused TCP filter check runs `sockfilter` and the filtered DNAT
   variant of `net_regressions` on both tiers, using hook 14 to force the restricted-host path.
 - Without a store or `musl-gcc` the tests skip with a message (each rootfs test that skips says

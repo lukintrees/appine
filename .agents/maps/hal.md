@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-23 (full verification: 10 claims checked by 2 independent verifiers across `lib.rs` and `net.rs` — 8 confirmed and 2 partial, both corrected below; no bugs found)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: hybrid futex/eventfd Event, stack-buffered poll, HostEpoll, swapped_pages, and zero-scratch/vectored socket sendmsg/recvmsg)
+> Maintained: 2026-12-05 (targeted verification only since the full mapping; latest change: add `fadvise` wrapping `posix_fadvise` for asynchronous file readahead hints)
 
 ## Responsibilities
 
@@ -63,16 +63,16 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `touched_pages`, `swapped_pages`, `private_pages`, `has_private_pages`, `pagemap_readable`, `cachestat`.
 - Statistics: `memory_usage`, `memory_info`, `ram_and_swap`, `host_meminfo`, `host_vmstat`,
   `host_swaps`, `statvfs`,
-  `fd_limit`, `raise_fd_limit`, `host_cpus`, `cpu_sysfs`, `thread_cpu_clock`,
+  `fd_limit`, `raise_fd_limit`, `host_cpus`, `cpu_sysfs`, `cpu_sysfs_readable`, `thread_cpu_clock`,
   `thread_system_ns(_self)`, `thread_ctxt_switches(_self)`, `thread_activity`.
 - Files: `open_dir`, `open_at`, `stat_at`, `fstat`, `chmod_at`, `unlink_at`, `set_times_at`,
-  `set_times_fd`, `read`, `write`, `pread`, `pwrite`, `fallocate`, `lseek`, `copy_file`, `fsync`,
+  `set_times_fd`, `read`, `write`, `pread`, `pwrite`, `fallocate`, `fadvise`, `lseek`, `copy_file`, `fsync`,
   `sync_file_range`, `syncfs`, `flock`, `ioctl`, `dup`, `memfd`, `fill_random`, `drain`, `isatty`.
 - Waiting and threads: `poll`, `Event`, `Edges`, `Watch`, `HostEpoll`, `ClockWatch`, `gettid`, `set_thread_name`,
   `set_thread_affinity`, `set_thread_nice`, `set_thread_ioprio`, `thread_ioprio`, `clock_gettime`,
   `clock_getres`, `timezone`, `host_vdso` (`HostVdso`), `adjtimex_query`, `RawMode`, `sigwinch_notifier`, `stop_notifier`.
 - Network (`net`): `socket`, `close`, `bind`, `connect`, `listen`, `accept`, `sockname`,
-  `setsockopt`, `getsockopt`, `get_filter`, `shutdown`, `sendmsg`, `sendmsg_iov`, `recvmsg`,
+  `setsockopt`, `getsockopt`, `get_ao_keys`, `get_filter`, `shutdown`, `sendmsg`, `sendmsg_iov`, `recvmsg`,
   `recvmsg_opt`, `recvmsg_iov`, `interfaces`, `routes`,
   `tx_queue_len`, `source_for`, `sockaddr`, `dns_query`, `preload_android_resolver` (Android).
 
@@ -119,9 +119,12 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `open_at` (always `O_CLOEXEC`, follows symlinks, applies the umask), `stat_at`, `chmod_at`,
   `set_times_*`, `unlink_at`; `flock` and a shared mapping of the `lock` file coordinate store users.
 - `fallocate` passes the Linux `FALLOC_FL_*` mode through (a host filesystem without it answers
-  `EOPNOTSUPP`).
-- `memfd` makes an empty close-on-exec host file in memory (`memfd_create`): the kernel layer's
-  copies of FUSE files for mappings and execve.
+  `EOPNOTSUPP`). `fadvise` forwards `posix_fadvise(fd, offset, len, advice)` directly, returning the
+  raw errno on non-zero return (used for best-effort `POSIX_FADV_WILLNEED` readahead).
+- `memfd` makes an empty close-on-exec, non-executable host file in memory (`memfd_create` with
+  `MFD_CLOEXEC | MFD_NOEXEC_SEAL`, falling back to `MFD_CLOEXEC` on `EINVAL` for pre-6.3 host
+  kernels): the kernel layer's copies of FUSE files for mappings and execve and bundled-libc
+  snapshots.
 - `read`/`write`/`pread`/`pwrite`/`fallocate`/`copy_file`/`flock` retry `EINTR`; others do not; partial
   transfers are returned as is. `copy_file` seeks the output fd and calls `sendfile` (callers fall
   back to chunked copies on `EINVAL`/`ENOSYS`/`EOPNOTSUPP`/`EXDEV`).
@@ -156,7 +159,8 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `(data, events)` slices.
 - `host_cpus` snapshots the process's affinity once (first N CPUs, N = `available_parallelism`
   capped at 64; fallback `0..n`), taken at kernel creation; guest CPU i is `host_cpus()[i]`.
-  `cpu_sysfs` reads host CPU sysfs files (unreadable → `None`).
+  `cpu_sysfs` reads host CPU sysfs files (unreadable → `None`); `cpu_sysfs_readable` checks
+  directory metadata or opens and reads 1 byte on the stack without allocating the full file.
 - Per-thread: `gettid`, `set_thread_name` (15 bytes), `thread_cpu_clock` (`pthread_getcpuclockid`),
   `getrusage(RUSAGE_THREAD)` for the calling thread, `/proc/self/task/<tid>/{stat,status}` for
   others; `thread_activity` gives another thread's name and whether it is running, in a host
@@ -188,11 +192,14 @@ callbacks and JNI (`android`); the CLI front end (`hosts/cli`).
   `recvmsg_opt` with `need_addr = true`;
   `getsockopt` sizes its buffer by optlen in bytes, so options whose
   optlen means something else need their own call: `get_filter` sizes `SO_GET_FILTER`'s buffer by
-  its count of 8-byte instructions; `accept` and `sockname` do not clamp, which is safe because only
+  its count of 8-byte instructions. `get_ao_keys` passes the search record to TCP_AO_GET_KEYS,
+  bounds host storage at 1 MiB, and returns packed records, native record size and total matches.
+  `accept` and `sockname` do not clamp, which is safe because only
   `AF_INET`/`AF_INET6` host sockets exist (AF_UNIX and netlink never reach the hal) and Linux caps
   the reported length at 128.
-- `interfaces()` walks `getifaddrs` (one entry per name, index from `if_nametoindex`, flags from
-  the first entry, MTU fixed at 65536 for loopback and 1500 otherwise, MAC from `AF_PACKET` entries,
+- `interfaces()` walks `getifaddrs` (one entry per name, index from `AF_PACKET` `sll_ifindex` with a
+  once-per-interface `if_nametoindex` fallback when `AF_PACKET` is absent, flags from the first
+  entry, MTU fixed at 65536 for loopback and 1500 otherwise, MAC from `AF_PACKET` entries,
   IPv4/IPv6 addresses with prefix lengths; no broadcast or scope), sorted by index.
 - `routes()` parses host `/proc/net/route` (returning `None` when it is unreadable, as on Android)
   and optionally `/proc/net/ipv6_route` (omitting IPv6 routes if unreadable), filtering `RTF_REJECT`

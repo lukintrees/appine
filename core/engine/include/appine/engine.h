@@ -15,6 +15,7 @@
 #ifndef APPINE_ENGINE_H
 #define APPINE_ENGINE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -150,7 +151,7 @@ struct appine_cpu {
      * watchpoints themselves are in watch[] below */
     uint32_t nwatch;
     uint64_t dbt_site;
-    void *dbt_jump_cache;
+    void *dbt_jump_cache; /* private CPU allocation and jump-cache ownership marker */
     void *dbt_rs; /* top of the shadow return stack (a 1 KB-aligned ring in the Tier 1 instance) */
     /* The page recorded by Tier 1's ic ivau whose translations are not invalidated yet (0 means
      * none): appine_dbt_run() invalidates it in place at the next dsb or isb, and the caller
@@ -180,6 +181,9 @@ struct appine_cpu {
     /* 2 MiB superpage data TLB, populated from L2 superpage entries when nwatch == 0 and flushed
      * via stlb_used alongside tlb; 4 KB-aligned so generated code addresses it in one add */
     uint64_t stlb_used[APPINE_STLB_ENTRIES / 64];
+    /* itlb entries that were filled; flushing only handles these (fits in existing alignment
+     * padding before stlb without changing stlb's offset or sizeof(struct appine_cpu)) */
+    uint64_t itlb_used[APPINE_ITLB_ENTRIES / 64];
     _Alignas(4096) struct appine_tlb_entry stlb[APPINE_STLB_ENTRIES];
 };
 
@@ -355,12 +359,13 @@ struct appine_dbt_stats {
     uint64_t insns_grouped; /* of insns_memory, those sharing one TLB check with an earlier one */
     uint64_t ungrouped;     /* times a shared check failed and it was retranslated ungrouped */
     uint64_t fast_loops;    /* blocks compiled with a strip-mined in-page fast loop */
+    uint64_t traces;        /* hot multi-block traces compiled */
 };
 
 /*
  * The Tier 1 translations of one address space (code cache, translation table): shared by all
  * threads in that address space; each thread attaches with appine_dbt_attach() to get its own part
- * (jump cache, shadow return stack, statistics) and runs with it. Returns NULL when the host is not
+ * (shadow return stack, translation workspace, statistics) and runs with it. Returns NULL when the host is not
  * aarch64 Linux. appine_dbt_free() is called after every thread has detached; the instance goes
  * back to the pool, and when there are not many translations they are kept and checked block by
  * block before the next user runs. `key` distinguishes programs (0 means no distinction):
@@ -405,16 +410,47 @@ struct appine_dbt_source {
     uint64_t id[5];
 };
 
+/* Version 1 disk images contain executable host instructions. Import, prewarm, merge, and any
+ * non-NULL `base` passed to export require immutable images from a trusted engine cache. Format
+ * validation checks integrity and compatibility. */
+#define APPINE_DBT_DISK_MAX_BYTES (32u << 20)
+void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4]);
+size_t appine_dbt_block_count(const struct appine_dbt *dbt);
+size_t appine_dbt_source_block_count(struct appine_dbt *dbt, const struct appine_dbt_source *source);
+void appine_dbt_source_block_counts(struct appine_dbt *dbt, const struct appine_dbt_source *sources,
+                                    size_t *counts, size_t count);
+bool appine_dbt_source_has_blocks(struct appine_dbt *dbt, const struct appine_dbt_source *source);
+int appine_dbt_export_source(struct appine_dbt *dbt, const struct appine_dbt_source *source,
+                             const uint8_t *base, size_t base_len, size_t min_blocks,
+                             size_t min_host_bytes, uint8_t **out_buf, size_t *out_len);
+int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len,
+                            const struct appine_dbt_source *source, enum appine_dbt_regs regs,
+                            uint8_t **out_buf, size_t *out_len);
+int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct appine_dbt_source *source,
+                                enum appine_dbt_regs regs, size_t *out_loaded);
+int appine_dbt_validate_image(const uint8_t *buf, size_t len,
+                              const struct appine_dbt_source *source, enum appine_dbt_regs regs);
+int appine_dbt_prewarm_source(struct appine_dbt *dbt, const struct appine_mmu *mmu,
+                              const uint8_t *buf, size_t len, const struct appine_dbt_source *source,
+                              size_t *out_installed);
+int appine_dbt_prewarm_validated(struct appine_dbt *dbt, const struct appine_mmu *mmu,
+                                 const uint8_t *buf, size_t len,
+                                 const struct appine_dbt_source *source, size_t *out_installed);
+void appine_dbt_buf_free(void *buf);
+
 /* Before the address space goes out of use (the translations go back to the pool): records the
  * mappings the translations come from, at most APPINE_DBT_SOURCES ranges */
 #define APPINE_DBT_SOURCES 64
 void appine_dbt_set_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
 
 /*
- * Known libc memory primitives accelerated by Tier 1: same-page calls use in-cache helpers with
- * inline TLB checks (n >= 32 B for memset/memcpy/memmove, n >= 8 B for memcmp, first page for
- * memchr), while cross-page or cold-TLB large calls (n >= 128 B in guest X2) fall back to a
- * page-validated host libc call. Tiny operations stay inline in translated guest code, and any
+ * Known libc memory and string primitives accelerated by Tier 1: calls inside a single 4 KiB
+ * page or 2 MiB superpage (up to 4 KiB for memset/memcpy/memmove, up to 64 KiB for
+ * memcmp/memchr/strncmp/strlen/strcmp) use in-cache helpers with inline TLB/STLB checks
+ * (n >= 32 B for memset/memcpy/memmove, n >= 8 B for memcmp, n >= 1 B for memchr/strncmp, all
+ * lengths for strlen/strcmp), while cold-TLB, cross-superpage, or over-cap calls fall back to a
+ * page-validated host libc call (when n >= 128 B for length-bounded ops, or unconditionally for
+ * strlen/strcmp). Tiny bounded operations stay inline in translated guest code, and any
  * watchpoint or missing page permission falls back to guest execution with precise faults.
  */
 enum appine_memop_kind {
@@ -425,6 +461,8 @@ enum appine_memop_kind {
     APPINE_MEMOP_MEMCMP = 4,
     APPINE_MEMOP_MEMCHR = 5,
     APPINE_MEMOP_STRNCMP = 6,
+    APPINE_MEMOP_STRLEN = 7,
+    APPINE_MEMOP_STRCMP = 8,
 };
 
 #define APPINE_DBT_MEMOPS 32
@@ -477,7 +515,8 @@ void appine_dbt_flush(struct appine_dbt_thread *t);
 void appine_dbt_invalidate(struct appine_dbt_thread *t, const struct appine_cpu *cpu, uint64_t start,
                            uint64_t len);
 
-/* Same semantics as appine_cpu_run(), but executes in translated code */
+/* CPUs from appine_cpu_new() have the private jump-cache tail used by translated code.
+ * A caller-provided ABI-sized CPU executes through the interpreter. */
 enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *cpu);
 /* This thread's statistics: how many times it exited, and the translations and invalidations it
  * did */

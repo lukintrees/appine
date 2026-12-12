@@ -620,6 +620,14 @@ pub fn syncfs(fd: i32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Advises the host kernel on an access pattern for an open regular file (`posix_fadvise`).
+/// Unlike most syscalls, `posix_fadvise` returns a positive errno directly instead of setting
+/// `errno`.
+pub fn fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> Result<(), i32> {
+    let rc = unsafe { libc::posix_fadvise(fd, offset as libc::off_t, len as libc::off_t, advice) };
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
 /// msync(2) with `MS_SYNC`: writes the modified pages of the shared file mappings in
 /// `[addr, addr + len)` on the host back to their files and waits for completion. `addr` must be
 /// aligned to the host page.
@@ -750,13 +758,31 @@ pub fn dup(fd: i32) -> Result<i32, i32> {
     if new < 0 { Err(last_errno()) } else { Ok(new) }
 }
 
-/// A new empty host file in memory (memfd_create, close-on-exec) named `name`.
+/// Linux 6.3 `MFD_NOEXEC_SEAL` (`include/uapi/linux/memfd.h`); kept local so bionic API 30 builds
+/// without depending on libc header versions.
+const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
+
+fn memfd_with_fallback(
+    mut create: impl FnMut(libc::c_uint) -> Result<i32, i32>,
+) -> Result<i32, i32> {
+    match create(libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL) {
+        Ok(fd) => Ok(fd),
+        Err(libc::EINVAL) => create(libc::MFD_CLOEXEC),
+        Err(err) => Err(err),
+    }
+}
+
+/// A new empty host file in memory (`memfd_create`, close-on-exec, non-executable) named `name`.
+///
+/// Requests `MFD_NOEXEC_SEAL` so Linux 6.3+ / Android hosts with `vm.memfd_noexec = 2` allow the
+/// call (Appine never `PROT_EXEC`-maps or `fexecve`s host memfds), falling back to `MFD_CLOEXEC`
+/// only on `EINVAL` for pre-6.3 host kernels.
 pub fn memfd(name: &std::ffi::CStr) -> Result<std::fs::File, i32> {
     use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(last_errno());
-    }
+    let fd = memfd_with_fallback(|flags| {
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+        if fd < 0 { Err(last_errno()) } else { Ok(fd) }
+    })?;
     // SAFETY: fd was just created and is owned by nobody else
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
@@ -1520,6 +1546,23 @@ pub fn cpu_sysfs(cpu: usize, path: &str) -> Option<Vec<u8>> {
         return Some(Vec::new());
     }
     std::fs::read(&full).ok()
+}
+
+/// Whether `path` under host CPU `cpu`'s sysfs directory exists and can be read by this process,
+/// without allocating a buffer for the file's full contents.
+pub fn cpu_sysfs_readable(cpu: usize, path: &str) -> bool {
+    let full = format!("/sys/devices/system/cpu/cpu{cpu}/{path}");
+    let Ok(meta) = std::fs::metadata(&full) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(&full) else {
+        return false;
+    };
+    let mut buf = [0u8; 1];
+    std::io::Read::read(&mut file, &mut buf).is_ok()
 }
 
 /// The current host thread's tid.
@@ -2324,6 +2367,81 @@ mod tests {
     }
 
     #[test]
+    fn memfd_uses_noexec_seal_and_falls_back_on_einval() {
+        // Verify the fallback helper retries plain MFD_CLOEXEC only on EINVAL.
+        let mut seen = Vec::new();
+        let fd = memfd_with_fallback(|flags| {
+            seen.push(flags);
+            if flags & MFD_NOEXEC_SEAL != 0 {
+                Err(libc::EINVAL)
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(fd, Ok(42));
+        assert_eq!(
+            seen,
+            vec![libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL, libc::MFD_CLOEXEC]
+        );
+
+        let mut seen = Vec::new();
+        let err = memfd_with_fallback(|flags| {
+            seen.push(flags);
+            Err(libc::EACCES)
+        });
+        assert_eq!(err, Err(libc::EACCES));
+        assert_eq!(seen, vec![libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL]);
+
+        // Verify the real host call: CLOEXEC, writable/readable, mappable RW, and sealed noexec on
+        // Linux 6.3+ hosts that support MFD_NOEXEC_SEAL.
+        let mut f = memfd(c"appine-hal-memfd").unwrap();
+        let raw = f.as_raw_fd();
+        let fd_flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+
+        f.write_all(b"hello").unwrap();
+        let mut buf = [0u8; 5];
+        assert_eq!(pread(raw, &mut buf, 0), Ok(5));
+        assert_eq!(&buf, b"hello");
+
+        let mapping = map_file(raw, 0, page_size(), true, true).unwrap();
+        // SAFETY: `mapping` is a valid shared RW mapping of `f`.
+        let mapped = unsafe { std::slice::from_raw_parts(mapping.ptr.as_ptr(), 5) };
+        assert_eq!(mapped, b"hello");
+        // SAFETY: `mapping` was returned by `map_file`.
+        unsafe { unmap(mapping.base, mapping.len) };
+
+        let probe = unsafe {
+            libc::memfd_create(
+                c"appine-probe".as_ptr(),
+                libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL,
+            )
+        };
+        if probe >= 0 {
+            unsafe { libc::close(probe) };
+            const F_GET_SEALS: libc::c_int = 1034;
+            const F_SEAL_EXEC: libc::c_int = 0x0020;
+            let seals = unsafe { libc::fcntl(raw, F_GET_SEALS) };
+            assert!(
+                seals >= 0 && (seals & F_SEAL_EXEC) != 0,
+                "expected F_SEAL_EXEC on 6.3+ host, got seals={seals:#x}"
+            );
+            let st = fstat(raw).unwrap();
+            assert_eq!(
+                st.st_mode & 0o111,
+                0,
+                "memfd should have no execute mode bits"
+            );
+        }
+
+        // Overlong names (> 249 bytes) must still fail with EINVAL after the fallback.
+        let mut long_name = vec![b'a'; 250];
+        long_name.push(0);
+        let long_name = std::ffi::CStr::from_bytes_with_nul(&long_name).unwrap();
+        assert_eq!(memfd(long_name).unwrap_err(), libc::EINVAL);
+    }
+
+    #[test]
     fn finds_the_host_vdso_and_its_vvar() {
         let v = host_vdso().unwrap();
         let page = page_size();
@@ -2333,5 +2451,50 @@ mod tests {
         // SAFETY: the vDSO mapping is readable
         let magic = unsafe { std::slice::from_raw_parts(v.vdso.as_ptr(), 4) };
         assert_eq!(magic, b"\x7fELF");
+    }
+
+    #[test]
+    fn cpu_sysfs_readable_matches_cpu_sysfs_presence() {
+        let cpu = host_cpus()[0];
+        for path in [
+            "cache",
+            "cache/index0",
+            "cache/index0/size",
+            "cpufreq",
+            "cpufreq/scaling_cur_freq",
+            "definitely_missing_sysfs_attr",
+        ] {
+            assert_eq!(
+                cpu_sysfs_readable(cpu, path),
+                cpu_sysfs(cpu, path).is_some(),
+                "mismatch for cpu{cpu}/{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn fadvise_willneed_succeeds_on_regular_file_and_rejects_bad_fd() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("appine-hal-fadvise-{}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&[0x5a; 8192]).unwrap();
+        assert_eq!(
+            fadvise(f.as_raw_fd(), 0, 8192, libc::POSIX_FADV_WILLNEED),
+            Ok(())
+        );
+        assert_eq!(
+            fadvise(-1, 0, 8192, libc::POSIX_FADV_WILLNEED),
+            Err(libc::EBADF)
+        );
+        assert_eq!(fadvise(f.as_raw_fd(), 0, 8192, 9999), Err(libc::EINVAL));
+        drop(f);
+        let _ = std::fs::remove_file(&path);
     }
 }

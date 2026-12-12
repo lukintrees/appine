@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full refresh; 15 adversarial claims independently verified — 12 confirmed, 3 partial, 0 refuted; all partial statements, audit findings and confirmed bugs applied)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: per-instance origin, impure and opaque xattr caches with rollback-safe updates and upper-removal eviction)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: copy-up transactions on tmpfs and fsync of open overlay files)
 
 ## Responsibilities
 
@@ -48,18 +48,27 @@ adapters connect these operations to mounts, open files, permissions, tmpfs quot
 
 ### Mount creation and visibility
 
-`Options::parse` splits on unescaped commas, skips empty options, and uses the last supplied
-value for a repeated key. Unknown keys, malformed switches and invalid enum values yield
-`EINVAL`. With no upper, parsing discards workdir, index and volatile before checking conflicts.
-`metacopy=on` conflicts with explicit redirect off or nofollow. `nfs_export=on` conflicts with
-explicit index off or metacopy on. `userxattr` conflicts with index on, metacopy on or redirect on.
+`Options::parse` splits on unescaped commas, skips empty options and takes the last scalar value.
+Unknown keys (including `override_creds`) and invalid values yield `EINVAL`. The default
+`verity=off` is omitted from mountinfo. Final `on` or `require` yields `EOPNOTSUPP` because the
+store has no fs-verity support. Appine displays explicit `uuid=null`, `on` and `off` and omits
+`auto`. On Linux 6.12.115 with tmpfs layers, writable `auto` can display as `on`, and lower-only
+`on` or `off` can display as `null`.
+With no upper, parsing discards workdir, index and volatile. Metacopy conflicts with explicit
+redirect off or nofollow. NFS export conflicts with explicit index off or metacopy on.
+User xattrs conflict with index on, metacopy on or redirect on.
 
-After mount resolves and checks the target and parses options, `overlay_layers` checks lower-path
-syntax first. It splits on unescaped colons and unescapes each component. A missing or empty
-component or more than 500 lower paths gives `EINVAL`. An upper requires nonempty upper and work
-paths. It resolves the upper and checks writability before resolving work. Both must use the same
+`lowerdir=` replaces the stack. An unescaped colon separates regular paths, and each data-only
+path begins with two colons. In append mode each `lowerdir+` or `datadir+` supplies one path,
+including literal colons. The legacy comma splitter retains a backslash protecting a comma in
+an appended path. Fsconfig takes the original name bytes directly. Appending after `lowerdir=`, or adding a regular layer after data,
+yields `EINVAL`. Both APIs limit the combined stack to 500. Mount creation needs a regular lower
+and explicit `metacopy=on` for data layers. An upper requires nonempty upper and work
+paths. Mount creation resolves the upper and checks writability before resolving work. Both must use the same
 mount ID and neither directory may equal or contain the other. Without an upper, at least two lower
-paths are required. Each path resolves from the caller's root and cwd, following symlinks. A layer
+paths are required. Legacy paths resolve from the caller's root and cwd. Fsconfig pins each directory
+when the parameter is set, including directories passed by fd. Data-only layers participate in
+pinning and overlap checks. Only regular lowers participate in lookup and readdir. A layer
 must be a store directory in the caller's mount namespace with no locked child mount under it.
 Path-resolution errors propagate.
 
@@ -74,7 +83,8 @@ A lower-only instance contributes `RDONLY` to its superblock flags across all bi
 filesystem remount returns `EROFS`. A bind remount can change per-mount flags while effective
 access stays read-only. Mountinfo displays the mount and superblock flags separately. The mounts
 listing and statfs include effective read-only status. `Options::show` emits the supplied layer
-paths with mount-option escaping, then selected nondefault options. It omits `xino`.
+paths with mount-option escaping, preserving the `lowerdir=` list or separate `lowerdir+` and
+`datadir+` entries, then selected nondefault options. It omits `xino`.
 
 ### Lookup, origin and directory listing
 
@@ -91,17 +101,21 @@ topmost real inode.
 
 A successful lookup refreshes a cached child under the same parent/name or allocates a fresh
 node. For an upper child, `Instance::origin` first consults the instance cache. On a miss it reads
-the private origin xattr. Its exact encoding is `OVL`, version byte 1, then one little-endian
-store inode number. The candidate must be a linked inode of matching type with a positive inode
-number smaller than the upper's, at or beneath a mounted lower root. Non-directories must have
-exactly one lower link. Missing, malformed or stale handles give no origin. Other store errors
-propagate. `Instance::origin` caches all three outcomes (`Absent`, `Invalid`, `Valid(Ino)`), and
+the private origin xattr. A persistent lower uses `OVL`, version byte 1 and its eight-byte
+little-endian inode number. An ephemeral lower, including an adopted tmpfile, uses version byte 2
+and appends the 16-byte ID of its Store's ephemeral namespace. Reopening the Store invalidates
+these handles even if the new tmpfs allocates identical inode numbers. In both formats the lower
+and upper must differ and the lower must be nonzero. Two persistent or two ephemeral inodes must
+also satisfy `lower < upper`. The lower must still be linked under a mounted lower root and match
+the upper's type. Non-directories must have exactly one lower link. Missing, malformed or stale
+handles give no origin. Other store errors propagate. `Instance::origin` caches all three
+outcomes (`Absent`, `Invalid`, `Valid(Ino)`), and
 `lookup`/`readdir` also cache `opaque` (upper and lower directories) and `impure` (upper
 directories) per instance; cache hits skip on-disk xattr reads and validation for that instance.
 `has_origin_xattr` consults `origins` and caches absence on a miss.
 
-`stat` uses the real inode's metadata, the overlay device and the origin inode number when
-available. A directory with more than one participating layer reports one link. Path stat uses the
+`statx` takes birth time from the current real inode when available. `stat` uses its metadata,
+the overlay device and the origin inode number when available. A directory with more than one participating layer reports one link. Path stat uses the
 real backing inode for tmpfs block counts and inode flags. `readdir` keeps the first entry for each
 name, suppresses whiteouts and emits entries in byte-name order. For upper entries in an impure
 directory it calls the origin resolver. In a pure directory it can reuse a matching cached child's
@@ -116,17 +130,18 @@ on a quota-limited tmpfs upper.
 for a shared mapping of the host object's device/inode in any of the kernel's tasks that can
 acquire write permission, or a registered host writer on that object. Either selects `Copied`. On
 the sharing path, `Store::try_share` probes **both** backing objects under the store write
-transaction. A conflicting mapping pin, including a read-only pin in another kernel, makes the
-caller copy bytes. Successful sharing points both store inodes at one held object. When the share
+transaction for persistent files. An ephemeral endpoint selects a byte copy. A conflicting
+mapping pin, including a read-only pin in another kernel, also makes the caller copy bytes. Successful sharing points both store inodes at one held object. When the share
 candidate has a non-COW lower writer, `copy_up` calls `rehome`, which updates each matching
 description only if it can borrow it and reopen its host object (skipping it on either failure).
 Writable descriptions of a held object reopen read-only and carry the COW flag. `prepare_write`
 splits held data before mutation.
 
 `upper_of` recursively copies missing parents first. Each missing ancestor completes its own
-copy-up store operation before its child's operation starts (each releases its savepoint, though
-SQLite may defer the enclosing database commit); a later child failure can therefore leave a copied
-parent. The operation recreates the directory, regular file, symlink target or special node with
+copy-up store operation before its child's operation starts. A tmpfs-only operation uses in-memory
+undo. Persistent access takes a SQLite savepoint and the database commit may be deferred. A later
+child failure can leave a copied parent. The operation recreates the directory, regular file,
+symlink target or special node with
 the lower owner, permission bits for directories/files/special nodes, and device number where
 applicable. It copies all xattrs outside the active private prefix and sets the lower inode flags
 on the upper. For a directory or singly linked non-directory it writes the origin handle and marks
@@ -174,7 +189,9 @@ use their node. Procfs reopens of a deleted overlay executable use the recorded 
 the current real inode and the held overlay identity for metadata, leases and write checks.
 
 A regular description opened on the lower can follow later copy-up for reads, fstat, lseek,
-regular copy-out and new mmap. `follow_copy_up` compares backing inode numbers, swaps the host
+regular copy-out, fsync and new mmap. If fsync cannot reopen a vanished upper (`ENOENT`), it syncs
+the retained descriptor and takes the store metadata sync path. `follow_copy_up` compares backing
+inode numbers, swaps the host
 handle, sets COW for a writable description of a held object, and retains the old handle in
 `ovl_lower` for in-flight I/O. For mmap, `mapping_object` returns `EAGAIN` if the chosen object is
 held; the caller runs `make_private` (settling a sole remaining store-inode user in place rather
@@ -326,7 +343,8 @@ tmpfs devices.
   syscall age guard. In particular, exec retains a walked node through unlocked ELF loading
   and waits before installing the `ExeFile` hold. A relative FUSE create can retain an overlay
   start directory for `display_path`. Neither path qualifies for a blanket file-only exemption.
-  Cross-kernel collisions in the process-wide hold table can delay reclamation.
+  Cross-kernel collisions in the process-wide hold table can delay reclamation, including when
+  parallel sweep tests hold the same node IDs.
 
 ## Confirmed bugs / technical debt
 
@@ -335,7 +353,7 @@ tmpfs devices.
   `redirect_always_follow` as N. Overlay directories also reject `O_TMPFILE` with
   `EOPNOTSUPP` after read-only and creation-permission checks.
 - The no-BKL cached stat walk falls back at mount crossings and cannot serve overlay paths.
-  Each whiteout uses a separate database character-device inode. Long-running unlisted syscalls
+  Each whiteout uses a separate character-device inode in its own layer. Long-running unlisted syscalls
   can keep removed nodes after the last explicit holder drops them.
 - Ordinary overlay rename between aliases of one real inode succeeds even with `RENAME_NOREPLACE`,
   and a distinct existing destination can return `EEXIST` after copying up and charging a lower

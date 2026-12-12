@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/oom"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-04 (HEAD = b0e174f1)
 >
 > Decisions on memory accounting and the OOM killer made before kernel/oom was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D26, D29, D32, D35 and D44.
 
@@ -38,3 +38,35 @@
 - **Tradeoffs**: A failed resample must fall back to the earlier measurement.
 - **Watch out**: Keep translations needed by live group members.
 - **Source**: 567ff786, ab417943
+
+### D5: OOM swap walks skip `Vma::present_run`, cache shared `Mm` stats, and bound-check `proc_score`
+
+- **What**: Skip per-page `mmu.next_present` FFI probes across contiguous `Vma::present_run` spans in `swappable_nonresident_pages`, cache shared `Mm` stats and `SwapContext::Fallback` candidates in `select_with`, use `was_written()` for resident accounting, and short-circuit `proc_score` when swap bounds cannot alter the rounded score.
+- **Why**: Per-4 KiB FFI probes under the BKL and repeated scoring and fallback-swap scans for shared address spaces made OOM scoring and `/proc/<pid>/oom_score` reads unnecessarily expensive.
+- **Tradeoffs**: Maintains a monotonic `Vma::present_run` hint (reset on unmap, discard, or split) and a per-pass cache in `select_with`.
+- **Watch out**: Failing to shrink or clear `present_run` when unmapping soft PTEs would cause `swappable_nonresident_pages` to skip over unmapped holes.
+- **Source**: b38371ff
+
+### D6: Reset root `memory.peak` to the current app footprint
+
+- **What**: `Oom::reset_peak` replaces the root high-water mark with a fresh whole-app measurement, using zero if the sample fails.
+- **Why**: A reset must be able to lower the peak that ordinary measurements raise.
+- **Tradeoffs**: The cgroup reset path needs a separate OOM operation even though `nsdelegate` denies writes to root `memory.peak`.
+- **Watch out**: Periodic checks and `Oom::measure` must continue to grow the peak monotonically from the new baseline.
+- **Source**: 26c46ff5
+
+### D7: Reclaim droppable pages in the pressured scope before selecting a victim
+
+- **What**: Reclaim after root DBT trimming or on child `memory.max` pressure, including direct limit reductions, and remeasure after discard before selecting a victim.
+- **Why**: Droppable pages can bring usage under the limit and also relieve `memory.high` pressure, where reclaim runs without selecting a victim.
+- **Tradeoffs**: Clearing soft PTEs, resetting `present_run`, invalidating executable ranges and flushing guest translations before host discard makes later reads fault back to zero.
+- **Watch out**: Reclaim includes sealed mappings, PID 1 and OOM-protected processes, skips backing pinned for I/O writes, and relies on wipe-on-fork to keep droppable pages free of CoW loans.
+- **Source**: 6ee31f08
+
+### D8: Memory accounting and `Mm::release` consume coalesced CoW extents directly
+
+- **What**: Track `Cow::borrowed_pages` incrementally for O(1) `resident_split` and `rss_plan`, compute `cow_shared` over `LoanTable::shared_stats` extent spans with normalized page-start bounds, exclude borrowed extents via `own_runs` in `resident_split` and `plan`, and remap leaf chunks in `Mm::release` with per-page fallback on OOM.
+- **Why**: Resident-memory, `smaps`, `pagemap`, swap, and `Mm::release` paths read `Cow` and `Loans` directly and needed to stay exact without materializing per-page iterators after CoW switched to coalesced extents.
+- **Tradeoffs**: `resident_split` and `plan` consult `touched_windows` plus `own_runs` for small anonymous VMAs that contain borrowed extents.
+- **Watch out**: Keep `Cow::borrowed_pages` updated strictly through `Cow::insert_borrowed` and `Cow::remove_borrowed` because any drift from borrowed extents skews RSS and `smaps`.
+- **Source**: bfd0c20a

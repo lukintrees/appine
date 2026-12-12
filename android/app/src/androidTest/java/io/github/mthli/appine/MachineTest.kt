@@ -443,6 +443,19 @@ class MachineTest {
         }
     }
 
+    @Test
+    fun bashRecallsHistoryAfterForcedStop() = withAlpineStore("store-bash-history") { store ->
+        withMachine(store) { machine ->
+            // Keep the kill itself out of history so Up recalls the completed command.
+            val output = login(machine, "HISTCONTROL=ignorespace\nprintf 'history-%s\\n' recalled\n kill -KILL \$\$\n")
+            assertTrue(output, "\nhistory-recalled\n" in plain(output))
+        }
+        withMachine(store) { machine ->
+            val output = plain(login(machine, "\u001b[A\nexit\n"))
+            assertTrue(output, "\nhistory-recalled\n" in output)
+        }
+    }
+
     /**
      * A system imported from Alpine logs in with bash (the android/setup map): root's shell is
      * /bin/bash, and while the packages the app bundles are missing (moved away here) the login
@@ -1506,6 +1519,38 @@ class MachineTest {
     }
 
     @Test(timeout = 60000)
+    fun manualMirrorSelectionChecksTheLiveConfiguration() = withAlpineStore("manual-mirror") { store ->
+        val distro = Rootfs.Distro.ALPINE
+        val path = distro.sourcesPath
+        withMachine(store) { machine ->
+            fun current() = Rootfs.packageSources(machine, distro)
+            fun select(mirror: Rootfs.Mirror, from: Rootfs.PackageSources) =
+                Rootfs.applyMirror(machine, distro, mirror, from)
+
+            val imported = current()
+            assertEquals(Rootfs.Mirror.OFFICIAL, imported.mirror)
+            assertTrue(select(Rootfs.Mirror.USTC, imported))
+            val ustc = current()
+            assertEquals(Rootfs.Mirror.USTC, ustc.mirror)
+            checkedShell(machine, "echo '# extra repository' >> $path")
+            assertNull(current().mirror)
+            assertFalse(select(Rootfs.Mirror.TUNA, ustc))
+            assertTrue(checkedShell(machine, "cat $path").endsWith("# extra repository\n"))
+            assertTrue(select(Rootfs.Mirror.TUNA, current()))
+            checkedShell(machine, "mv $path $path.original && ln -s $path.original $path")
+            val link = current()
+            assertNull(link.mirror)
+            assertTrue(select(Rootfs.Mirror.ALIYUN, link))
+            checkedShell(machine, "test ! -L $path && grep -q tsinghua $path.original && grep -q aliyun $path")
+            checkedShell(machine, "rm $path")
+            val missing = current()
+            assertNull(missing.mirror)
+            assertTrue(select(Rootfs.Mirror.OFFICIAL, missing))
+            assertEquals(imported, current())
+        }
+    }
+
+    @Test(timeout = 60000)
     fun mirrorSelectionFallsBackToOfficialSources() = withTempStore("mirror-fallback") { store ->
         val distro = Rootfs.Distro.ALPINE
         val (official, tuna, ustc) = distro.mirrors
@@ -1530,6 +1575,12 @@ class MachineTest {
             withMachine(store.path) { machine ->
                 val uris = checkedShell(machine, "grep '^URIs:' /etc/apt/sources.list.d/debian.sources")
                 assertEquals("URIs: http://$mirror/debian\nURIs: http://$mirror/debian-security\n", uris)
+                val current = Rootfs.packageSources(machine, distro)
+                assertEquals(Rootfs.Mirror.TUNA, current.mirror)
+                assertTrue(Rootfs.applyMirror(machine, distro, Rootfs.Mirror.ALIYUN, current))
+                val host = Rootfs.Mirror.ALIYUN.debianHost
+                assertEquals("URIs: http://$host/debian\nURIs: http://$host/debian-security\n",
+                    checkedShell(machine, "grep '^URIs:' " + distro.sourcesPath))
             }
         }
     }
@@ -1608,7 +1659,7 @@ class MachineTest {
             if (!listens.isNullOrEmpty()) break
             Thread.sleep(50)
         }
-        assertEquals("nc\t$port\t$hostPort", listens?.singleOrNull())
+        assertEquals("$port\t$hostPort\t*\t0\tnc", listens?.singleOrNull())
         // nc does not close the connection after reading all of stdin: close it once read, so nc
         // exits
         Socket("127.0.0.1", hostPort).use { s ->

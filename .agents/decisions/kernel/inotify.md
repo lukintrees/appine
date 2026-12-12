@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/inotify"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf)
+> Last distilled: 2026-12-02 (HEAD = 44857822)
 >
 > inotify decisions made before kernel/inotify was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D13, D46 and D51.
 
@@ -25,11 +25,11 @@
 
 ### D3: Inotify follows the open dentry through rename, unlink and last close
 
-- **What**: Weakly index open records by filesystem identity, retain unlink state for IN_EXCL_UNLINK and replay unsharing to descriptions independently of successful open events.
+- **What**: Weakly index open records by filesystem identity, update their `IN_EXCL_UNLINK` state on ordinary FUSE `INVAL_ENTRY` or `DELETE`, preserve it on expire-only notifications and replay unsharing independently of successful opens.
 - **Why**: Scanning installed fds misses queued references and reopened or transferred files.
 - **Tradeoffs**: O_PATH descriptions carry identity with a zero close mask.
 - **Watch out**: Named pipes, memfds and proc reopens must retain the correct node identity and last-close behavior.
-- **Source**: ab694aab, 523ae8a9, 45035024, f495f2cc, 93a9b204, 11816722, 30e5002e, d96f5d63
+- **Source**: ab694aab, 523ae8a9, 45035024, f495f2cc, 93a9b204, 11816722, 30e5002e, d96f5d63, ef32d35f
 
 ### D4: nsfs inotify watches follow stashed-inode pin lifetime
 
@@ -39,7 +39,24 @@
 - **Watch out**: Every future path that opens an nsfs file description or creates an nsfs mount must call `pin_ns` or clone an existing `Mount::ns_pin`.
 - **Source**: b98eb140
 
+### D5: Open records use a recycled slab with intrusive per-inode lists and idle-registry fast paths
+
+- **What**: Store `OpenRecord` entries in a freelist-recycled `Vec` slab linked by intrusive per-inode doubly-linked lists in an `InodeHasher` `HashMap`, represent `Opened` as `(Weak<RefCell<Registry>>, u32)`, skip borrowing `Registry` in `file_io_event` when idle, and deduplicate watch cleanup in `Watches::retain_watchers`.
+- **Why**: Allocating `Rc<OpenRecord>` and mutating `Registry::opened: BTreeMap` on every `open`/`close` slowed `openbench` by 6–27% even with zero watches.
+- **Tradeoffs**: Replaces `Rc` and `BTreeMap` with manual slab indices and doubly-linked list pointers.
+- **Watch out**: Slot-index or prev/next pointer bugs during clone, drop, or unlink could corrupt the freelist or drop late `IN_CLOSE_*` events.
+- **Source**: b38371ff
+
+### D6: Creation precedes open, and open precedes truncation
+
+- **What**: New files report `IN_CREATE` before `IN_OPEN`, including FUSE atomic create and its MKNOD fallback, while truncating an existing regular file reports `IN_OPEN` before `IN_MODIFY` in both guest opens and Files app replay.
+- **Why**: The truncate order follows Linux's open and truncate hooks, and probes on Linux 6.12.115 confirmed the create order with both a custom FUSE daemon and sshfs.
+- **Tradeoffs**: Comparing events in delivery order exposes differences on older hosts such as Linux 6.8.
+- **Watch out**: `IN_EXCL_UNLINK` filters the open event on an unlinked dentry, while the truncation event still reaches inode and parent watches.
+- **Source**: 0483e1a0, ef32d35f
+
 ## Superseded
 
 - ~~Relying on successful open replay to move shared mappings~~ → replaced by **D3** in f495f2cc (2026-11-24)
 - ~~Finding unlink and rename holders by scanning installed open files~~ → replaced by **D3** in 93a9b204 (2026-11-24)
+- ~~Per-open `Rc<OpenRecord>` and `BTreeMap` open-record tracking (D3 in part, 93a9b204)~~ → replaced by **D5** in b38371ff (2026-11-27)

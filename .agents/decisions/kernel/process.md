@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/process"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D13 were seeded by hand from the retired design
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D13 were seeded by hand from the retired design
 > doc §6 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -79,6 +79,24 @@
 - **D62** — `invalidate_code` in `task.rs` accepts guest page 0 directly (restricting the `ivau != 0` sentinel check to the `ivau_page` side-channel merge), so callers must never pass `0` expecting a no-op (0e02d7cd)
 - **D63** — `Bkl::drop` wraps `k.flush_wakeups()` in `bug::catch` (waking every waiter directly on panic before unlocking) and `note_wake` ignores unlocked calls instead of writing a process-global fallback, so every production `request_wake*` caller must hold the BKL (15347732)
 
+> Full text of D64–D78: `git show 7d5944a3fc6525b64094b83529fe0a48b340a51e:.agents/decisions/kernel/process.md`
+
+- **D64** — `ThreadGroup::{stop_pending, leader_serial}` and `Task::{stop_pending, exit_started}` coordinate group stops, sibling `PTRACE_EVENT_EXIT` (synchronized so it fires once), skipped-syscall stepping and zombie-leader clocks, clearing `leader_serial` with `leader_exit` (13dd5ae4)
+- **D65** — Shared `flock` ownership lives on `Kernel` while waiting, interruption, nonblocking failure, rechecking on wake and interrupted-wait cleanup live in the `flock` syscall (021c7fc2)
+- **D66** — Host operations resolve store and overlay sampling under one BKL hold preserving mount expiry, and host truncation acquires machines sharing a store in stable registry order (d5b808e8, f495f2cc)
+- **D67** — Syscall completion replays matched executable opens and reads (closing outstanding opens if exec fails), keeps batched receive retries local, and flushes removed mappings at syscall completion and before task removal (93a9b204, 4309ef58, b421eac0)
+- **D68** — Descriptor limits read `RLIMIT_NOFILE` from the acting or target thread group and install or reserve descriptors via `Cx` against both process and system bounds (576501d3, 661d5f01)
+- **D69** — Child reparenting uses exit signal, disposition and tracer relationship, and wait retains event data across retryable copies (returning `EFAULT` on post-consumption error) so each reportable exit is delivered once (25b0f2a0, 11816722)
+- **D70** — Clone inherits sticky per-task `no_new_privs` and `leader_exit` retains the exited leader's value for procfs while live tasks report their own value (71790fde)
+- **D71** — Dead IPC namespaces flip a shared kernel death flag swept in a loop at syscall completion until clear, while namespace fds keep IPC resources alive past process exit (124c9c21)
+- **D72** — The task loop clears the ARM64 exclusive reservation when a guest software step produces the architectural exception, leaving direct `Cpu::step` semantics intact (d1fc9715)
+- **D73** — `set_policy` enforces the target thread group's soft `RLIMIT_RTPRIO` (`rlim > 0` for RT policy changes, `priority <= rlim` to raise), keeps `SCHED_DEADLINE` gated by `CAP_SYS_NICE` and `SCHED_IDLE` exit gated by `RLIMIT_NICE`, keeps RT policies recorded-only (D10), and validates atomically before committing `t.sched` (D61) (0ddd8d50, ee941aed)
+- **D74** — `Kernel::open_files_matching` deduplicates fd tables via a pointer `HashSet` and clones only matching handles (predicates must not re-entrantly borrow `RefCell` state held by the scan), keeping `open_files()` for whole-kernel scans (b38371ff)
+- **D75** — `Fast` caches namespace-translated `ns_tgid`, `ns_ppid`, `ns_tid`, `uid`, `euid`, `gid` and `egid` for BKL-free read-only ID syscalls gated by `fast_epoch`, so every mutation to creds, tids, live `ThreadGroup::ppid` or `uid_map`/`gid_map` must call `fast_changed()` (a1fe8a19, de152464)
+- **D76** — `TaskSync` is 64-byte aligned, non-sleeping fast syscalls stay `InGuest` (skipping `KernelEntry`, `in_guest` toggling, `resume_checks` and TLB reloads; single-stepped tasks must still `Fallback`), full guest entry uses relaxed `in_guest` plus a `SeqCst` fence, and `post_syscall_sweeps` is dirty-flag gated so every producer must set its dirty flag (da5ba1ef)
+- **D77** — `Bkl::drop` skips `bug::catch` when `has_closed()` and `has_pending_wakeups()` are false, retains cleared `PENDING` capacity after `flush_wakeups`, and isolates `Hold::held` on its own 64-byte cache line ahead of `HoldInfo` (keep `kernel/bug` synchronized) (de152464)
+- **D78** — `Machine::wait_deadline` resolves at most one optional `wake::Object` lazily under the BKL only when blocking (console reads now bypass the BKL per D92); generalize back to a slice if a future `Machine` helper waits on multiple objects (2f321b12)
+
 ## Active (full detail)
 
 ### D6: A few hot syscalls run without the BKL
@@ -116,85 +134,125 @@
 - **Watch out**: Anything added to `Hold` must stay on its cache line as a plain store, a drainer blocked on an unreleased BKL holds `Arc<Shared>` until freed, a stall storm queues lines in memory while the BKL is contended, and an unending hold still blocks `Machine`'s drop.
 - **Source**: 64a6107, d20fd3c (the blocking `ended` recorded in d9e1f0c), 1e6c63a9
 
-### D64: Task and group lifecycle hooks coordinate group stops, sibling ptrace exits, syscall stepping and zombie-leader clocks
+### D79: The host reads active port mappings in one snapshot
 
-- **What**: `ThreadGroup::{stop_pending, leader_serial}` and `Task::{stop_pending, exit_started}` support calling `participate_group_stop` in `task::start`/`task::exit`, `ptrace::exit` in `task::run`'s `Flow::Exit` arm, and `ptrace::syscall_stepped` on skipped syscalls and `exec_done` in `syscall/mod.rs`.
-- **Why**: Multi-thread group-stop notification, sibling `PTRACE_EVENT_EXIT`, syscall single-stepping and zombie-leader CPU clocks need shared task/group fields and lifecycle hooks rather than duplicated tracking across `signal`, `ptrace` and `time`.
-- **Tradeoffs**: Slightly widens `ThreadGroup` and `Task` and couples `task::run`'s exit path to `ptrace::exit`.
-- **Watch out**: Keep `Task::exit_started` synchronized between `exit`/`exit_group` and `task::run` so a traced thread never emits `PTRACE_EVENT_EXIT` twice, and keep `leader_serial` cleared alongside `leader_exit` on leader replacement.
-- **Source**: 13dd5ae4
+- **What**: `Machine::port_mappings` copies the active mappings under one BKL hold inside `bug::host_call`.
+- **Why**: A guest can bind or close a socket while the host is reading the registry.
+- **Tradeoffs**: The caller may wait for the BKL.
+- **Watch out**: Preserve the distinction between `None` on host-call failure and `Some([])` for an empty registry.
+- **Source**: 46f3f5e5
 
-### D65: Flock state belongs to the kernel and waiting to the syscall
+### D80: The arm64 dispatcher follows the Linux 6.12 syscall table
 
-- **What**: Keep shared lock ownership in Kernel and handle interruption, nonblocking failure and retry in flock.
-- **Why**: Different open descriptions can contend for the same object.
-- **Tradeoffs**: The syscall must recheck on wake.
-- **Watch out**: Every interrupted wait needs cleanup.
-- **Source**: 021c7fc2
+- **What**: Dispatch 430–433 to the mount context handlers (re-exporting `FsContextFile` for `fd.rs`), 452 to `fchmodat2`, 454–456 to futex2 wake/wait/requeue, 457–458 to `statmount`/`listmount`, 459–461 to the LSM handlers and 462 to `mseal`.
+- **Why**: Guests probe syscall numbers directly, so a handler must be reachable even before the reported kernel version changes.
+- **Tradeoffs**: Arm64 probes of 453 (`map_shadow_stack`) return `ENOSYS` without a stub hit, while the Linux 6.13 xattr calls at 463–466 use the ordinary unimplemented path.
+- **Watch out**: Narrow LSM attribute IDs, flags and the setter's size argument to 32 bits while preserving all 64 bits of user pointers, and revisit 453 when adding arm64 GCS.
+- **Source**: 9123f950, fa4ebff0, 894f6e83, d72bdef7, e40b0937
 
-### D66: Host operations coordinate with the owning kernels
+### D81: Thread pidfds select a task while wait and memory release require a leader
 
-- **What**: Resolve store and overlay sampling under one BKL hold, preserve mount expiry, and acquire machines sharing a store in registry order for host truncation.
-- **Why**: A provider change can affect several running address spaces.
-- **Tradeoffs**: Cross-machine operations can take several locks.
-- **Watch out**: Keep a stable lock order.
-- **Source**: d5b808e8, f495f2cc
+- **What**: `pidfd_open` accepts `PIDFD_THREAD` with optional `O_NONBLOCK`, `CLONE_PIDFD | CLONE_THREAD` creates a thread pidfd, and `pidfd_getfd` uses the named task's descriptor table.
+- **Why**: Linux distinguishes thread identity from leader identity, so a non-leader pidfd yields `ECHILD` from `waitid(P_PIDFD)` and `ESRCH` from `process_mrelease`.
+- **Tradeoffs**: Reaping a zombie wakes `wake::CHILD` waiters, and even a sole surviving worker taking over the leader PID at exec wakes `wake::EXITED` waiters for its retired thread identity.
+- **Watch out**: Preserve the `PIDFD_THREAD` bit (`O_EXCL`) across `F_SETFL` and `F_GETFL`, including on a thread pidfd opened for a leader.
+- **Source**: b184f51c
 
-### D67: Syscall completion keeps replay and writeback at the correct boundary
+### D82: Memory prctls expose sticky MDWE and the actual auxiliary vector length
 
-- **What**: Replay matched executable opens and reads, leave batched receive retries local, and flush removed mappings at syscall completion and before task removal.
-- **Why**: Restarting an entire syscall can repeat events or lose final writes.
-- **Tradeoffs**: Handlers distinguish record-local from dispatcher retries.
-- **Watch out**: Close outstanding opens when exec fails.
-- **Source**: 93a9b204, 4309ef58, b421eac0
+- **What**: `PR_SET_MDWE` validates the flag mask and rejects changes to an enabled policy with `EPERM`, `PR_GET_MDWE` reads that policy, and `PR_GET_AUXV` copies a bounded prefix and returns the full vector length in bytes.
+- **Why**: A process needs to prevent future gains in execute permission and to size an auxiliary-vector buffer with a zero-length query that accepts any pointer.
+- **Tradeoffs**: The reported length counts the bytes in `mm.auxv` and omits Linux's trailing vector padding.
+- **Watch out**: Keep arm64 shadow-stack status options 74–76 on the explicit `EINVAL` path so probes leave stub telemetry clear.
+- **Source**: d72bdef7
 
-### D68: Descriptor limits follow the acting thread group
+### D83: Scheduling queries preserve guest I/O hints and report the disabled SCHED_EXT range
 
-- **What**: Read NOFILE from the group and use Cx for bounded installation and reservation.
-- **Why**: Threads sharing an fd table may belong to groups with different limits.
-- **Tradeoffs**: Callers must identify the acting or target group.
-- **Watch out**: Reservations count toward both process and system bounds.
-- **Source**: 576501d3, 661d5f01
+- **What**: Keep all ten I/O priority hint bits in guest state, validate the three-bit level (zero for class `NONE`), and report minimum and maximum priority zero for `SCHED_EXT`.
+- **Why**: Guests can query Linux 6.12 scheduling values even on Android hosts that predate I/O hints and have no usable `SCHED_EXT` policy.
+- **Tradeoffs**: Host I/O priority receives only the mapped class and level, so guest hints have no host scheduling effect.
+- **Watch out**: Both `sched_setscheduler` and `sched_setattr` must return `EINVAL` when the caller selects the disabled policy.
+- **Source**: 3dbd72b8
 
-### D69: Child handoff and wait consumption preserve one reportable event
+### D84: Memory merge is per address space and an empty VMA name is observable
 
-- **What**: Use exit signal, disposition and tracer relationship at reparenting and retain event data across retryable wait copies.
-- **Why**: An adopting tracer can also become the real parent.
-- **Tradeoffs**: An error after consumption returns EFAULT.
-- **Watch out**: Avoid either dropping the only waitable exit or reporting it twice.
-- **Source**: 25b0f2a0, 11816722
+- **What**: `PR_SET_MEMORY_MERGE` and `PR_GET_MEMORY_MERGE` write and read the per-mm flag, and `PR_SET_VMA_ANON_NAME` validates the name before checking range alignment and overflow.
+- **Why**: Linux distinguishes a null pointer that clears the name from a pointer to an empty string that installs an empty name.
+- **Tradeoffs**: A high, unmapped range that passes the arithmetic checks reaches the VMA lookup and returns `ENOMEM`.
+- **Watch out**: An unreadable name must yield `EFAULT` even when the address is misaligned.
+- **Source**: 3dbd72b8, 44857822
 
-### D70: Clone and procfs preserve per-task no_new_privs
+### D85: Credential identity is shared at thread creation and renewed on fork, exec and replacement
 
-- **What**: Inherit the task's sticky flag at clone and retain the exited leader's value for procfs.
-- **Why**: Group-wide state can misrepresent a sibling.
-- **Tradeoffs**: The dead-leader record needs one more field.
-- **Watch out**: Use the live task's value when available.
-- **Source**: 71790fde
+- **What**: `CLONE_THREAD` inherits the caller's credential identity, while a non-thread clone, exec and `Cx::set_cred` each mint a fresh identity.
+- **Why**: File-opener checks distinguish credentials that share an identity from independently created credentials with equal values.
+- **Tradeoffs**: Creating a process or committing credentials requires a fresh identity even when all credential values stay the same.
+- **Watch out**: At exec, copy the same newly minted identity into both the leader's task credentials and the group credentials (D48).
+- **Source**: 44857822
 
-### D71: Dead IPC namespaces trigger deferred collection
+### D86: New-leader thread groups publish in `task::start` before cgroup observation
 
-- **What**: Share a kernel death flag with IPC namespaces and sweep at syscall completion until it stays clear.
-- **Why**: Dropping a namespace during collection can expose another dead one.
-- **Tradeoffs**: Most checkpoints need only a flag read.
-- **Watch out**: Resources retained by a namespace fd must survive process exit.
-- **Source**: 124c9c21
+- **What**: `task::start` inserts a new leader's `ThreadGroup` into `Kernel::groups` after host-thread spawn succeeds and before releasing the mutable group borrow and calling `cgroup::task_changed`, removing duplicate post-start inserts in `do_clone` and `Machine::spawn_process`.
+- **Why**: Calling `cgroup::task_changed` before `Kernel::groups` contained the new leader caused watched empty cgroups to miss their initial `populated 0 -> 1` notification.
+- **Tradeoffs**: `task::start` now owns leader group-table publication alongside `k.tasks` insertion, so direct test callers must not pre-insert or rely on skipping `Kernel::groups`.
+- **Watch out**: Keep the BKL held across `task::start` until post-start initialization (such as parent child-list registration) completes so no half-initialized group becomes visible.
+- **Source**: 380ff224
 
-### D72: Guest software-step completion clears its exclusive reservation
+### D87: BKL-free anonymous pipe dispatch uses per-`FdTable` epochs and `FastPipeSync`
 
-- **What**: Clear the reservation in the task loop when a step produces the architectural exception.
-- **Why**: The raw CPU stepping API also serves callers without exception-return semantics.
-- **Tradeoffs**: The check sits outside the low-level step primitive.
-- **Watch out**: Keep direct CPU stepping behavior intact.
-- **Source**: d1fc9715
+- **What**: `Fast` caches `Weak<FastPipe>` slots for descriptors below 1024 validated by a per-`FdTable` `pipe_epoch`, coordinates with the BKL through a cache-line-isolated `FastPipeSync` gate on `Shared`, and refreshes `pipe_watch_mask()` in `Bkl::drop`.
+- **Why**: Ready anonymous pipe reads and writes needed a race-free BKL-free fast path without disturbing `Hold::held` cache-line isolation or adding global-epoch churn to non-pipe opens and closes.
+- **Tradeoffs**: `Fast` holds an `Arc<AtomicU64>` plus a sparse `Vec<Option<FastPipeFd>>` (empty when no pipes are open), and `Bkl::drop` computes `pipe_watch_mask()`.
+- **Watch out**: Any new `FdTable` mutation bypassing `replace_slot`, `close`, `close_on_exec`, or `close_range` must bump `pipe_epoch`, and any new pipe watcher registry on `Kernel` must be included in `Kernel::pipe_watch_mask()`.
+- **Source**: 24b01bad
 
-### D73: RT scheduling syscalls enforce the target thread group's `RLIMIT_RTPRIO`
+### D88: Loaded DBT disk-cache images hand off to `finish_load` after dropping the BKL
 
-- **What**: `set_policy` enforces the target thread group's soft `RLIMIT_RTPRIO` (requiring `rlim > 0` for RT policy changes and `priority <= rlim` to raise priority while allowing lowering, via a shared target-group `rlimit` closure), keeps `SCHED_DEADLINE` gated by `CAP_SYS_NICE`, keeps the `SCHED_IDLE` exit `RLIMIT_NICE` check unconditional for all transitions, and keeps RT policies recorded-only on host threads (D10).
-- **Why**: Unconditionally requiring `CAP_SYS_NICE` for `SCHED_FIFO` and `SCHED_RR` rejected valid unprivileged RT priority changes permitted by `RLIMIT_RTPRIO` under Linux 6.1's `__sched_setscheduler`.
-- **Tradeoffs**: Unprivileged threads granted RT policies still run at normal host priority to protect Android UI threads, and unprivileged `SCHED_IDLE` tasks cannot jump to RT policies without `RLIMIT_NICE` allowing their nice value.
-- **Watch out**: Preserve atomic validation before committing `t.sched` (D61) and always consult the target thread group's limits rather than the caller's.
-- **Source**: 0ddd8d50, ee941aed
+- **What**: `task::load_disk` borrows `&mut images` under the BKL for the prewarm loop and transfers ownership to `pending.cache.finish_load(images)` immediately after dropping the BKL guard.
+- **Why**: Multi-MB `DbtCacheImage` buffers were previously dropped while holding the BKL, and lazy-LRU `mtime` refreshes must run off-BKL without exposing cache file handles to `task.rs`.
+- **Tradeoffs**: Loaded `DbtCacheImage` buffers remain allocated across the brief BKL prewarm loop before being freed right after unlock.
+- **Watch out**: No early return inside `load_disk`'s BKL block may skip `finish_load` or drop large image buffers under lock.
+- **Source**: dd20574e
+
+### D89: `bkl_holder()` is compiled unconditionally across all build profiles
+
+- **What**: `kernel::bkl_holder()` is exposed without `debug_assertions` or `borrow-check` feature gates so crate-internal callers such as `FastPipe` can read the thread-local BKL holder ID in release builds.
+- **Why**: `FastPipe` in `pipe.rs` called `bkl_holder()` unconditionally to bind anonymous pipes to their owning kernel, causing `--release` builds without `borrow-check` to fail to compile.
+- **Tradeoffs**: Promotes `bkl_holder()` from a checking-build helper to a general crate-internal TLS read, though `HELD` was already maintained unconditionally.
+- **Watch out**: Callers relying on `bkl_holder()` for kernel ownership checks must invoke `Pipe::new` while holding the owning kernel's BKL so `HELD` is non-zero.
+- **Source**: 16281f69
+
+### D90: `Machine::set_routes` invalidates cached host interfaces immediately
+
+- **What**: `Machine::set_routes` calls `netdev::invalidate_host_interfaces()` alongside updating `host_routes`.
+- **Why**: Android network transitions notify the kernel through `Machine::set_routes` and should refresh cached host interfaces immediately instead of waiting for the 100 ms cache TTL.
+- **Tradeoffs**: The next interface query after every route update pays one fresh `getifaddrs` call.
+- **Watch out**: Keep cache invalidation acquiring only the leaf `HOST_INTERFACES` mutex before locking the BKL so lock ordering stays acyclic.
+- **Source**: b0e174f1
+
+### D91: `Fast::paths` runs for all initial-user-namespace credentials while `faccessat` stays gated on `searches_all`
+
+- **What**: Gate `Fast::new`'s `Paths` snapshot on `cred.in_init_user_ns()` (added on `Cred`), pass `self.eaccess_cred` into `Cached::{stat,readlink}`, and keep `Paths::faccessat` falling back to the BKL whenever the chosen `CachedCred` lacks `searches_all()`.
+- **Why**: Gating `Fast::paths` on `cred.searches_all()` forced every non-root `newfstatat`, `statx`, and `readlinkat` onto the BKL, slowing cold traversals under non-root accounts by ~30%.
+- **Tradeoffs**: Processes in child user namespaces and non-root `faccessat`/`faccessat2` calls still fall back to the BKL.
+- **Watch out**: Every future credential or user-namespace mutation affecting `in_init_user_ns()`, `fsuid`, or capabilities must call `fast_changed` so `Fast::refresh` rebuilds `Paths`.
+- **Source**: 52f254c5
+
+### D92: Lock-free console reads and BKL-free foreground TTY writes coordinate through `Shared` and `FastPipeGate`
+
+- **What**: Store `consoles_out` (`RwLock<BTreeMap<u32, Arc<TtyOutput>>>`), `console_meta_epoch`, and `shutting_down` on `Shared` so `Machine::read_console*` drains via `TtyOutput::read_blocking` (taking the BKL only on epoch mismatch or `guest_waiting`), and extend `Fast` with `ttys` and cached `pgid` under `FastPipeGate` + `FdTable::pipe_epoch` for BKL-free foreground slave `write`/`writev` (staging up to 8 iovecs / 4096 B on stack) while bumping `console_meta_changed()`/`fast_changed()` on lifecycle and termios mutations.
+- **Why**: Host console reads previously acquired the BKL on every drain via `Machine::wait_deadline`, and ordinary foreground guest TTY writes always serialized on the BKL.
+- **Tradeoffs**: `Fast::tty_writev` stages up to 4096 B on stack before entering `FastPipeGate` so user faults never happen inside the gate, and larger or special writes fall back to the BKL.
+- **Watch out**: Missing a `console_meta_changed()` or `fast_changed()` call on a future process-group, session, exec, or comm mutation will serve stale `ConsoleRead` metadata or stale cached `pgid` until the next invalidation.
+- **Source**: 3fb3c170
+
+### D93: Lock-free console reads isolate panics via `Machine::on_console_unlocked` and test hooks wake parked consoles
+
+- **What**: Wrap `Machine::read_console` and `Machine::read_console_run_state` in `Machine::on_console_unlocked` (catching panics without the BKL and acquiring it only on unwind to close the console, removing the duplicate inner `on_console` from `refresh_console_meta`), and add debug/`test-hooks`-only `Kernel::wake_all_consoles` cloning `consoles_out` values before waking them.
+- **Why**: Moving `Machine::read_console*` off the BKL dropped `bug::host_call` containment and console hangup-on-panic isolation, and `Kernel` had no non-closing way to wake parked console readers for test hooks.
+- **Tradeoffs**: Introduces a second console containment helper (`on_console_unlocked`) alongside the BKL-held `on_console`.
+- **Watch out**: Any future lock-free `Machine` console method must wrap itself in `on_console_unlocked` to preserve console hangup-on-panic isolation.
+- **Source**: 9e8077b7
 
 ## Superseded
 
@@ -208,3 +266,8 @@
 - ~~Spawning a separate `bkl-watchdog-log` thread per ended stall under D38 in d20fd3c~~ → replaced by **D38** in 1e6c63a9 (2026-11-21).
 - ~~D14 ownership of bug containment and the BKL watchdog (dd6c288, d2b1dc3, 8a17e4a9)~~ → replaced by **D14** and kernel/bug **D1** in e4d7bbe5 (2026-11-22).
 - ~~`sched_setattr` applies policy before validating nice (D27's caveat, 70c1bc6, dcacfb6)~~ → replaced by **D61** in 849bf98a (2026-11-23, no SUPERSEDES declared).
+- ~~Keeping `getppid` on the BKL path because reparenting did not bump `fast_epoch` (a1fe8a19)~~ → replaced by **D75** in de152464 (2026-11-27, no SUPERSEDES declared).
+- ~~Recording `TaskSync::KernelEntry` on non-sleeping fast-path syscalls (D55 in part, f1212d8)~~ → narrowed by **D76** in da5ba1ef (2026-11-27, no SUPERSEDES declared).
+- ~~Keeping `Hold::held` and `HoldInfo` on one 64-byte cache line (D38 in part, 64a6107) and entering `bug::catch` unconditionally on every `Bkl::drop` (D63 in part, 15347732)~~ → refined by **D77** in de152464 (2026-11-27, no SUPERSEDES declared).
+- ~~Clearing an anonymous VMA name on an empty string and checking its address range before reading the name (3dbd72b8)~~ → replaced by **D84** in 44857822 (2026-12-02)
+- ~~BKL-guarded `Machine::wait_deadline` console read path (D78 in part, 2f321b12)~~ → replaced by **D92** in 3fb3c170 (2026-12-05)

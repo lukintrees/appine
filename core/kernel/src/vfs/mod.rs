@@ -16,6 +16,7 @@
 pub(crate) mod acl;
 pub mod browse;
 pub mod dev;
+pub mod export;
 pub mod fuse;
 pub mod import;
 pub mod overlay;
@@ -121,11 +122,13 @@ const VFS_OVERLAY_SWEEP: u32 = 1 << 4;
 const VFS_MOUNT_OR_TMPFS_SWEEP: u32 =
     VFS_UNLINKED_TMPFS | VFS_MEMFD_SIZES | VFS_COLLECT_PENDING | VFS_DEAD_MNT_NS;
 
-/// A mount namespace (Linux's `struct mnt_namespace`): only an id; each mount records which
+/// A mount namespace (Linux's `struct mnt_namespace`). Each mount records which
 /// namespace it belongs to ([`Mount::ns`]). A process's `FsContext` holds it; after the last
 /// reference goes, the next cleanup ([`Vfs::collect`]) detaches all its mounts.
 #[derive(Debug)]
 pub(crate) struct MntNs {
+    /// The namespace sequence number returned by nsfs and statmount.
+    pub unique_ns_id: u64,
     pub id: u64,
     /// Owner: the user namespace it was created in (mounting needs `CAP_SYS_ADMIN` there,
     /// Linux's `may_mount`).
@@ -146,6 +149,7 @@ impl MntNs {
         owner: std::rc::Rc<crate::cred::UserNs>,
     ) -> std::rc::Rc<MntNs> {
         std::rc::Rc::new(MntNs {
+            unique_ns_id: next_mount_ns_id(),
             id,
             owner,
             anon: false,
@@ -160,6 +164,21 @@ impl Drop for MntNs {
             bits.set(bits.get() | VFS_DEAD_MNT_NS);
         }
     }
+}
+
+fn next_mount_ns_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The internal mount shared by anonymous descriptors has no mount-table entry.
+const ANON_MOUNT_UNIQUE_ID: u64 = MNT_UNIQUE_ID_OFFSET;
+pub(crate) const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;
+
+fn next_mount_unique_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(ANON_MOUNT_UNIQUE_ID + 1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Allocates a new namespace id (Linux's `proc_alloc_inum`, shared by all kinds of namespace).
@@ -344,6 +363,8 @@ pub(crate) mod ms {
     pub const RELATIME: u64 = 1 << 21;
     pub const SYNCHRONOUS: u64 = 0x10;
     pub const MANDLOCK: u64 = 0x40;
+    pub const SILENT: u64 = 1 << 15;
+    pub const POSIXACL: u64 = 1 << 16;
     pub const DIRSYNC: u64 = 0x80;
     pub const LAZYTIME: u64 = 1 << 25;
     /// Those kept on the mount (the ones matching Linux's `MNT_*`).
@@ -351,7 +372,8 @@ pub(crate) mod ms {
         RDONLY | NOSUID | NODEV | NOEXEC | NOSYMFOLLOW | NOATIME | NODIRATIME | RELATIME;
     /// Those kept on the filesystem instance (Linux's `SB_*` of a new superblock); read-only is
     /// both a mount flag and a superblock flag.
-    pub const PER_SB: u64 = RDONLY | SYNCHRONOUS | MANDLOCK | DIRSYNC | LAZYTIME;
+    pub const PER_SB: u64 =
+        RDONLY | SYNCHRONOUS | MANDLOCK | DIRSYNC | LAZYTIME | SILENT | POSIXACL;
     /// The superblock flags a remount without `MS_BIND` sets (Linux's `MS_RMT_MASK`): not
     /// dirsync.
     pub const REMOUNT_SB: u64 = RDONLY | SYNCHRONOUS | MANDLOCK | LAZYTIME;
@@ -381,9 +403,23 @@ pub(crate) const ROOT_DEV: u64 = 0x801;
 /// First dynamic instance device number. All fixed devices except the store are below it.
 const FIRST_ALLOC_DEV: u64 = 0x30;
 
+/// Destination of a newly created filesystem instance.
+pub(crate) enum MountLocation {
+    Point(Node, Option<Dentry>),
+    Anonymous(u64),
+}
+
+impl From<(Node, Option<Dentry>)> for MountLocation {
+    fn from((node, at): (Node, Option<Dentry>)) -> Self {
+        Self::Point(node, at)
+    }
+}
+
 /// A mount (Linux's `struct mount`): `root` in filesystem `fs` appears at `point`.
 #[derive(Debug, Clone)]
 pub(crate) struct Mount {
+    /// Stable across moves and detach, newly allocated for every clone.
+    pub unique_id: u64,
     pub id: MountId,
     /// The mount namespace it belongs to ([`MntNs::id`]).
     pub ns: u64,
@@ -922,6 +958,7 @@ impl Mounts {
             return;
         };
         self.push_attached(Mount {
+            unique_id: next_mount_unique_id(),
             id,
             ns: INIT_MNT_NS,
             fs,
@@ -953,7 +990,7 @@ impl Mounts {
         source: &[u8],
         params: TmpfsParams,
     ) -> Result<Ino, Errno> {
-        let root = store.create_detached_dir(params.perm, params.uid, params.gid)?;
+        let root = store.create_ephemeral_dir(params.perm, params.uid, params.gid)?;
         let dev = self.alloc_dev();
         let fs = (Fs::Tmpfs, Node::Store(id, root), dev);
         self.boot(id, fs, Some(point), flags, source);
@@ -1375,6 +1412,8 @@ pub(crate) struct TmpfsParams {
     pub inodes: u64,
     /// `inode64` (the default) or `inode32`.
     pub inode64: bool,
+    /// `noswap` mount option (initial user namespace `CAP_SYS_ADMIN`, fixed at mount time).
+    pub noswap: bool,
 }
 
 impl TmpfsParams {
@@ -1388,13 +1427,14 @@ impl TmpfsParams {
             blocks: Self::default_limit(),
             inodes: Self::default_limit(),
             inode64: true,
+            noswap: false,
         }
     }
 
     /// Superblock options in mountinfo (like `,size=1024k,mode=755,inode64`, Linux's
     /// `shmem_show_options`): size and inode count are written only when not the defaults, the
-    /// permissions only when not 1777 and owner and group only when not 0, and last comes
-    /// `inode64` or `inode32`.
+    /// permissions only when not 1777 and owner and group only when not 0, followed by
+    /// the inode width and optional `noswap`.
     pub fn options(&self) -> String {
         let default = Self::default_limit();
         let mut s = String::new();
@@ -1414,6 +1454,9 @@ impl TmpfsParams {
             s += &format!(",gid={}", self.gid);
         }
         s += if self.inode64 { ",inode64" } else { ",inode32" };
+        if self.noswap {
+            s += ",noswap";
+        }
         s
     }
 
@@ -1426,7 +1469,7 @@ impl TmpfsParams {
 }
 
 /// A tmpfs instance (Linux's superblock): at mount time a directory not hanging under the root
-/// is created in the store ([`Store::create_detached_dir`]), and when its mounts and bind mounts
+/// is created in the store ([`Store::create_ephemeral_dir`]), and when its mounts and bind mounts
 /// are all gone it is deleted with everything in it. Data is stored in host files as usual and
 /// takes no app memory. Usage is limited by page and inode counts as on Linux
 /// ([`Vfs::tmpfs_usage`]).
@@ -1480,43 +1523,71 @@ impl CachedCred {
         self.has_cap(cap::DAC_OVERRIDE) || self.has_cap(cap::DAC_READ_SEARCH)
     }
 
-    /// DAC check matching [`Cred::permission`] in the initial user namespace (caller already
-    /// verified [`Self::searches_all`]). Returns `None` when an extended ACL or non-owner
-    /// group/other check requires the full BKL path.
-    fn check_dac(self, st: &Stat, amode: u32) -> Option<Result<(), Errno>> {
-        let has_override = self.has_cap(cap::DAC_OVERRIDE);
-        let has_read_search = self.has_cap(cap::DAC_READ_SEARCH);
-        if st.kind() == mode::S_IFDIR {
-            if has_override || (amode & MAY_WRITE == 0 && has_read_search) {
-                return Some(Ok(()));
-            }
-            return self.owner_dac(st, amode);
-        }
-        if has_override {
-            if amode & MAY_EXEC != 0 && st.mode & 0o111 == 0 {
-                return if st.access_acl.is_some() {
-                    None
-                } else {
-                    Some(Err(Errno::EACCES))
-                };
-            }
+    /// Directory search check (`MAY_EXEC`) matching [`Cred::permission`] in the initial user
+    /// namespace. Returns `None` when an extended POSIX ACL or group-dependent mode (`0o010` xor
+    /// `0o001`) requires the full BKL path.
+    #[inline]
+    fn can_search(self, st: &Stat) -> Option<Result<(), Errno>> {
+        if self.searches_all() {
             return Some(Ok(()));
         }
-        if amode == MAY_READ {
-            return Some(Ok(()));
+        if self.fsuid == st.uid {
+            return if st.mode & 0o100 != 0 {
+                Some(Ok(()))
+            } else {
+                Some(Err(Errno::EACCES))
+            };
         }
-        self.owner_dac(st, amode)
-    }
-
-    fn owner_dac(self, st: &Stat, amode: u32) -> Option<Result<(), Errno>> {
-        if self.fsuid != st.uid {
+        if st.access_acl.is_some() {
             return None;
         }
-        if amode & !(st.mode >> 6) & 7 != 0 {
-            Some(Err(Errno::EACCES))
-        } else {
-            Some(Ok(()))
+        match st.mode & 0o011 {
+            0o011 => Some(Ok(())),
+            0 => Some(Err(Errno::EACCES)),
+            _ => None,
         }
+    }
+
+    /// Whether capabilities override a failing or group-dependent DAC check in the initial user
+    /// namespace, matching [`Cred::permission`].
+    #[inline]
+    fn cap_overrides(self, st: &Stat, mask: u32) -> bool {
+        if st.kind() == mode::S_IFDIR {
+            (mask & MAY_WRITE == 0 && self.has_cap(cap::DAC_READ_SEARCH))
+                || self.has_cap(cap::DAC_OVERRIDE)
+        } else {
+            (mask == MAY_READ && self.has_cap(cap::DAC_READ_SEARCH))
+                || ((mask & MAY_EXEC == 0 || st.mode & 0o111 != 0)
+                    && self.has_cap(cap::DAC_OVERRIDE))
+        }
+    }
+
+    /// DAC check matching [`Cred::permission`] in the initial user namespace. Returns `None` when
+    /// a non-owner extended POSIX ACL, an extended-ACL non-exec `X_OK` check under
+    /// `CAP_DAC_OVERRIDE`, or a group-dependent mode requires the full BKL path.
+    fn check_dac(self, st: &Stat, amode: u32) -> Option<Result<(), Errno>> {
+        let mask = amode & 7;
+        if mask & MAY_EXEC != 0
+            && st.kind() != mode::S_IFDIR
+            && st.mode & 0o111 == 0
+            && st.access_acl.is_some()
+            && self.has_cap(cap::DAC_OVERRIDE)
+        {
+            return None;
+        }
+        let allowed = if self.fsuid == st.uid {
+            Some(mask & !(st.mode >> 6) & 7 == 0)
+        } else if st.access_acl.is_some() {
+            None
+        } else {
+            let group_ok = mask & !(st.mode >> 3) & 7 == 0;
+            let other_ok = mask & !st.mode & 7 == 0;
+            (group_ok == other_ok).then_some(other_ok)
+        };
+        if allowed == Some(true) || self.cap_overrides(st, mask) {
+            return Some(Ok(()));
+        }
+        allowed.map(|_| Err(Errno::EACCES))
     }
 }
 
@@ -1537,19 +1608,20 @@ pub(crate) struct Cached {
 
 impl Cached {
     /// Resolves a path and gets its metadata using only the metadata cache: equivalent to
-    /// [`Vfs::resolve`] with credentials that have `CAP_DAC_READ_SEARCH` (no search permission
-    /// check) plus [`Store::stat`]. `root` and `cwd` are store directories. Returns None when the
-    /// path enters a synthetic filesystem or something needed is not in the cache; the caller
-    /// then resolves normally holding the BKL (filling the cache along the way).
+    /// [`Vfs::resolve`] in the initial user namespace plus [`Store::stat`]. `root` and `cwd` are
+    /// store directories. Returns None when the path enters a synthetic filesystem, requires a
+    /// group/ACL directory search check, or something needed is not in the cache; the caller then
+    /// resolves normally holding the BKL (filling the cache along the way).
     pub(crate) fn stat(
         &self,
         root: Ino,
         cwd: Ino,
         path: &[u8],
         follow: bool,
+        cred: CachedCred,
     ) -> Option<Result<Stat, Errno>> {
         let r = self.meta.reader()?;
-        match self.walk(&r, root, cwd, path, follow)? {
+        match self.walk(&r, root, cwd, path, follow, cred)? {
             // The no-BKL statx encoder takes only the basic stat bytes. Let the syscall
             // carry the inode flags through resolution when any statx attribute is set.
             Ok(ino) => {
@@ -1564,14 +1636,15 @@ impl Cached {
 
     /// Resolves `path` without following a trailing symlink and copies up to `buf.len()` bytes of
     /// its target into `buf` (truncated as `readlinkat(2)` does), returning the bytes copied.
-    /// Returns `None` on a cache miss, mount crossing, or empty path so the caller falls back to
-    /// the BKL path.
+    /// Returns `None` on a cache miss, mount crossing, group/ACL directory search check, or empty
+    /// path so the caller falls back to the BKL path.
     pub(crate) fn readlink(
         &self,
         root: Ino,
         cwd: Ino,
         path: &[u8],
         buf: &mut [u8],
+        cred: CachedCred,
     ) -> Option<Result<usize, Errno>> {
         if buf.is_empty() {
             return Some(Err(Errno::EINVAL));
@@ -1581,7 +1654,7 @@ impl Cached {
             return None;
         }
         let r = self.meta.reader()?;
-        let ino = match self.walk(&r, root, cwd, path, false)? {
+        let ino = match self.walk(&r, root, cwd, path, false, cred)? {
             Ok(ino) => ino,
             Err(e) => return Some(Err(e)),
         };
@@ -1596,8 +1669,8 @@ impl Cached {
 
     /// Resolves `path` and checks `amode` (`F_OK`/`R_OK`/`W_OK`/`X_OK`) using only the metadata
     /// cache, for initial-user-namespace credentials `cred`. Returns `None` on a cache miss, mount
-    /// crossing, empty path, credentials lacking `CAP_DAC_OVERRIDE`/`CAP_DAC_READ_SEARCH`, or an
-    /// ACL/group check that needs the full BKL path.
+    /// crossing, empty path, or a non-owner ACL/group-dependent check that needs the full BKL
+    /// path.
     pub(crate) fn access(
         &self,
         root: Ino,
@@ -1614,11 +1687,8 @@ impl Cached {
         if path.is_empty() {
             return None;
         }
-        if !cred.searches_all() {
-            return None;
-        }
         let r = self.meta.reader()?;
-        let ino = match self.walk(&r, root, cwd, path, follow)? {
+        let ino = match self.walk(&r, root, cwd, path, follow, cred)? {
             Ok(ino) => ino,
             Err(e) => return Some(Err(e)),
         };
@@ -1653,6 +1723,7 @@ impl Cached {
         cwd: Ino,
         path: &[u8],
         follow: bool,
+        cred: CachedCred,
     ) -> Option<Result<Ino, Errno>> {
         if path.is_empty() {
             return Some(Err(Errno::ENOENT));
@@ -1665,8 +1736,8 @@ impl Cached {
         let mut links = 0;
         while let Some(comp) = pending.pop() {
             if comp.is_empty() {
-                if r.kind(dir)? != mode::S_IFDIR {
-                    return Some(Err(Errno::ENOTDIR));
+                if let Err(e) = Self::search_dir(r, dir, cred)? {
+                    return Some(Err(e));
                 }
                 continue;
             }
@@ -1675,8 +1746,8 @@ impl Cached {
             if comp.len() > NAME_MAX {
                 return Some(Err(Errno::ENAMETOOLONG));
             }
-            if r.kind(dir)? != mode::S_IFDIR {
-                return Some(Err(Errno::ENOTDIR));
+            if let Err(e) = Self::search_dir(r, dir, cred)? {
+                return Some(Err(e));
             }
             if comp == b"." {
                 continue;
@@ -1723,6 +1794,15 @@ impl Cached {
             dir = node;
         }
         Some(Ok(dir))
+    }
+
+    #[inline]
+    fn search_dir(r: &store::Reader<'_>, dir: Ino, cred: CachedCred) -> Option<Result<(), Errno>> {
+        let st = r.attrs(dir)?;
+        if st.kind() != mode::S_IFDIR {
+            return Some(Err(Errno::ENOTDIR));
+        }
+        cred.can_search(st)
     }
 }
 
@@ -1827,16 +1907,11 @@ impl Vfs {
 
     pub(crate) fn open_with_gpu(dir: &Path, gpu: bool) -> Result<Vfs, Errno> {
         let store = Store::open(dir, &[b"dev/shm", b"run"])?;
-        if let Err(e) = dev::ensure_dev_nodes(&store) {
-            crate::debug::log(format_args!("cannot create the device nodes: {e}"));
-        }
-        if let Err(e) = ensure_resolv_conf(&store) {
-            crate::debug::log(format_args!("cannot create /etc/resolv.conf: {e}"));
-        }
         // The same as Linux distributions' default mount options
         let flags = ms::NOSUID | ms::NODEV | ms::NOEXEC | ms::RELATIME;
         let mut mounts = Mounts {
             list: vec![Mount {
+                unique_id: next_mount_unique_id(),
                 id: ROOT_MOUNT,
                 ns: INIT_MNT_NS,
                 fs: Fs::Store,
@@ -1867,28 +1942,17 @@ impl Vfs {
             devpts: Default::default(),
             sb_flags: Default::default(),
         };
-        // The directory named `name` under directory `dir` in mount `mnt`
-        let subdir = |dir: Option<&Node>, name: &[u8]| -> Option<Node> {
-            let &Node::Store(mnt, dir) = dir? else {
-                return None;
-            };
-            let ino = store.lookup(dir, name).ok().flatten()?;
-            store
-                .stat(ino)
-                .is_ok_and(|st| st.is_dir())
-                .then_some(Node::Store(mnt, ino))
-        };
-        let root = Some(Node::ROOT);
+        let [proc_point, dev_point, sys_point, run_point] = boot_mount_points(&store)?;
         let pseudo = |id: MountId, fs: Fs| (fs, fs.root().in_mount(id), fs.dev());
         mounts.boot(
             PROC_MOUNT,
             pseudo(PROC_MOUNT, Fs::Proc),
-            subdir(root.as_ref(), b"proc"),
+            proc_point,
             flags,
             b"proc",
         );
         // /dev: falls back to the store directory when the tmpfs cannot be created
-        let dev = subdir(root.as_ref(), b"dev").map(|point| {
+        let dev = dev_point.map(|point| {
             let r = mounts.boot_tmpfs(
                 &store,
                 DEV_MOUNT,
@@ -1914,14 +1978,15 @@ impl Vfs {
                 return Err(Errno::ENODEV);
             }
         }
+        let dev_subdir = |name: &[u8]| dev.as_ref().and_then(|dir| boot_subdir(&store, dir, name));
         mounts.boot(
             PTS_MOUNT,
             pseudo(PTS_MOUNT, Fs::Pts),
-            subdir(dev.as_ref(), b"pts"),
+            dev_subdir(b"pts"),
             flags & !ms::NODEV,
             b"devpts",
         );
-        if let Some(point) = subdir(dev.as_ref(), b"shm") {
+        if let Some(point) = dev_subdir(b"shm") {
             let params = TmpfsParams::boot(0o1777);
             let flags = ms::NOSUID | ms::NODEV | ms::RELATIME;
             if let Err(e) = mounts.boot_tmpfs(&store, SHM_MOUNT, point, flags, b"shm", params) {
@@ -1931,14 +1996,14 @@ impl Vfs {
         mounts.boot(
             MQUEUE_MOUNT,
             pseudo(MQUEUE_MOUNT, Fs::Mqueue),
-            subdir(dev.as_ref(), b"mqueue"),
+            dev_subdir(b"mqueue"),
             flags,
             b"mqueue",
         );
         mounts.boot(
             SYS_MOUNT,
             pseudo(SYS_MOUNT, Fs::Sys),
-            subdir(root.as_ref(), b"sys"),
+            sys_point,
             flags,
             b"sysfs",
         );
@@ -1954,7 +2019,7 @@ impl Vfs {
             );
         }
         // /run: as systemd and OpenRC mount it, 20% of physical memory and 800k inodes
-        if let Some(point) = subdir(root.as_ref(), b"run") {
+        if let Some(point) = run_point {
             let params = TmpfsParams {
                 blocks: appine_hal::memory_info().0 / 5 / TMPFS_PAGE,
                 inodes: 800 << 10,
@@ -2038,8 +2103,14 @@ impl Vfs {
     /// Opens the regular file `ino` in the store as a file to execute
     /// ([`crate::loader::ExeCache`]).
     pub(crate) fn executable(&self, ino: Ino) -> Result<crate::loader::Executable, Errno> {
-        self.executables
-            .open(ino, || self.store.open_object(ino, false))
+        let exe = self
+            .executables
+            .open(ino, || self.store.open_object(ino, false))?;
+        Ok(if self.store.is_ephemeral(ino) {
+            exe.ephemeral()
+        } else {
+            exe
+        })
     }
 
     /// Inode `ino`'s data moved to another object: the recorded program file of it goes.
@@ -2080,7 +2151,7 @@ impl Vfs {
     ) -> Result<Node, Errno> {
         self.store
             .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, 0, true, false))
-            .map(|(node, _)| node)
+            .map(|(node, _, _)| node)
     }
 
     /// [`resolve`](Self::resolve), also returning the directory and name where the result was
@@ -2112,7 +2183,7 @@ impl Vfs {
     ) -> Result<Node, Errno> {
         self.store
             .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, 0, false, false))
-            .map(|(node, _)| node)
+            .map(|(node, _, _)| node)
     }
 
     /// [`walk`](Self::walk) with openat2's restrictions ([`resolve`]). With a scope (`BENEATH`,
@@ -2128,6 +2199,24 @@ impl Vfs {
         follow: bool,
         flags: u64,
     ) -> Result<(Node, Option<WalkDentry>), Errno> {
+        self.walk_resolve_open(ps, cred, root, cwd, path, follow, flags)
+            .map(|(node, found, _)| (node, found))
+    }
+
+    /// [`walk_resolve`](Self::walk_resolve), also reporting whether zero symlinks or magic links
+    /// were followed during resolution (`links == 0`) so `display_path` can skip climbing back to
+    /// root for clean canonical absolute paths.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn walk_resolve_open(
+        &self,
+        ps: &dyn Pseudo,
+        cred: &Cred,
+        root: &Node,
+        cwd: &Node,
+        path: &[u8],
+        follow: bool,
+        flags: u64,
+    ) -> Result<(Node, Option<WalkDentry>, bool), Errno> {
         self.store
             .snapshot(|_| self.walk_in(ps, cred, root, cwd, path, follow, flags, true, true))
     }
@@ -2144,7 +2233,7 @@ impl Vfs {
         flags: u64,
         touch: bool,
         want_found: bool,
-    ) -> Result<(Node, Option<WalkDentry>), Errno> {
+    ) -> Result<(Node, Option<WalkDentry>, bool), Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -2171,10 +2260,7 @@ impl Vfs {
         let mut links = 0;
         while let Some(step) = pending.pop() {
             let Some(comp) = pending.slice(step) else {
-                if !self.is_dir(ps, &dir)? {
-                    return Err(Errno::ENOTDIR);
-                }
-                self.may_search(ps, cred, &dir)?;
+                self.check_dir_search(ps, cred, &dir)?;
                 continue;
             };
             let last = pending.is_empty();
@@ -2184,10 +2270,7 @@ impl Vfs {
             }
             // The node before every component (including . and ..) must be a directory: file/.
             // and file/ are ENOTDIR
-            if !self.is_dir(ps, &dir)? {
-                return Err(Errno::ENOTDIR);
-            }
-            self.may_search(ps, cred, &dir)?;
+            self.check_dir_search(ps, cred, &dir)?;
             if comp == b"." {
                 continue;
             }
@@ -2302,7 +2385,42 @@ impl Vfs {
             }
         }
         let found = found.map(|f| f.into_dentry(&pending));
-        Ok((dir, found))
+        Ok((dir, found, links == 0))
+    }
+
+    /// Fused directory-type (`ENOTDIR`) and search-permission (`EACCES`) check for `walk_in`:
+    /// `Node::Store` and `Node::Overlay` borrow the cached database row once without cloning
+    /// [`Stat`] or its ACLs.
+    fn check_dir_search(&self, ps: &dyn Pseudo, cred: &Cred, dir: &Node) -> Result<(), Errno> {
+        match dir {
+            Node::Store(_, ino) => self.store.with_stat(*ino, |st| {
+                if !st.is_dir() {
+                    return Err(Errno::ENOTDIR);
+                }
+                if !cred.searches_all() {
+                    cred.permission(st, MAY_EXEC)?;
+                }
+                Ok(())
+            })?,
+            Node::Overlay(_, o) => {
+                let real = self.overlays.borrow().node(*o).real();
+                self.store.with_stat(real, |st| {
+                    if !st.is_dir() {
+                        return Err(Errno::ENOTDIR);
+                    }
+                    if !cred.searches_all() {
+                        cred.permission(st, MAY_EXEC)?;
+                    }
+                    Ok(())
+                })?
+            }
+            _ => {
+                if !self.is_dir(ps, dir)? {
+                    return Err(Errno::ENOTDIR);
+                }
+                self.may_search(ps, cred, dir)
+            }
+        }
     }
 
     /// Checks whether `cred` may look up names in `dir`. For synthetic directories,
@@ -2441,6 +2559,21 @@ impl Vfs {
         path: &'p [u8],
         flags: u64,
     ) -> Result<(Node, &'p [u8]), Errno> {
+        self.resolve_parent_open(ps, cred, root, cwd, path, flags)
+            .map(|(dir, name, _)| (dir, name))
+    }
+
+    /// [`resolve_parent_with`](Self::resolve_parent_with), also reporting whether zero symlinks or
+    /// magic links were followed while resolving the parent directory.
+    pub(crate) fn resolve_parent_open<'p>(
+        &self,
+        ps: &dyn Pseudo,
+        cred: &Cred,
+        root: &Node,
+        cwd: &Node,
+        path: &'p [u8],
+        flags: u64,
+    ) -> Result<(Node, &'p [u8], bool), Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -2450,28 +2583,26 @@ impl Vfs {
             if flags & resolve::BENEATH != 0 {
                 return Err(Errno::EXDEV);
             }
-            return Ok((root.clone(), b"."));
+            return Ok((root.clone(), b".", true));
         }
-        let (dir, name) = match trimmed.iter().rposition(|&b| b == b'/') {
-            Some(i) => (
-                self.store
-                    .snapshot(|_| {
-                        self.walk_in(
-                            ps,
-                            cred,
-                            root,
-                            cwd,
-                            &trimmed[..=i],
-                            true,
-                            flags,
-                            true,
-                            false,
-                        )
-                    })?
-                    .0,
-                &trimmed[i + 1..],
-            ),
-            None => (cwd.clone(), trimmed),
+        let (dir, name, no_links) = match trimmed.iter().rposition(|&b| b == b'/') {
+            Some(i) => {
+                let (dir, _, no_links) = self.store.snapshot(|_| {
+                    self.walk_in(
+                        ps,
+                        cred,
+                        root,
+                        cwd,
+                        &trimmed[..=i],
+                        true,
+                        flags,
+                        true,
+                        false,
+                    )
+                })?;
+                (dir, &trimmed[i + 1..], no_links)
+            }
+            None => (cwd.clone(), trimmed, true),
         };
         if name.len() > NAME_MAX {
             return Err(Errno::ENAMETOOLONG);
@@ -2479,7 +2610,7 @@ impl Vfs {
         if !self.is_dir(ps, &dir)? {
             return Err(Errno::ENOTDIR);
         }
-        Ok((dir, name))
+        Ok((dir, name, no_links))
     }
 
     /// The absolute path of the file a path points at, with all symlinks resolved
@@ -2511,8 +2642,9 @@ impl Vfs {
         match found {
             Some((dir, name)) => {
                 let mounts = self.mounts.borrow();
-                let (mut p, _, deleted) =
-                    self.reach_in(ps, root, dir, |id| mounts.get(id), true)?;
+                let (mut p, _, deleted) = self
+                    .store
+                    .snapshot(|_| self.reach_in(ps, root, dir, |id| mounts.get(id), true))?;
                 if p != b"/" {
                     p.push(b'/');
                 }
@@ -2540,7 +2672,9 @@ impl Vfs {
         dir: &Node,
     ) -> Result<Vec<u8>, Errno> {
         let mounts = self.mounts.borrow();
-        let (mut path, _, deleted) = self.reach_in(ps, root, dir, |id| mounts.get(id), true)?;
+        let (mut path, _, deleted) = self
+            .store
+            .snapshot(|_| self.reach_in(ps, root, dir, |id| mounts.get(id), true))?;
         if deleted {
             path.extend_from_slice(b" (deleted)");
         }
@@ -2557,7 +2691,9 @@ impl Vfs {
         dir: &Node,
     ) -> Result<(Vec<u8>, bool), Errno> {
         let mounts = self.mounts.borrow();
-        let (path, reached, _) = self.reach_in(ps, root, dir, |id| mounts.get(id), false)?;
+        let (path, reached, _) = self
+            .store
+            .snapshot(|_| self.reach_in(ps, root, dir, |id| mounts.get(id), false))?;
         Ok((path, reached))
     }
 
@@ -2609,18 +2745,23 @@ impl Vfs {
         ns: u64,
     ) -> Vec<(Mount, Option<Vec<u8>>)> {
         let mounts = self.mounts.borrow();
-        mounts
-            .list
-            .iter()
-            .filter(|m| m.ns == ns)
-            .map(|m| {
-                let path = match self.reach_in(ps, root, &m.root, |id| mounts.get(id), false) {
-                    Ok((path, true, _)) => Some(path),
-                    _ => None,
-                };
-                (m.clone(), path)
+        self.store
+            .snapshot(|_| {
+                Ok(mounts
+                    .list
+                    .iter()
+                    .filter(|m| m.ns == ns)
+                    .map(|m| {
+                        let path =
+                            match self.reach_in(ps, root, &m.root, |id| mounts.get(id), false) {
+                                Ok((path, true, _)) => Some(path),
+                                _ => None,
+                            };
+                        (m.clone(), path)
+                    })
+                    .collect())
             })
-            .collect()
+            .unwrap_or_default()
     }
 
     /// Whether directory `node` itself has been unlinked (for the `cur == *root` case where the
@@ -2872,14 +3013,27 @@ impl Vfs {
     pub(crate) fn mounted(&self, node: Node) -> Node {
         let mounts = self.mounts.borrow();
         let mut node = node;
-        // Detached mounts have a mount point only while they stay on a detached parent
-        // ([`detach`]), so only nodes of detached mounts find them
-        let on = |node: &Node| {
-            mounts
-                .list
+        // `Mounts::children[parent]` stores direct children (`m.parent() == Some(parent)`) ordered
+        // by `loc_key`: attached children in `list` order followed by detached children in
+        // `detached` order. Scanning attached in reverse then detached in reverse preserves the
+        // exact `list.iter().rev().chain(detached.iter().rev())` precedence while returning in
+        // O(1) for mounts without children.
+        let on = |node: &Node| -> Option<&Mount> {
+            let kids = mounts.children.get(&node.mnt())?;
+            let split = if mounts.detached.is_empty()
+                || matches!(mounts.by_id.get(kids.last()?), Some(MountLoc::Attached(_)))
+            {
+                kids.len()
+            } else {
+                kids.partition_point(|&id| {
+                    matches!(mounts.by_id.get(&id), Some(MountLoc::Attached(_)))
+                })
+            };
+            kids[..split]
                 .iter()
                 .rev()
-                .chain(mounts.detached.iter().rev())
+                .chain(kids[split..].iter().rev())
+                .filter_map(|&id| mounts.get(id))
                 .find(|m| m.point.as_ref() == Some(node))
         };
         for _ in 0..8 {
@@ -3001,6 +3155,16 @@ impl Vfs {
         self.mounts.borrow().list.clone()
     }
 
+    /// A lazily detached mount can still keep a singleton superblock alive.
+    pub(crate) fn has_instance(&self, fs: Fs, dev: u64) -> bool {
+        let mounts = self.mounts.borrow();
+        mounts
+            .list
+            .iter()
+            .chain(&mounts.detached)
+            .any(|m| m.fs == fs && m.dev == dev)
+    }
+
     /// Every node referenced by any mount, attached or detached: mount roots, mount points, and
     /// the recorded parent directories of mounts on or of files (`Mount::at`, `Mount::root_at`).
     pub(crate) fn mount_nodes(&self) -> Vec<Node> {
@@ -3087,6 +3251,7 @@ impl Vfs {
             .find_ns(from)
             .is_some_and(|old| old.owner.id != owner.id);
         let ns = std::rc::Rc::new(MntNs {
+            unique_ns_id: next_mount_ns_id(),
             id: new_ns_id(),
             owner,
             anon: false,
@@ -3134,6 +3299,7 @@ impl Vfs {
                 m.locks
             };
             let copy = Mount {
+                unique_id: next_mount_unique_id(),
                 id: map[&m.id],
                 ns: ns.id,
                 root: tag(&m.root),
@@ -3167,6 +3333,7 @@ impl Vfs {
     /// next cleanup ([`Vfs::collect`]) tears down its mounts.
     pub(crate) fn anon_ns(&self, owner: std::rc::Rc<crate::cred::UserNs>) -> std::rc::Rc<MntNs> {
         let ns = std::rc::Rc::new(MntNs {
+            unique_ns_id: next_mount_ns_id(),
             id: new_ns_id(),
             owner,
             anon: true,
@@ -3193,6 +3360,7 @@ impl Vfs {
         let id = mounts.next;
         mounts.next += 1;
         mounts.push_attached(Mount {
+            unique_id: next_mount_unique_id(),
             id,
             ns,
             root: src.clone().in_mount(id),
@@ -3224,6 +3392,7 @@ impl Vfs {
         let id = mounts.next;
         mounts.next += 1;
         mounts.push_attached(Mount {
+            unique_id: next_mount_unique_id(),
             id,
             ns,
             fs: Fs::Nsfs,
@@ -3308,15 +3477,17 @@ impl Vfs {
     /// The root directory of mount namespace `ns` (the root of the mount tree's root, or the
     /// topmost mount on it when something is mounted there).
     pub(crate) fn ns_root(&self, ns: u64) -> Option<Node> {
-        let root = {
-            let mounts = self.mounts.borrow();
-            let m = mounts
-                .list
-                .iter()
-                .find(|m| m.ns == ns && m.point.is_none())?;
-            m.root.clone()
-        };
-        Some(self.mounted(root))
+        self.ns_root_mount(ns).map(|root| self.mounted(root))
+    }
+
+    /// Root of the namespace tree, including when a bind mount covers it.
+    pub(crate) fn ns_root_mount(&self, ns: u64) -> Option<Node> {
+        self.mounts
+            .borrow()
+            .list
+            .iter()
+            .find(|m| m.ns == ns && m.point.is_none())
+            .map(|m| m.root.clone())
     }
 
     /// The namespace mount `id` belongs to; None for detached ones (Linux's `check_mnt`).
@@ -3327,6 +3498,68 @@ impl Vfs {
     /// The attached mount with id `id`; None for detached ones.
     pub(crate) fn mount(&self, id: MountId) -> Option<Mount> {
         self.mounts.borrow().get_attached(id).cloned()
+    }
+
+    /// The statx identifier also survives lazy unmount while a file pins its mount.
+    pub(crate) fn unique_mount_id(&self, id: MountId) -> Result<u64, Errno> {
+        if id == ANON_MOUNT {
+            return Ok(ANON_MOUNT_UNIQUE_ID);
+        }
+        self.with_mount(id, |m| m.unique_id).ok_or(Errno::ENOENT)
+    }
+
+    /// Linux's is_path_reachable follows mount parents before checking dentry ancestry
+    /// on the root's mount. Intermediate bind roots can have directories renamed out of them.
+    pub(crate) fn mount_reachable(&self, ps: &dyn Pseudo, id: MountId, root: &Node) -> bool {
+        let mounts = self.mounts.borrow();
+        let mut mount = mounts.get_attached(id);
+        while let Some(m) = mount {
+            if m.id == root.mnt() || m.parent() == Some(root.mnt()) {
+                return self.is_under(ps, &m.root, root);
+            }
+            mount = m.parent().and_then(|parent| mounts.get_attached(parent));
+        }
+        false
+    }
+
+    pub(crate) fn find_unique_mount(&self, ns: u64, unique_id: u64) -> Option<Mount> {
+        self.mounts
+            .borrow()
+            .list
+            .iter()
+            .find(|m| m.ns == ns && m.unique_id == unique_id)
+            .cloned()
+    }
+
+    pub(crate) fn find_unique_ns(&self, unique_id: u64) -> Option<std::rc::Rc<MntNs>> {
+        if self.init_ns.unique_ns_id == unique_id {
+            return Some(self.init_ns.clone());
+        }
+        self.namespaces
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+            .find(|ns| !ns.anon && ns.unique_ns_id == unique_id)
+    }
+
+    /// The nearest live, non-anonymous mount namespace in the requested ID direction.
+    pub(crate) fn adjacent_ns(&self, id: u64, next: bool) -> Option<std::rc::Rc<MntNs>> {
+        std::iter::once(self.init_ns())
+            .chain(
+                self.namespaces
+                    .borrow()
+                    .iter()
+                    .filter_map(std::rc::Weak::upgrade),
+            )
+            .filter(|ns| {
+                !ns.anon
+                    && if next {
+                        ns.unique_ns_id > id
+                    } else {
+                        ns.unique_ns_id < id
+                    }
+            })
+            .min_by_key(|ns| ns.unique_ns_id.abs_diff(id))
     }
 
     /// When `node` is the root of an attached mount, that mount's id.
@@ -3914,7 +4147,7 @@ impl Vfs {
         let mut seen = std::collections::HashSet::new();
         let mut dirs = vec![root];
         while let Some(dir) = dirs.pop() {
-            for e in self.store.readdir(dir)? {
+            for e in self.store.readdir(dir)?.iter() {
                 if e.ino == dir {
                     continue;
                 }
@@ -4140,14 +4373,14 @@ impl Vfs {
     /// mount's id.
     pub(crate) fn new_tmpfs(
         &self,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         params: TmpfsParams,
     ) -> Result<MountId, Errno> {
         let root = self
             .store
-            .create_detached_dir(params.perm, params.uid, params.gid)?;
+            .create_ephemeral_dir(params.perm, params.uid, params.gid)?;
         let id = self.add_mount(Fs::Tmpfs, Node::Store(0, root), point, flags, source, None);
         let mut mounts = self.mounts.borrow_mut();
         let dev = mounts.get_attached(id).map_or(0, |m| m.dev);
@@ -4171,7 +4404,7 @@ impl Vfs {
     /// read-only ([`Vfs::sb_readonly`]).
     pub(crate) fn new_overlay(
         &self,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         (layers, mounter, pins): (overlay::Layers, (u32, u32), Vec<u64>),
@@ -4208,7 +4441,7 @@ impl Vfs {
     /// caller.
     pub(crate) fn new_fuse(
         &self,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         conn: impl FnOnce(u64) -> fuse::Conn,
@@ -4225,7 +4458,7 @@ impl Vfs {
     /// connection), at its root.
     pub(crate) fn add_fuse_mount(
         &self,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         dev: u64,
@@ -4337,12 +4570,12 @@ impl Vfs {
         &self,
         fs: Fs,
         root: Node,
-        point: (Node, Option<Dentry>),
+        point: impl Into<MountLocation>,
         flags: u64,
         source: Vec<u8>,
         dev: Option<u64>,
     ) -> MountId {
-        self.add_mount_inner((fs, root), point, flags, source, dev, true)
+        self.add_mount_inner((fs, root), point.into(), flags, source, dev, true)
     }
 
     /// Like [`Vfs::add_mount`], leaving propagation at default and skipping `mounts_changed` for
@@ -4357,13 +4590,13 @@ impl Vfs {
         source: Vec<u8>,
         dev: Option<u64>,
     ) -> MountId {
-        self.add_mount_inner((fs, root), point, flags, source, dev, false)
+        self.add_mount_inner((fs, root), point.into(), flags, source, dev, false)
     }
 
     fn add_mount_inner(
         &self,
         (fs, root): (Fs, Node),
-        (point, at): (Node, Option<Dentry>),
+        location: MountLocation,
         flags: u64,
         source: Vec<u8>,
         dev: Option<u64>,
@@ -4373,12 +4606,16 @@ impl Vfs {
         let id = mounts.next;
         mounts.next += 1;
         let dev = dev.unwrap_or_else(|| mounts.alloc_dev());
-        let at = at.filter(|_| matches!(point, Node::Store(..)));
-        // The new mount belongs to the namespace of the mount its mount point is in, and is
-        // private unless mounted under a shared mount (no children exist yet for a brand-new id)
-        let (ns, parent_shared) = mounts
-            .get(point.mnt())
-            .map_or((INIT_MNT_NS, false), |m| (m.ns, m.prop.group != 0));
+        let (ns, parent_shared, point, at) = match location {
+            MountLocation::Anonymous(ns) => (ns, false, None, None),
+            MountLocation::Point(point, at) => {
+                let at = at.filter(|_| matches!(point, Node::Store(..)));
+                let (ns, shared) = mounts
+                    .get(point.mnt())
+                    .map_or((INIT_MNT_NS, false), |m| (m.ns, m.prop.group != 0));
+                (ns, shared, Some(point), at)
+            }
+        };
         let prop = if attach && parent_shared {
             Propagation {
                 group: GroupAlloc::of(&mounts).take(),
@@ -4389,11 +4626,12 @@ impl Vfs {
             Propagation::default()
         };
         mounts.push_attached(Mount {
+            unique_id: next_mount_unique_id(),
             id,
             ns,
             fs,
             root: root.in_mount(id),
-            point: Some(point),
+            point,
             at,
             root_at: None,
             root_gone: false,
@@ -4457,6 +4695,7 @@ impl Vfs {
                     .map(|(dir, name)| (dir.in_mount(parent), name))
                     .filter(|_| matches!(point, Node::Store(..)));
             mounts.push_attached(Mount {
+                unique_id: next_mount_unique_id(),
                 id,
                 ns,
                 fs: c.fs,
@@ -4969,6 +5208,7 @@ impl Vfs {
                     locks &= !lock::MOUNT;
                 }
                 mounts.push_attached(Mount {
+                    unique_id: next_mount_unique_id(),
                     id: new,
                     ns: t.ns,
                     root: m.root.clone().in_mount(new),
@@ -5307,22 +5547,54 @@ impl Vfs {
     }
 }
 
-/// When there is no `/etc/resolv.conf`, writes one pointing at the DNS stub (the kernel/net
-/// map); an existing one is left alone.
-fn ensure_resolv_conf(store: &Store) -> Result<(), Errno> {
-    let Some(etc) = store.lookup(ROOT, b"etc")? else {
-        return Ok(());
+fn boot_subdir(store: &Store, dir: &Node, name: &[u8]) -> Option<Node> {
+    let &Node::Store(mnt, dir) = dir else {
+        return None;
     };
-    if store.lookup(etc, b"resolv.conf")?.is_some() {
-        return Ok(());
+    let ino = store.lookup(dir, name).ok().flatten()?;
+    store
+        .stat(ino)
+        .is_ok_and(|st| st.is_dir())
+        .then_some(Node::Store(mnt, ino))
+}
+
+/// Probe boot mount points and persistent setup in one read snapshot on initialized stores.
+fn boot_mount_points(store: &Store) -> Result<[Option<Node>; 4], Errno> {
+    let boot_dirs = || {
+        [b"proc".as_slice(), b"dev", b"sys", b"run"]
+            .map(|name| boot_subdir(store, &Node::ROOT, name))
+    };
+    let (devices, resolv, mut points) =
+        store.snapshot(|s| Ok((dev::dev_nodes_present(s), needs_resolv_conf(s), boot_dirs())))?;
+    if !matches!(devices, Ok(true)) {
+        if let Err(e) = dev::ensure_dev_nodes(store) {
+            crate::debug::log(format_args!("cannot create the device nodes: {e}"));
+        }
+        points = store.snapshot(|_| Ok(boot_dirs()))?;
     }
-    write_file(
-        store,
-        b"/etc/resolv.conf",
-        b"nameserver 127.0.0.53\n",
-        0o644,
-        false,
-    )
+    let setup = match resolv {
+        Ok(true) => write_file(
+            store,
+            b"/etc/resolv.conf",
+            b"nameserver 127.0.0.53\n",
+            0o644,
+            false,
+        ),
+        Ok(false) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = setup {
+        crate::debug::log(format_args!("cannot create /etc/resolv.conf: {e}"));
+    }
+    Ok(points)
+}
+
+/// Whether boot should install the DNS stub configuration in an existing `/etc` directory.
+fn needs_resolv_conf(store: &Store) -> Result<bool, Errno> {
+    let Some(etc) = store.lookup(ROOT, b"etc")? else {
+        return Ok(false);
+    };
+    Ok(store.lookup(etc, b"resolv.conf")?.is_none())
 }
 
 fn validate_host_path(path: &[u8]) -> Result<(), Errno> {
@@ -5389,6 +5661,7 @@ pub fn write_file_owned(
     file.write_all(data)
         .map_err(|e| Errno(e.raw_os_error().unwrap_or(Errno::EIO.0)))?;
     store.object_modified(ino);
+    store.cache_object_stat(ino, &file)?;
     Ok(())
 }
 
@@ -6480,8 +6753,9 @@ pub(crate) mod tests {
                         });
                     // Normal resolution filled everything needed into the cache; afterwards the
                     // cache alone gives the same result
+                    let root_fast = CachedCred::from_cred(cred);
                     assert_eq!(
-                        cached.stat(ROOT, cwd, p, follow),
+                        cached.stat(ROOT, cwd, p, follow, root_fast),
                         Some(full),
                         "{} from {cwd}, follow {follow}",
                         String::from_utf8_lossy(p)
@@ -6489,19 +6763,26 @@ pub(crate) mod tests {
                 }
             }
         }
+        let root_fast = CachedCred::from_cred(cred);
         // Synthetic filesystems are left to normal resolution
-        assert_eq!(cached.stat(ROOT, ROOT, b"/proc", true), None);
-        assert_eq!(cached.stat(ROOT, ROOT, b"/dev/pts/0", true), None);
+        assert_eq!(cached.stat(ROOT, ROOT, b"/proc", true, root_fast), None);
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/dev/pts/0", true, root_fast),
+            None
+        );
         // Names never resolved are also left to normal resolution
-        assert_eq!(cached.stat(ROOT, ROOT, b"/bin/sh", true), None);
+        assert_eq!(cached.stat(ROOT, ROOT, b"/bin/sh", true, root_fast), None);
         // After a change the old entry is not used
         let bin = match vfs.resolve(ps, cred, &Node::ROOT, &Node::ROOT, b"/bin", true) {
             Ok(Node::Store(_, ino)) => ino,
             other => panic!("{other:?}"),
         };
         vfs.store().unlink(bin, b"busybox").unwrap();
-        assert_eq!(cached.stat(ROOT, ROOT, b"/bin/busybox", true), None);
-        assert_eq!(cached.stat(ROOT, usr, b"bin/env", true), None);
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/bin/busybox", true, root_fast),
+            None
+        );
+        assert_eq!(cached.stat(ROOT, usr, b"bin/env", true, root_fast), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6609,18 +6890,22 @@ pub(crate) mod tests {
         // No-BKL resolution hands mount points to normal resolution, also when the current
         // directory's parent is a mount point
         let cached = vfs.cached();
+        let root_fast = CachedCred::from_cred(cred);
         let ino = |n: &Node| match n {
             Node::Store(_, i) => *i,
             Node::Pseudo(..) | Node::Overlay(..) | Node::Fuse(..) => unreachable!(),
         };
-        assert_eq!(cached.stat(ROOT, ROOT, b"/bin", true), None);
-        assert_eq!(cached.stat(ROOT, ROOT, b"/bin/../usr", true), None);
+        assert_eq!(cached.stat(ROOT, ROOT, b"/bin", true, root_fast), None);
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/bin/../usr", true, root_fast),
+            None
+        );
         let lib = vfs.store().mkdir(ino(&ubin), b"lib", 0o755, 0, 0).unwrap();
         assert_eq!(
             r(&root, &Node::Store(ROOT_MOUNT, lib), b"..").unwrap(),
             r(&root, &root, b"/usr/bin").unwrap()
         );
-        assert_eq!(cached.stat(ROOT, lib, b"..", true), None);
+        assert_eq!(cached.stat(ROOT, lib, b"..", true, root_fast), None);
 
         // Detach id and what is stacked on it: the store directory is visible again. Nodes
         // still inside stay in the detached mount, whose root has no parent, and their paths
@@ -6638,12 +6923,53 @@ pub(crate) mod tests {
             (b"/sys/kernel".to_vec(), false)
         );
         assert_eq!(
-            vfs.cached().stat(ROOT, lib, b"..", true),
+            vfs.cached().stat(ROOT, lib, b"..", true, root_fast),
             Some(vfs.store().stat(ino(&ubin)))
         );
         // Ids of detached mounts are not reused
         assert!(vfs.add_mount(Fs::Sys, Fs::Sys.root(), (usr, None), 0, Vec::new(), None) > s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_mount_and_namespace_ids_survive_detach_and_are_never_reissued() {
+        let (vfs, dir) = sample("unique-mount-ids");
+        let owner = crate::cred::UserNs::init();
+        let init = vfs.init_ns();
+        let standalone = MntNs::standalone(INIT_MNT_NS, owner.clone());
+        let anon = vfs.anon_ns(owner.clone());
+        assert!(init.unique_ns_id > 0 && standalone.unique_ns_id > init.unique_ns_id);
+        assert!(anon.unique_ns_id > standalone.unique_ns_id);
+        assert!(vfs.find_unique_ns(anon.unique_ns_id).is_none());
+        let first = vfs.clone_mount(&Node::ROOT, None, anon.id).unwrap();
+        let unique = vfs.unique_mount_id(first).unwrap();
+        assert!(unique > vfs.unique_mount_id(ROOT_MOUNT).unwrap());
+        drop(anon);
+        vfs.collect(&[first].into_iter().collect());
+        assert!(vfs.mount(first).is_none());
+        assert_eq!(vfs.unique_mount_id(first), Ok(unique));
+        vfs.collect(&Default::default());
+        assert_eq!(vfs.unique_mount_id(first), Err(Errno::ENOENT));
+        let (ns, ids) = vfs.copy_ns(init.id, owner.clone());
+        let last = ns.unique_ns_id;
+        let _anon = vfs.anon_ns(owner.clone());
+        let (next, _) = vfs.copy_ns(init.id, owner.clone());
+        assert_eq!(vfs.adjacent_ns(last, true).unwrap().id, next.id);
+        assert_eq!(vfs.adjacent_ns(last, false).unwrap().id, init.id);
+        assert!(vfs.adjacent_ns(next.unique_ns_id, true).is_none());
+        for (old, new) in ids {
+            assert!(vfs.unique_mount_id(new).unwrap() > unique);
+            assert_ne!(vfs.unique_mount_id(old), vfs.unique_mount_id(new));
+        }
+        drop(ns);
+        assert!(vfs.find_unique_ns(last).is_none());
+        assert_eq!(
+            vfs.adjacent_ns(init.unique_ns_id, true).unwrap().id,
+            next.id
+        );
+        assert!(vfs.anon_ns(owner).unique_ns_id > last);
+        drop(vfs);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -6799,6 +7125,144 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overlay_sync_follows_copy_up_from_tmpfs() {
+        use crate::kernel::{Cx, Kernel, Shared};
+        use crate::uaccess::UserSlice;
+        let (vfs, dir) = sample("overlay-sync");
+        let vfs = Rc::new(vfs);
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        k.vfs = Some(vfs.clone());
+        let (proc, addr, mut cpu) = crate::pseudo::tests::add_task(&mut k, 20, 0, true, b"");
+        let shared = Arc::new(Shared::new(k));
+        {
+            let k = shared.lock();
+            let task = k.tasks[&proc.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let store = vfs.store();
+            let lower = store.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            let upper = store.mkdir(ROOT, b"upper", 0o755, 0, 0).unwrap();
+            let merged = store.mkdir(ROOT, b"merged", 0o755, 0, 0).unwrap();
+            vfs.new_overlay(
+                (
+                    Node::Store(ROOT_MOUNT, merged),
+                    Some((Node::ROOT, b"merged".to_vec())),
+                ),
+                0,
+                b"overlay".to_vec(),
+                ((Some(upper), vec![lower]), (0, 0), Vec::new()),
+                overlay::Options::default(),
+            );
+            let mut syscall = |cx: &mut Cx<'_>, nr, args: [u64; 4]| {
+                cpu.state_mut().x[..4].copy_from_slice(&args);
+                cpu.state_mut().x[8] = nr;
+                crate::syscall::dispatch(cx, &mut cpu);
+                let ret = cpu.state().x[0];
+                assert!(ret as i64 >= 0, "syscall {nr} returned {}", ret as i64);
+                ret
+            };
+            for (name, nr) in [(b"full".as_slice(), 82), (b"data".as_slice(), 83)] {
+                let (lo, _) = store.create_file(lower, name, 0o644, 0, 0).unwrap();
+                let path = [b"/merged/".as_slice(), name, &[0]].concat();
+                cx.write_user(UserSlice::new(addr, path.len()), &path)
+                    .unwrap();
+                let reader = syscall(&mut cx, 56, [(-100i64) as u64, addr, 0, 0]);
+                let writer = syscall(&mut cx, 56, [(-100i64) as u64, addr, 1, 0]);
+                assert_eq!(syscall(&mut cx, 64, [writer, addr, 1, 0]), 1);
+                let up = store.lookup(upper, name).unwrap().unwrap();
+                let handle = cx.fds().get(reader as i32).unwrap();
+                assert!(
+                    matches!(handle.borrow().kind, crate::fd::FileKind::Regular { ino, .. } if ino == lo)
+                );
+                assert!(!store.is_metadata_durable(up, nr == 83));
+                let before = store.boot_activity().2;
+                assert_eq!(syscall(&mut cx, nr, [reader, 0, 0, 0]), 0);
+                let description = handle.borrow();
+                let crate::fd::FileKind::Regular { ino, file, .. } = &description.kind else {
+                    panic!("expected a regular descriptor");
+                };
+                assert_eq!(*ino, up);
+                let mut byte = [0];
+                std::os::unix::fs::FileExt::read_exact_at(file, &mut byte, 0).unwrap();
+                assert_eq!(&byte, b"/");
+                assert!(store.is_metadata_durable(up, nr == 83));
+                assert_eq!(store.boot_activity().2, before + 1);
+            }
+        }
+        drop((shared, vfs));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overlay_sync_on_unlinked_tmpfs_upper_succeeds() {
+        use crate::kernel::{Cx, Kernel, Shared};
+        use crate::uaccess::UserSlice;
+        let (vfs, dir) = sample("overlay-sync-unlinked-upper");
+        let vfs = Rc::new(vfs);
+        let mut k = Kernel::new(crate::process::Tier::Interpreter);
+        k.vfs = Some(vfs.clone());
+        let (proc, addr, mut cpu) = crate::pseudo::tests::add_task(&mut k, 21, 0, true, b"");
+        let shared = Arc::new(Shared::new(k));
+        {
+            let k = shared.lock();
+            let task = k.tasks[&proc.pid].clone();
+            let mut state = task.state.borrow_mut();
+            let mut cx = Cx::new(&shared, k, &task, &mut state);
+            let store = vfs.store();
+            let lower = store.mkdir(ROOT, b"lower", 0o755, 0, 0).unwrap();
+            let upper = store.create_ephemeral_dir(0o755, 0, 0).unwrap();
+            let merged = store.mkdir(ROOT, b"merged", 0o755, 0, 0).unwrap();
+            vfs.new_overlay(
+                (
+                    Node::Store(ROOT_MOUNT, merged),
+                    Some((Node::ROOT, b"merged".to_vec())),
+                ),
+                0,
+                b"overlay".to_vec(),
+                ((Some(upper), vec![lower]), (0, 0), Vec::new()),
+                overlay::Options::default(),
+            );
+            let mut syscall = |cx: &mut Cx<'_>, nr, args: [u64; 4]| {
+                cpu.state_mut().x[..4].copy_from_slice(&args);
+                cpu.state_mut().x[8] = nr;
+                crate::syscall::dispatch(cx, &mut cpu);
+                let ret = cpu.state().x[0];
+                assert!(ret as i64 >= 0, "syscall {nr} returned {}", ret as i64);
+                ret
+            };
+            store.create_file(lower, b"file", 0o644, 0, 0).unwrap();
+            let path = b"/merged/file\0";
+            cx.write_user(UserSlice::new(addr, path.len()), path)
+                .unwrap();
+            let reader = syscall(&mut cx, 56, [(-100i64) as u64, addr, 0, 0]);
+            let writer = syscall(&mut cx, 56, [(-100i64) as u64, addr, 1, 0]);
+            assert_eq!(syscall(&mut cx, 64, [writer, addr, 1, 0]), 1);
+            // Unlink the copied-up tmpfs upper before the pre-copy-up reader calls fsync/fdatasync.
+            assert_eq!(syscall(&mut cx, 35, [(-100i64) as u64, addr, 0, 0]), 0);
+            assert_eq!(syscall(&mut cx, 82, [reader, 0, 0, 0]), 0);
+            assert_eq!(syscall(&mut cx, 83, [reader, 0, 0, 0]), 0);
+        }
+        drop((shared, vfs));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn initialized_vfs_boot_only_populates_memory() {
+        let (first, dir) = sample("clean-boot");
+        first.store().commit().unwrap();
+        first.store().meta().sync_metadata().unwrap();
+        let (commits, _, _, _) = first.store().boot_activity();
+        drop(first);
+        for gpu in [false, true] {
+            let vfs = Vfs::open_with_gpu(&dir, gpu).unwrap();
+            assert_eq!(vfs.store().boot_activity(), (commits, 0, 0, false));
+            assert!(vfs.store().commit_due().is_none());
+            drop(vfs);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tmpfs_lives_while_mounted() {
         let (vfs, dir) = sample("tmpfs");
         let ps = &Empty;
@@ -6813,6 +7277,7 @@ pub(crate) mod tests {
             blocks: TmpfsParams::default_limit(),
             inodes: TmpfsParams::default_limit(),
             inode64: true,
+            noswap: false,
         };
         let a = vfs
             .new_tmpfs((usr.clone(), None), 0, b"t".to_vec(), params)
@@ -6849,8 +7314,8 @@ pub(crate) mod tests {
         // All gone: deleted together with everything inside
         vfs.remove_mount(b);
         vfs.collect(&std::collections::HashSet::new());
-        assert_eq!(vfs.store().stat(f).unwrap().nlink, 0);
-        assert_eq!(vfs.store().stat(root).unwrap().nlink, 0);
+        assert_eq!(vfs.store().stat(f), Err(Errno::ENOENT));
+        assert_eq!(vfs.store().stat(root), Err(Errno::ENOENT));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6883,6 +7348,7 @@ pub(crate) mod tests {
             blocks: TmpfsParams::default_limit(),
             inodes: TmpfsParams::default_limit(),
             inode64: true,
+            noswap: false,
         };
         let t = vfs.new_tmpfs((point, None), 0, Vec::new(), params).unwrap();
         assert_eq!(vfs.mount_ns(t), Some(ns.id));
@@ -6898,7 +7364,7 @@ pub(crate) mod tests {
         vfs.collect(&std::collections::HashSet::new());
         assert!(!vfs.has_dead_ns());
         assert!(vfs.mount(t).is_none());
-        assert_eq!(vfs.store().stat(troot).unwrap().nlink, 0);
+        assert_eq!(vfs.store().stat(troot), Err(Errno::ENOENT));
         assert_eq!(vfs.mounts_in(INIT_MNT_NS).len(), before.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7004,6 +7470,7 @@ pub(crate) mod tests {
             blocks: 4,
             inodes: 5,
             inode64: true,
+            noswap: false,
         };
         let id = vfs.new_tmpfs((usr, None), 0, Vec::new(), params).unwrap();
         let m = vfs.mount(id).unwrap();
@@ -7115,6 +7582,7 @@ pub(crate) mod tests {
             blocks: 4,
             inodes: 4,
             inode64: true,
+            noswap: false,
         };
         let t = vfs
             .new_tmpfs(
@@ -7203,7 +7671,17 @@ pub(crate) mod tests {
         // Fast-path Cached::stat must also defer `/sticky/link/` to normal resolution (None)
         let _ = vfs.store().stat(tmp);
         let cached = vfs.cached();
-        assert!(cached.stat(ROOT, ROOT, b"/sticky/link/", false).is_none());
+        assert!(
+            cached
+                .stat(
+                    ROOT,
+                    ROOT,
+                    b"/sticky/link/",
+                    false,
+                    CachedCred::from_cred(&Cred::root())
+                )
+                .is_none()
+        );
         // Owner can still follow `/sticky/link/`
         let mut owner = other.clone();
         owner.fsuid = 1000;
@@ -7727,6 +8205,7 @@ pub(crate) mod tests {
                 mounts.next += 1;
                 let root = if i % 2 == 0 { usr.clone() } else { bin.clone() };
                 mounts.push_attached(Mount {
+                    unique_id: next_mount_unique_id(),
                     id,
                     ns: INIT_MNT_NS,
                     fs: Fs::Store,
@@ -8306,11 +8785,12 @@ pub(crate) mod tests {
         let _ = store.lookup(ROOT, b"no");
 
         let cached = vfs.cached();
+        let root_fast = CachedCred::from_cred(&root_cred);
         let mut buf = [0u8; 64];
 
         // ---- Cached::readlink ----
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut buf, root_fast),
             Some(Ok(b"/bin/busybox".len()))
         );
         assert_eq!(&buf[..b"/bin/busybox".len()], b"/bin/busybox");
@@ -8318,52 +8798,51 @@ pub(crate) mod tests {
         // Truncated buffer copies exact prefix and returns buf.len().
         let mut small = [0u8; 4];
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut small),
+            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut small, root_fast),
             Some(Ok(4))
         );
         assert_eq!(&small, b"/bin");
 
         // Empty buffer -> EINVAL; empty path -> None (BKL fallback).
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut []),
+            cached.readlink(ROOT, ROOT, b"/usr/bin/env", &mut [], root_fast),
             Some(Err(Errno::EINVAL))
         );
-        assert_eq!(cached.readlink(ROOT, ROOT, b"", &mut buf), None);
+        assert_eq!(cached.readlink(ROOT, ROOT, b"", &mut buf, root_fast), None);
 
         // Non-symlink (regular file, directory, trailing slash on symlink to dir) -> EINVAL.
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/bin/busybox", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/bin/busybox", &mut buf, root_fast),
             Some(Err(Errno::EINVAL))
         );
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/bin", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/bin", &mut buf, root_fast),
             Some(Err(Errno::EINVAL))
         );
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/bindir/", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/bindir/", &mut buf, root_fast),
             Some(Err(Errno::EINVAL))
         );
 
         // Dangling symlink is still readable; missing name -> ENOENT; mount point -> None.
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/dangling", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/dangling", &mut buf, root_fast),
             Some(Ok(b"/no/such/file".len()))
         );
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/missing", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/missing", &mut buf, root_fast),
             Some(Err(Errno::ENOENT))
         );
-        assert_eq!(cached.readlink(ROOT, ROOT, b"/proc", &mut buf), None);
         assert_eq!(
-            cached.readlink(ROOT, ROOT, b"/never-looked-up", &mut buf),
+            cached.readlink(ROOT, ROOT, b"/proc", &mut buf, root_fast),
+            None
+        );
+        assert_eq!(
+            cached.readlink(ROOT, ROOT, b"/never-looked-up", &mut buf, root_fast),
             None
         );
 
         // ---- Cached::access ----
-        let root_fast = CachedCred {
-            fsuid: 0,
-            cap_effective: root_cred.cap_effective,
-        };
         let read_search_only = CachedCred {
             fsuid: 1000,
             cap_effective: 1 << cap::DAC_READ_SEARCH,
@@ -8373,7 +8852,7 @@ pub(crate) mod tests {
             cap_effective: 0,
         };
 
-        // Invalid amode, empty path, and credentials without searches_all.
+        // Invalid amode, empty path, and non-root F_OK/R_OK/X_OK/W_OK on group-independent mode.
         assert_eq!(
             cached.access(ROOT, ROOT, b"/bin/busybox", 8, true, root_fast),
             Some(Err(Errno::EINVAL))
@@ -8381,7 +8860,22 @@ pub(crate) mod tests {
         assert_eq!(cached.access(ROOT, ROOT, b"", 0, true, root_fast), None);
         assert_eq!(
             cached.access(ROOT, ROOT, b"/bin/busybox", 0, true, unpriv),
-            None
+            Some(Ok(()))
+        );
+        assert_eq!(
+            cached.access(
+                ROOT,
+                ROOT,
+                b"/bin/busybox",
+                MAY_READ | MAY_EXEC,
+                true,
+                unpriv
+            ),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/bin/busybox", MAY_WRITE, true, unpriv),
+            Some(Err(Errno::EACCES))
         );
 
         // Root with CAP_DAC_OVERRIDE: F_OK/R_OK/W_OK/X_OK on exec vs non-exec regular files.
@@ -8565,6 +9059,496 @@ pub(crate) mod tests {
         assert_eq!(
             ro_cached.access(ROOT, ROOT, b"/proc", 0, true, root_fast),
             None
+        );
+
+        drop(vfs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_walk_enforces_non_root_directory_search_and_fallbacks() {
+        let (vfs, dir) = sample("cached-non-root-search");
+        let store = vfs.store();
+        let pub_dir = store.mkdir(ROOT, b"pub", 0o755, 0, 0).unwrap();
+        let (pub_file, _) = store.create_file(pub_dir, b"f", 0o644, 0, 0).unwrap();
+        let pub_link = store.symlink(pub_dir, b"l", b"f", 0, 0).unwrap();
+
+        let owned_ok = store.mkdir(ROOT, b"owned_ok", 0o700, 1000, 1000).unwrap();
+        let (owned_ok_f, _) = store
+            .create_file(owned_ok, b"f", 0o600, 1000, 1000)
+            .unwrap();
+
+        let owned_no_x = store.mkdir(ROOT, b"owned_no_x", 0o644, 1000, 1000).unwrap();
+        let (owned_no_x_f, _) = store
+            .create_file(owned_no_x, b"f", 0o644, 1000, 1000)
+            .unwrap();
+
+        let root_priv = store.mkdir(ROOT, b"root_priv", 0o700, 0, 0).unwrap();
+        let (root_priv_f, _) = store.create_file(root_priv, b"f", 0o644, 0, 0).unwrap();
+
+        let group_dep = store.mkdir(ROOT, b"group_dep", 0o750, 0, 1000).unwrap();
+        let (group_dep_f, _) = store.create_file(group_dep, b"f", 0o644, 0, 0).unwrap();
+
+        let acl_other = store.mkdir(ROOT, b"acl_other", 0o755, 0, 0).unwrap();
+        let (acl_other_f, _) = store.create_file(acl_other, b"f", 0o644, 0, 0).unwrap();
+        let acl_val = acl::acl_encode(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 0, 1000),
+            (0x04, 5, u32::MAX),
+            (0x10, 5, u32::MAX),
+            (0x20, 5, u32::MAX),
+        ]);
+        store
+            .set_xattr(
+                acl_other,
+                b"system.posix_acl_access",
+                &acl_val,
+                false,
+                false,
+            )
+            .unwrap();
+
+        let acl_owned = store.mkdir(ROOT, b"acl_owned", 0o700, 1000, 1000).unwrap();
+        let (acl_owned_f, _) = store
+            .create_file(acl_owned, b"f", 0o644, 1000, 1000)
+            .unwrap();
+        store
+            .set_xattr(
+                acl_owned,
+                b"system.posix_acl_access",
+                &acl_val,
+                false,
+                false,
+            )
+            .unwrap();
+
+        // Warm all directories, files, and symlinks into the store cache.
+        for d in [
+            ROOT, pub_dir, owned_ok, owned_no_x, root_priv, group_dep, acl_other, acl_owned,
+        ] {
+            let _ = store.stat(d).unwrap();
+            let _ = store.readdir(d).unwrap();
+        }
+        for f in [
+            pub_file,
+            pub_link,
+            owned_ok_f,
+            owned_no_x_f,
+            root_priv_f,
+            group_dep_f,
+            acl_other_f,
+            acl_owned_f,
+        ] {
+            let _ = store.stat(f).unwrap();
+        }
+        let _ = store.readlink(pub_link).unwrap();
+
+        let cached = vfs.cached();
+        let unpriv = CachedCred {
+            fsuid: 1000,
+            cap_effective: 0,
+        };
+        let mut buf = [0u8; 16];
+
+        // 0755 dir and owned 0700 dir succeed via fast path.
+        assert_eq!(
+            cached
+                .stat(ROOT, ROOT, b"/pub/f", true, unpriv)
+                .unwrap()
+                .unwrap()
+                .ino,
+            pub_file
+        );
+        assert_eq!(
+            cached.readlink(ROOT, ROOT, b"/pub/l", &mut buf, unpriv),
+            Some(Ok(1))
+        );
+        assert_eq!(
+            cached
+                .stat(ROOT, ROOT, b"/owned_ok/f", true, unpriv)
+                .unwrap()
+                .unwrap()
+                .ino,
+            owned_ok_f
+        );
+
+        // Owner bits apply before ACL: owned 0700 dir with ACL still succeeds via fast path.
+        assert_eq!(
+            cached
+                .stat(ROOT, ROOT, b"/acl_owned/f", true, unpriv)
+                .unwrap()
+                .unwrap()
+                .ino,
+            acl_owned_f
+        );
+
+        // Owned 0644 dir (owner lacks x even though other has x) -> EACCES.
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/owned_no_x/f", true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        // Unowned 0700 dir -> EACCES (on child, missing child, and trailing slash).
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/root_priv/f", true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/root_priv/missing", true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/root_priv/", true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        // Statting the directory itself only needs search on its parent (`/`), so it succeeds.
+        assert_eq!(
+            cached
+                .stat(ROOT, ROOT, b"/root_priv", true, unpriv)
+                .unwrap()
+                .unwrap()
+                .ino,
+            root_priv
+        );
+
+        // Group-dependent (0750) and non-owner ACL dirs fall back to BKL (`None`).
+        assert_eq!(cached.stat(ROOT, ROOT, b"/group_dep/f", true, unpriv), None);
+        assert_eq!(cached.stat(ROOT, ROOT, b"/acl_other/f", true, unpriv), None);
+
+        // Error precedence: ENOTDIR before EACCES, ENAMETOOLONG before ENOTDIR.
+        assert_eq!(
+            cached.stat(ROOT, ROOT, b"/pub/f/child", true, unpriv),
+            Some(Err(Errno::ENOTDIR))
+        );
+        let long = [b'a'; NAME_MAX + 1];
+        let mut long_path = b"/root_priv/".to_vec();
+        long_path.extend_from_slice(&long);
+        assert_eq!(
+            cached.stat(ROOT, ROOT, &long_path, true, unpriv),
+            Some(Err(Errno::ENAMETOOLONG))
+        );
+
+        drop(vfs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mounted_children_index_preserves_attached_and_detached_precedence() {
+        let (vfs, dir) = sample("mounted-children-index");
+        let a = vfs.store().mkdir(ROOT, b"a", 0o755, 0, 0).unwrap();
+        let point = Node::Store(ROOT_MOUNT, a);
+
+        // Leaf mount without children hits O(1) None path.
+        let proc_node = Node::Pseudo(PROC_MOUNT, PseudoNode::ProcRoot);
+        assert_eq!(vfs.mounted(proc_node.clone()), proc_node);
+
+        // Stack two attached tmpfs mounts on `point`: latest attached wins.
+        let t1 = vfs
+            .new_tmpfs(
+                (point.clone(), None),
+                0,
+                b"t1".to_vec(),
+                TmpfsParams::boot(0o755),
+            )
+            .unwrap();
+        let t2 = vfs
+            .new_tmpfs(
+                (point.clone(), None),
+                0,
+                b"t2".to_vec(),
+                TmpfsParams::boot(0o755),
+            )
+            .unwrap();
+        let top = vfs.mounted(point.clone());
+        assert_eq!(top.mnt(), t2);
+        assert_ne!(t1, t2);
+
+        // Deep stack (>8 mounts on one point) lifts through the fallback map cleanly.
+        let mut last_id = t2;
+        for i in 0..10 {
+            let prev_root = vfs.mount(last_id).unwrap().root;
+            last_id = vfs
+                .new_tmpfs(
+                    (prev_root, None),
+                    0,
+                    format!("stack{i}").into_bytes(),
+                    TmpfsParams::boot(0o755),
+                )
+                .unwrap();
+        }
+        assert_eq!(vfs.mounted(point.clone()).mnt(), last_id);
+
+        // Locked detached children on a detached parent preserve reverse detached order.
+        let parent_dir = vfs.store().mkdir(ROOT, b"det", 0o755, 0, 0).unwrap();
+        let det_parent = vfs
+            .new_tmpfs(
+                (Node::Store(ROOT_MOUNT, parent_dir), None),
+                0,
+                b"det-parent".to_vec(),
+                TmpfsParams::boot(0o755),
+            )
+            .unwrap();
+        let det_parent_root = vfs.mount(det_parent).unwrap().root;
+        let sub_ino = vfs
+            .store()
+            .mkdir(det_parent_root.ino().unwrap(), b"sub", 0o755, 0, 0)
+            .unwrap();
+        let sub_point = Node::Store(det_parent, sub_ino);
+        let child1 = vfs
+            .new_tmpfs(
+                (sub_point.clone(), None),
+                0,
+                b"child1".to_vec(),
+                TmpfsParams::boot(0o755),
+            )
+            .unwrap();
+        let child2 = vfs
+            .new_tmpfs(
+                (sub_point.clone(), None),
+                0,
+                b"child2".to_vec(),
+                TmpfsParams::boot(0o755),
+            )
+            .unwrap();
+        {
+            let mut mounts = vfs.mounts.borrow_mut();
+            mounts.get_mut(child1).unwrap().locks |= lock::MOUNT;
+            mounts.get_mut(child2).unwrap().locks |= lock::MOUNT;
+            detach(&mut mounts, |m| {
+                m.id == det_parent || m.id == child1 || m.id == child2
+            });
+            mounts.verify_index();
+        }
+        assert_eq!(vfs.mounted(sub_point).mnt(), child2);
+
+        drop(vfs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_in_fused_dir_search_and_zero_links_flag() {
+        let (vfs, dir) = sample("walk-fused-and-links");
+        let s = vfs.store();
+        let d = s.mkdir(ROOT, b"d", 0o755, 0, 0).unwrap();
+        let priv_d = s.mkdir(ROOT, b"priv_d", 0o700, 0, 0).unwrap();
+        let (f, _) = s.create_file(d, b"f", 0o644, 0, 0).unwrap();
+        let (_pf, _) = s.create_file(priv_d, b"pf", 0o644, 0, 0).unwrap();
+        let _l = s.symlink(d, b"l", b"f", 0, 0).unwrap();
+
+        let root_node = Node::Store(ROOT_MOUNT, ROOT);
+        let root_cred = Cred::root();
+        let mut user_cred = Cred::root();
+        user_cred.ruid = 1000;
+        user_cred.euid = 1000;
+        user_cred.fsuid = 1000;
+        user_cred.cap_effective = 0;
+
+        // Clean path reports no_links = true.
+        let (node, found, no_links) = vfs
+            .walk_resolve_open(
+                &crate::pseudo::Offline::Boot,
+                &user_cred,
+                &root_node,
+                &root_node,
+                b"/d/f",
+                true,
+                0,
+            )
+            .unwrap();
+        assert_eq!(node, Node::Store(ROOT_MOUNT, f));
+        assert!(found.is_some());
+        assert!(no_links);
+
+        // Followed symlink reports no_links = false; unfollowed trailing symlink reports true.
+        let (node, _, no_links) = vfs
+            .walk_resolve_open(
+                &crate::pseudo::Offline::Boot,
+                &user_cred,
+                &root_node,
+                &root_node,
+                b"/d/l",
+                true,
+                0,
+            )
+            .unwrap();
+        assert_eq!(node, Node::Store(ROOT_MOUNT, f));
+        assert!(!no_links);
+        let (_, _, no_links) = vfs
+            .walk_resolve_open(
+                &crate::pseudo::Offline::Boot,
+                &user_cred,
+                &root_node,
+                &root_node,
+                b"/d/l",
+                false,
+                0,
+            )
+            .unwrap();
+        assert!(no_links);
+
+        // Fused check_dir_search enforces ENOTDIR on non-dir and EACCES on 0700 dir for non-root.
+        assert_eq!(
+            vfs.walk_resolve_open(
+                &crate::pseudo::Offline::Boot,
+                &user_cred,
+                &root_node,
+                &root_node,
+                b"/d/f/x",
+                true,
+                0,
+            ),
+            Err(Errno::ENOTDIR)
+        );
+        assert_eq!(
+            vfs.walk_resolve_open(
+                &crate::pseudo::Offline::Boot,
+                &user_cred,
+                &root_node,
+                &root_node,
+                b"/priv_d/pf",
+                true,
+                0,
+            ),
+            Err(Errno::EACCES)
+        );
+        assert!(
+            vfs.walk_resolve_open(
+                &crate::pseudo::Offline::Boot,
+                &root_cred,
+                &root_node,
+                &root_node,
+                b"/priv_d/pf",
+                true,
+                0,
+            )
+            .is_ok()
+        );
+
+        drop(vfs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_access_non_root_dac_and_fallbacks() {
+        let (vfs, dir) = sample("cached-access-non-root");
+        let s = vfs.store();
+        let d = s.mkdir(ROOT, b"d", 0o755, 0, 0).unwrap();
+        let (pub_ro, _) = s.create_file(d, b"pub_ro", 0o644, 0, 0).unwrap();
+        let (pub_rx, _) = s.create_file(d, b"pub_rx", 0o755, 0, 0).unwrap();
+        let (grp_dep, _) = s.create_file(d, b"grp_dep", 0o750, 0, 1000).unwrap();
+        let (owned, _) = s.create_file(d, b"owned", 0o600, 1000, 1000).unwrap();
+        let (owned_acl, _) = s.create_file(d, b"owned_acl", 0o600, 1000, 1000).unwrap();
+        let (other_acl, _) = s.create_file(d, b"other_acl", 0o644, 0, 0).unwrap();
+        let (immut, _) = s.create_file(d, b"immut", 0o666, 1000, 1000).unwrap();
+        s.set_flags(immut, store::inode_flags::IMMUTABLE).unwrap();
+        let acl_val = acl::acl_encode(&[
+            (0x01, 6, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 4, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ]);
+        s.set_xattr(
+            owned_acl,
+            b"system.posix_acl_access",
+            &acl_val,
+            false,
+            false,
+        )
+        .unwrap();
+        s.set_xattr(
+            other_acl,
+            b"system.posix_acl_access",
+            &acl_val,
+            false,
+            false,
+        )
+        .unwrap();
+        for ino in [
+            ROOT, d, pub_ro, pub_rx, grp_dep, owned, owned_acl, other_acl, immut,
+        ] {
+            let _ = s.stat(ino).unwrap();
+        }
+        let _ = s.readdir(ROOT).unwrap();
+        let _ = s.readdir(d).unwrap();
+
+        let unpriv = CachedCred {
+            fsuid: 1000,
+            cap_effective: 0,
+        };
+        let cached = vfs.cached();
+
+        // Non-owner group-independent modes succeed or fail directly without BKL.
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/pub_ro", 0, true, unpriv),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/pub_ro", MAY_READ, true, unpriv),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/pub_ro", MAY_WRITE, true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/pub_rx", MAY_READ | MAY_EXEC, true, unpriv),
+            Some(Ok(()))
+        );
+        // On 0o750, neither group (5) nor other (0) has W_OK -> group-independent EACCES!
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/grp_dep", MAY_WRITE, true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        // On 0o750, R_OK/X_OK depend on group membership -> fall back to BKL (`None`).
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/grp_dep", MAY_READ, true, unpriv),
+            None
+        );
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/grp_dep", MAY_EXEC, true, unpriv),
+            None
+        );
+        // Owner matches directly even when an extended POSIX ACL is present.
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/owned", MAY_READ | MAY_WRITE, true, unpriv),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/owned", MAY_EXEC, true, unpriv),
+            Some(Err(Errno::EACCES))
+        );
+        assert_eq!(
+            cached.access(
+                ROOT,
+                ROOT,
+                b"/d/owned_acl",
+                MAY_READ | MAY_WRITE,
+                true,
+                unpriv
+            ),
+            Some(Ok(()))
+        );
+        // Non-owner with extended ACL falls back to BKL (`None`).
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/other_acl", MAY_READ, true, unpriv),
+            None
+        );
+        // Immutable blocks W_OK with EPERM before DAC.
+        assert_eq!(
+            cached.access(ROOT, ROOT, b"/d/immut", MAY_WRITE, true, unpriv),
+            Some(Err(Errno::EPERM))
+        );
+
+        // Read-only root mount gives EROFS after DAC passes, and EACCES when DAC fails.
+        vfs.set_sb_flags(ROOT_DEV, ms::RDONLY);
+        let ro_cached = vfs.cached();
+        assert_eq!(
+            ro_cached.access(ROOT, ROOT, b"/d/owned", MAY_WRITE, true, unpriv),
+            Some(Err(Errno::EROFS))
+        );
+        assert_eq!(
+            ro_cached.access(ROOT, ROOT, b"/d/pub_ro", MAY_WRITE, true, unpriv),
+            Some(Err(Errno::EACCES))
         );
 
         drop(vfs);

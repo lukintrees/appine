@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across fd allocation and close, path and handle opens, inode flags, render submission and fences)
 >
-> Maintained: 2026-11-27 (targeted verification only since the full mapping; latest change: single-walk `openat(O_CREAT)` parent resolution for plain names and deferred `display_path` with root-level shortcut)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: O(1) FdTable::next_fd lowest-free tracking and OpenFile::store_dir shared directory snapshot)
 
 ## Responsibilities
 
@@ -36,8 +36,14 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 ## Key types
 
-- `FdTable` — slots (`FileRef` and `cloexec`), reserved fds and `holds_locks`.
-- `OpenFile` (`FileRef = Rc<RefCell<OpenFile>>`) — kind, mode and status flags, position and
+- `FdTable` — slots (`FileRef` and `cloexec`), reserved fds, `next_fd: usize` (guaranteed lower
+  bound on the lowest free fd for O(1) amortized allocation), and `holds_locks`. Its `pipe_epoch`
+  changes when a pipe slot is installed, replaced or removed. A copied table gets its own epoch.
+  `fast_pipes` snapshots anonymous pipe descriptors below 1024 as `FastPipeFd` entries carrying a
+  weak pipe reference, access modes and a watcher bit.
+- `OpenFile` (`FileRef = Rc<RefCell<OpenFile>>`) — kind, `store_dir: Option<StoreDirEntries>`
+  (`dot`, `dotdot`, `Arc<[DirEntry]>` shared store directory snapshot for zero-clone `getdents64`,
+  cleared on `lseek` to 0), mode and status flags, position and
   `pos_busy` (0 free, 1 taken, 2 with waiters; used by `kernel/fileio`), display path, dentry,
   mount (the root mount unless
   the open set one), `F_SETOWN*` owner with the setter's uids, `F_SETSIG` signal, poll bookkeeping
@@ -47,8 +53,9 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   node behind a file opened through an overlay, and its `Hold`s), and old host handles kept until
   close: `ovl_lower` (after a copy-up) and `retired` (after `rehome`).
 - `FileKind` — Host, Regular, Directory, Path, Pipe, Device, Render, GpuFence, Pty, Socket, Epoll, EventFd,
-  TimerFd, SignalFd, Inotify, Pidfd, MessageQueue, SeccompNotify, Bpf, Proc, Fuse, FuseSnapshot
-  and FuseDev (a FUSE directory is a Directory with the daemon's handle; `FuseSnapshot` is a
+  TimerFd, SignalFd, Inotify, Pidfd, MessageQueue, SeccompNotify, FsContext, Bpf, Proc, Fuse, FuseSnapshot
+  and FuseDev (`FsContext` holds an `fsopen`/`fspick` filesystem context fd: `O_RDWR`, mode `0o600`,
+  `ENODATA` on empty read, `EINVAL` on write, `ESPIPE` on lseek, `anon_inode:[fscontext]`; a FUSE directory is a Directory with the daemon's handle; `FuseSnapshot` is a
   read-only host snapshot of a deleted FUSE executable reopened through `/proc/<pid>/exe`). Regular carries `cow`: writable, but the
   handle only reads because the file shares its object, so its first change gives the file an
   object of its own (`kernel/fileio`); set at open, by `rehome` and by `follow_copy_up`, cleared by
@@ -74,8 +81,11 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 ### fd tables and open files
 
-- Allocation searches from the requested minimum up to the receiving process's soft
-  `RLIMIT_NOFILE`, returning `EMFILE` if no slot is free. An invalid `F_DUPFD` minimum gives
+- Allocation searches from `max(requested_min, next_fd)` up to the receiving process's soft
+  `RLIMIT_NOFILE`, returning `EMFILE` if no slot is free. `next_fd` advances on lower-bound
+  installs/reservations (`install_capped`, `reserve`), retreats on `unreserve`, `close`,
+  `close_on_exec`, and `close_range`, and clamps to the earliest parent reservation on `copy_slots`
+  (since reservations are not copied). An invalid `F_DUPFD` minimum gives
   `EINVAL` and a dup3 target at or above the limit gives `EBADF`. prlimit sets the target thread
   group's limits and refuses a hard limit over `nr_open` (`EPERM`). Processes sharing a table
   through `CLONE_FILES` can have different limits. accept4 reserves an fd before waiting.
@@ -107,8 +117,8 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - Open keeps the access mode, `O_APPEND`, `O_NONBLOCK`, `O_PATH`, `O_DSYNC`, `__O_SYNC`,
   `O_ASYNC`, `O_DIRECT`, `O_NOATIME`, `O_DIRECTORY`, `O_NOFOLLOW` and `__O_TMPFILE` (`kept`; with `O_PATH` only
   `O_PATH|O_DIRECTORY|O_NOFOLLOW`), and every other open adds `O_LARGEFILE`. An `O_PATH` fd
-  takes only `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD` and `F_GETFL` (else `EBADF`), and
-  flock on it is `EBADF`. `F_SETFL` changes `O_APPEND|O_NONBLOCK|O_ASYNC|O_DIRECT|O_NOATIME`
+  accepts `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_DUPFD_QUERY`, `F_CREATED_QUERY`, `F_GETFD`,
+  `F_SETFD` and `F_GETFL` (else `EBADF`). Flock on it is `EBADF`. `F_SETFL` changes `O_APPEND|O_NONBLOCK|O_ASYNC|O_DIRECT|O_NOATIME`
   (append-only inodes forbid changing `O_APPEND`, fasync registration follows `O_ASYNC`,
   and enabling `O_NOATIME` checks ownership on store and overlay files). This call accepts
   `O_DIRECT` without the open-time check. Access mode 3 needs read and write permission but
@@ -121,20 +131,27 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   check (`kernel/poll`); an unknown or invisible number is `ESRCH` (`find_vpid`), 0 removes the
   owner, an owner outside the caller's namespace reads as 0, `F_SETOWN(INT_MIN)` is `EINVAL`.
   fcntl also handles `F_SETSIG`, pipe size and seals.
-- memfd_create takes 6.3's `MFD_NOEXEC_SEAL` (mode 0666, sealed with `F_SEAL_EXEC`, sealing
-  allowed) or `MFD_EXEC` (0777), not both (`EINVAL`); `MFD_HUGETLB` and names of 249 bytes or more
-  are `EINVAL`; the path is `/memfd:<name> (deleted)`. `F_ADD_SEALS` with `F_SEAL_EXEC` on a memfd
+- `memfd_create` validates the flags (`MFD_EXEC | MFD_NOEXEC_SEAL` and unsupported flags such as
+  `MFD_HUGETLB` return `EINVAL`), then applies the caller's effective PID namespace
+  `vm.memfd_noexec` scope before reading the name. With neither execution flag, scope 0 selects
+  `MFD_EXEC` and scopes 1 and 2 select `MFD_NOEXEC_SEAL`. Explicit `MFD_EXEC` at scope 2 returns
+  `EACCES`. Executable memfds start at 0777 with `F_SEAL_SEAL` unless `MFD_ALLOW_SEALING` clears
+  it. Non-executable memfds start at 0666 with only `F_SEAL_EXEC`. Names of 249 bytes or more
+  return `EINVAL`. The path is `/memfd:<name> (deleted)`. `F_ADD_SEALS` with `F_SEAL_EXEC` on a memfd
   with an execute bit also adds the shrink, grow, write and future-write seals
   (`memfd_add_seals`); `F_SEAL_WRITE` with a writable shared mapping is `EBUSY`.
 - An ordinary tmpfs file has a fixed `F_SEAL_SEAL`: `F_GET_SEALS` returns it and adding a
   valid seal fails with `EPERM`. Only memfds need entries in `Kernel::seals`.
 - Boot: with host stdio, fds 0–2 wrap the host's fds (`FileKind::Host`); with a console, one PTY
   slave description on all three.
+- A pidfd records a stable group identity and the target TID. Leader lookups follow the same
+  group across exec, while non-leaders also require the original task at its original TID.
 - ioctl: `O_PATH` is `EBADF`; then render-node DRM requests (`'d'`, `syscall/gpu.rs`),
+  pagemap-only `PAGEMAP_SCAN` using the mm captured at open, maps-only `PROCMAP_QUERY`,
   `FIOCLEX`/`FIONCLEX`/`FIONBIO`/`FIOASYNC`, the clone and dedupe requests (`kernel/fileio`),
   socket owners and `FIONREAD` on regular inodes (store, tmpfs, procfs, sysfs, nsfs, FUSE
   files and message queues whose stat is a regular file: the size less the position, as an int,
-  negative past the end) come before dispatch by kind (nsfs, `/dev/fuse`, seccomp
+  negative past the end) come before dispatch by kind (pidfd namespace requests, nsfs, `/dev/fuse`, seccomp
   listeners, terminals, sockets, loop devices, pipe and inotify `FIONREAD`, the random device);
   host fds pass only 15 termios, termios2, window-size and `FIONREAD` requests to the host.
   Anything else is `ENOTTY`, counted as an unimplemented path unless Linux refuses it there too
@@ -147,15 +164,23 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 
 ### Opening
 
+- `openat` and `openat2` reject `O_CREAT|O_DIRECTORY` before reading the path. Legacy
+  `openat` ignores creation flags with `O_PATH`.
+- `F_DUPFD_QUERY` compares the two open descriptions by identity. `F_CREATED_QUERY` reads
+  `OpenFile::created`, set when the open created a named file and shared by duplicates.
+  Independent reopens, unnamed tmpfiles and memfds start with the bit clear.
 - `open_path_with` (openat, openat2, `create_exclusive`): when `O_CREAT` is set with `res == 0`
   and a plain final component (no trailing slash, `.` or `..`), resolves the parent once via
-  `resolve_parent_with`: missing store entries create directly without re-walking, existing
-  non-symlink (or `O_CREAT|O_EXCL`) store entries resolve only the final component, and other cases
-  (symlinks without `O_EXCL`, non-store parents) fall back to the full walk to preserve cumulative
-  40-symlink `ELOOP` counting. `display_path` is deferred until after `open_store`/`open_pseudo`/
-  `open_overlay`/`fuse::open` succeed (skipped on errors, `OpenFd`/`OpenExe` reopens, `NsFile` and
-  non-devpts PTY slaves), with a root-level shortcut gated on store `ROOT` or `Pseudo` root so
-  unlinked chroot roots retain ` (deleted)`. On create, `may_create` (search, `EEXIST`,
+  `resolve_parent_open`: missing store entries create directly without re-walking, existing
+  non-symlink (or `O_CREAT|O_EXCL`) store entries resolve only the final component via
+  `walk_resolve_open`, and other cases (symlinks without `O_EXCL`, non-store parents) fall back to
+  the full `walk_resolve_open` walk to preserve cumulative 40-symlink `ELOOP` counting (threading
+  `no_links = (links == 0)` and keeping `no_links = false` on dangling-symlink `O_CREAT` targets).
+  `display_path` is deferred until after `open_store`/`open_pseudo`/`open_overlay`/`fuse::open`
+  succeed (skipped on errors, `OpenFd`/`OpenExe` reopens, `NsFile` and non-devpts PTY slaves),
+  returning `Some(Rc::from(path))` directly for clean canonical absolute paths under
+  `Node::Store(_, ROOT)` when `no_links && found.is_some()`, else using a root-level shortcut gated
+  on store `ROOT` or `Pseudo` root so unlinked chroot roots retain ` (deleted)`. On create, `may_create` (search, `EEXIST`,
   `EROFS`, write+search) and create with the requested mode limited by the parent default ACL or the
   umask (`kernel/cred`: setgid stripped before the umask, setgid directories); a just-created file
   skips permission checks and truncation. `O_PATH` gives a `FileKind::Path` (`O_DIRECTORY` on a
@@ -181,19 +206,21 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - FUSE nodes are opened and created by `kernel/fuse` (the daemon's open and create); a file
   created that way is not checked again.
 - Pseudo nodes: nsfs writes `EPERM` first; permission from the synthetic stat, except `/proc/sys`
-  (`kernel/sysctl`'s `test_perm` and `net.*`/`user.max_*` rules) and a thread group's own live
+  (`kernel/sysctl`'s `test_perm` and network, IPC and `user.max_*` rules) and a thread group's own live
   `fd/`/`fdinfo/` directories for non-write opens (`pseudo::allows_own_proc_dir`, matching Linux's
   `proc_fd_permission` when non-dumpable); `O_TRUNC` asks
   for write; the ptrace read check for `mem`, `auxv`, `environ`, `maps`, `smaps`, `smaps_rollup`
   and `pagemap` (requiring `pseudo::pid_exists_in` matching the pinned `ProcId`, so `/proc/<tid>`
-  works, a reused pid or exited non-leader thread is `ESRCH`, and `mem`, `pagemap` and `environ`
-  all pin a weak `Mm` when live while leaving `None` for an unreaped zombie leader so open succeeds
-  and reads/writes return EOF, matching Linux 6.1); `setgroups` writes also need `CAP_SYS_ADMIN` over the
+  works and a reused pid or exited non-leader thread is `ESRCH`). Before the ptrace check,
+  `mem`, `pagemap`, `environ`, `auxv` and `smaps_rollup` require a live named task (`ESRCH`).
+  The first three hold a weak `Mm` and read EOF once it is freed. A zombie leader's `maps` and
+  `smaps` can still open and read EOF; `setgroups` writes also need `CAP_SYS_ADMIN` over the
   target's user namespace; nodev and the device filter for PTYs; `O_DIRECT` `EINVAL`;
   `EISDIR`/`ENOTDIR`/`EROFS`; `EACCES` for writes the filesystem does not allow except read-only
   procfs files outside `/proc/sys`, which root opens and whose writes fail (`kernel/procfs`).
-  Content is generated at open, and the opener's credentials are kept for regeneration and id-map
-  writes.
+  Most content is generated at open. `vm.memfd_noexec` defers generation until the read so an
+  inherited descriptor follows the reader's active PID namespace. The opener's credentials are
+  kept for regeneration and id-map writes.
 - Magic links to nameless targets — `/proc/<pid>/fd/N` of a deleted or memfd file, a pipe or a host
   fd (`OpenFd`), `/proc/<pid>/exe` of a deleted program (`OpenExe`) — skip the synthetic stat and
   go to `reopen`/`reopen_exe`: a regular file checks seals (`kernel/fileio`) for `O_TRUNC` with a
@@ -206,14 +233,16 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   `pipe:[<n>]`) and records an `Opened` when the target has an inotify key. A writable reopen of a memfd lacks the original
   `pseudo` flag and counts as a writer (exec `ETXTBSY`) as on Linux. Linked targets resolve to store or overlay
   nodes and get the normal checks. Named FIFO opens and reopens each retain a last-close record.
-- File handles: `name_to_handle_at` (`AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`, and 6.5's
-  `AT_HANDLE_FID` ignored) encodes store nodes only (else `EOPNOTSUPP`) as 8 bytes of type 1 holding
-  the inode number, and returns the mount id; over 128 bytes is `EINVAL`, too small `EOVERFLOW`.
+- File handles: `name_to_handle_at` (`AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`, `AT_HANDLE_MNT_ID_UNIQUE`
+  `0x001`, and 6.5's `AT_HANDLE_FID` ignored) encodes store nodes only (else `EOPNOTSUPP`) as 8 bytes of type 1 holding
+  the inode number, and writes either 64-bit `Mount::unique_id` (with `AT_HANDLE_MNT_ID_UNIQUE`) or the
+  legacy 32-bit mount id into `*mount_id`; over 128 bytes is `EINVAL`, too small `EOVERFLOW`.
   `open_by_handle_at` needs `CAP_DAC_READ_SEARCH` in the initial user namespace (`EPERM`), a size
   of 1 to 128 (`EINVAL`) and a store node from the mount fd or the cwd (`AT_FDCWD`); a wrong handle, a missing or unlinked
   inode, or an inode belonging to a different store/tmpfs superblock (`Vfs::store_sb_root` vs
   `Store::tree_root`) is `ESTALE`. It opens the inode on that mount through `open_store` with every
-  check. An ordinary handle open reports `IN_OPEN` and truncation reports `IN_MODIFY` first.
+  check. Handle opens retain one connected store dentry when available. A regular truncating
+  open reports `IN_OPEN` to the parent and inode watches, then `IN_MODIFY` to both.
   An `O_PATH` handle open checks `O_DIRECTORY` and tracks the inode with a zero close mask.
   Neither path sets a display path. For fdinfo and empty-path statx, `mnt_id` is the node’s
   mount when there is a node and `ANON_MOUNT` otherwise.
@@ -225,15 +254,18 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
 - `O_TMPFILE` (`open_tmpfile`, Linux 6.1's `do_tmpfile`/
   `vfs_tmpfile`) is supported on store and tmpfs directories (invalid flag combinations `EINVAL`,
   non-directories `ENOTDIR`, read-only mounts `EROFS`, missing `MAY_WRITE|MAY_EXEC` `EACCES`,
-  unsupported filesystems `EOPNOTSUPP`, `O_DIRECT` on tmpfs `EINVAL`); it creates an unlinked
+  unsupported filesystems `EOPNOTSUPP`); it allocates a persistent store inode even on tmpfs and creates an unlinked
   `nlink == 0` regular file with caller fsuid and the requested permissions. Parent setgid affects group
   ownership. Default ACL or umask shapes permissions, and inheritable inode flags are copied.
   It tracks tmpfs quota in
-  `Tmpfs::unlinked`, allows linking once via `linkat` (`AT_EMPTY_PATH` with `CAP_DAC_READ_SEARCH`,
-  or `/proc/self/fd/N` with `AT_SYMLINK_FOLLOW`) unless `O_EXCL` was set, and reaps unlinked
-  host objects via `Store::release_tmpfile` when the last reference closes. `O_DIRECT` (6.1's `direct_IO` check, before
-  the file's own open) accepts regular files on mounts other than tmpfs, block devices and sockets;
-  opening a store socket still returns `ENXIO`. Directories, tmpfs files, character devices,
+  `Tmpfs::unlinked`, allows linking once via `linkat` (`AT_EMPTY_PATH` with matching opener
+  credentials or `CAP_DAC_READ_SEARCH` in the opener's user namespace, or `/proc/self/fd/N` with
+  `AT_SYMLINK_FOLLOW`) unless `O_EXCL` was set, and reaps unlinked
+  linkable host objects via `Store::release_tmpfile` when the last reference closes. First link into
+  tmpfs adopts the metadata into that Store's ephemeral namespace while retaining the original inode
+  number and host object in `objects/`. The `O_DIRECT` check
+  accepts regular files on store and tmpfs mounts (including unnamed files), block devices and sockets.
+  Opening a store socket still returns `ENXIO`. Directories, character devices,
   FIFOs and synthetic files are `EINVAL` for direct I/O.
 
 ### Character devices
@@ -319,6 +351,11 @@ and timerfd (`kernel/poll`); inotify (`kernel/inotify`); native AIO (`kernel/aio
   rules and `kernel/vfs`'s tmpfs hooks; no code may hold an `OpenFile` borrow across a BKL release
   or wait (`kernel/fileio`'s `rehome` skips borrowed descriptions), and handles retired by `rehome`
   or `follow_copy_up` stay on `OpenFile` until close.
+
+## Confirmed bugs / technical debt
+
+- Reopening an ordinary FUSE file through `/proc/self/fd` returns `ENXIO`, including with
+  `O_TRUNC`. The open fails before it can report events.
 
 ## Open questions
 

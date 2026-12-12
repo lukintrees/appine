@@ -329,8 +329,14 @@ static enum appine_exit recover(struct guard *g, struct appine_cpu *cpu)
 {
     if (read_fpcr() != g->fpcr)
         write_fpcr(g->fpcr);
-    if (cpu)
+    if (cpu) {
         cpu->dbt_fp_loaded = 0;
+        /* A host fault inside dbt_table_lookup or emit_lookup can leave dbt_lookup_seq odd;
+         * advance it so table_publish never spins forever against fault recovery. */
+        uint32_t seq = __atomic_load_n(&cpu->dbt_lookup_seq, __ATOMIC_RELAXED);
+        if (seq & 1u)
+            __atomic_store_n(&cpu->dbt_lookup_seq, seq + 1u, __ATOMIC_RELEASE);
+    }
     while (g->nlocks) {
         g->nlocks--;
         g->locks[g->nlocks].release(g->locks[g->nlocks].lock);
@@ -381,6 +387,12 @@ enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_c
     enum appine_exit r = fn(ctx, cpu);
     g->armed = 0;
     return r;
+}
+
+bool appine_guard_armed(void)
+{
+    struct guard *g = tls_guard;
+    return g && g->armed;
 }
 
 void appine_host_fault_last(struct appine_host_fault *out)

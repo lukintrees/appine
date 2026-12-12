@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -98,11 +98,11 @@
 
 ### D12: Android service and provider tests observe their external contracts
 
-- **What**: List enough entries to exercise JNI reference lifetime, edit passwd to invalidate the auto root, and distinguish notifications with remapped host ports.
-- **Why**: Small listings and fixed account fixtures miss these regressions.
-- **Tradeoffs**: Provider and service cases exercise framework state.
-- **Watch out**: A remapping must preserve the distinct notification keys.
-- **Source**: ae1e05e0
+- **What**: Exercise large JNI directory listings and passwd-driven root changes, and check listen-event JNI rows, address formatting and fallback, distinct notifications and copy intents for remapped ports, and clipboard denial while locked.
+- **Why**: Small listings and fixed accounts miss provider regressions, while an intact notification key alone cannot establish that the displayed address or clipboard action is correct.
+- **Tradeoffs**: The tests use Android framework state, injected addresses for repeatable selection, and a network channel fixture that mirrors production’s `IMPORTANCE_HIGH`.
+- **Watch out**: The identity check does not exercise heads-up display, and emulator results give limited coverage of vendor networks and biometric prompts.
+- **Source**: ae1e05e0, 58c1ea37, 118e3d96
 
 ### D13: Per-start configuration degradation is verified in JVM unit and isolated-store instrumentation tests
 
@@ -111,3 +111,67 @@
 - **Tradeoffs**: Instrumentation execution requires a device or emulator with pre-fetched `target/` assets while JVM tests cover only pure-Kotlin orchestration, with minor indirection through local test helpers.
 - **Watch out**: `MachineTest.degradedPerStartConfigAllowsExistingStoreToBoot` has been compile- and lint-checked only and still needs on-device execution.
 - **Source**: 12ac97cf, f7d164db
+
+### D14: Batched per-start preparation adds `FakeStoreAccess` JVM tests and `StartPreparation` checks
+
+- **What**: `MachineTest.degradedPerStartConfigAllowsExistingStoreToBoot` consumes `StartPreparation` and asserts `openRcDone == false`, while three new `StartConfigTest` cases over `FakeStoreAccess` verify unchanged-asset skipping, upgrade rewrites, obstructed `openrc-setup-done` fallback, and fail-fast versus degraded error handling.
+- **Why**: Batched `prepareStart` return values, write skipping, upgrade overwrites, and marker fallback behavior require deterministic regression coverage.
+- **Tradeoffs**: JVM unit tests mock `StoreAccess` rather than exercising the JNI `withStore` bridge directly.
+- **Watch out**: `MachineTest` instrumentation was compile- and lint-checked only and still requires execution on an ARM64 emulator or device.
+- **Source**: 641769ab
+
+### D15: `TerminalResizeTest` keeps software pixel checks and adds hardware `RenderNode` recording coverage
+
+- **What**: `TerminalResizeTest` retains its software `sameAs()` preview tests unchanged, lifts `renderer`, `rowNodes`, and `drawHardware` helpers onto `Fixture`, and adds `hardwareRecordingPopulatesAndRecoversAfterDiscard` to test viewport `RenderNode` population and recovery after `discardDisplayLists()`.
+- **Why**: Software `Canvas(Bitmap)` draws only exercise `VtRenderer`'s software fallback and leave hardware `RenderNode` recording and discard recovery untested in instrumentation.
+- **Tradeoffs**: The hardware test verifies display-list population and recovery rather than GPU-rasterized pixels.
+- **Watch out**: The new instrumentation case was compile- and lint-checked only and still requires `connectedDebugAndroidTest` on a device or emulator.
+- **Source**: e98ff62c
+
+### D16: Mode 2026 shell-integration tests assert incremental redraws after holds
+
+- **What**: `VtShellIntegrationTest.twoPhaseFrameCaptureHandlesSyncHoldAndConcurrentOutput` asserts `dirty != VtFrame.DIRTY_FULL` and `rowCount < rows` on both `afterHold` and `burstFrame`.
+- **Why**: Text-only visibility assertions would not catch regressions that fall back to full-screen redraws after synchronized-output holds.
+- **Tradeoffs**: Assertions run inside the existing test case with negligible overhead.
+- **Watch out**: The updated test was compile-checked via `assembleDebugAndroidTest` only and still needs `connectedDebugAndroidTest` on a device or emulator.
+- **Source**: 2f321b12
+
+### D17: Package-source tests switch presets on installed Alpine and Debian systems
+
+- **What**: Exercise Alpine preset changes against stale selections, guest edits, symlinks and deleted files in an isolated store, and switch both Debian source URIs after import.
+- **Why**: Reading the live files catches accidental overwrites of later guest edits and partial Debian updates.
+- **Tradeoffs**: The Debian case requires the pinned rootfs tarball.
+- **Watch out**: Correct file contents do not establish that the selected mirror is reachable.
+- **Source**: b7f8f58f
+
+### D18: Bash history tests recall a command after abrupt shell death
+
+- **What**: Send `SIGKILL` to Bash in an isolated Alpine store, restart the guest, and execute the command recalled with Up in a fresh login.
+- **Why**: A clean shell exit would save history and conceal a lost command.
+- **Tradeoffs**: The automated case keeps the Android instrumentation process alive across the guest restart.
+- **Watch out**: Android process and activity restoration still need a separate app-level force-stop check.
+- **Source**: 35c0736b
+
+### D19: Terminal input tests cover IME shadow-buffer diffing and unsafe replacements
+
+- **What**: `TerminalInputTest` updates `replacementIsDeliveredImmediatelyAndNotReplayedOnFinish` for the mirrored `editable` buffer and adds six cases covering `replaceText` diffs, `setComposingRegion` replacement and undo-commit preedit, selection swipe-to-delete, emoji surrogate pairs, CJK composition after committed text, Backspace/Enter/extra-key sync, and unsafe `replaceText` confirmation without premature deletions.
+- **Why**: Shadow-buffered IME diffing, batch edits, code-point deletion, CJK preedit, key synchronization, and unsafe replacement handling require automated regression coverage against the real `VtView` connection and native encoder.
+- **Tradeoffs**: Instrumentation drives `InputConnection` directly rather than automating vendor keyboard UIs.
+- **Watch out**: Verified on `Pixel_10_Pro_Fold_API_37` and `Pixel_4a_API_34`, leaving physical devices and third-party keyboards outside automated coverage.
+- **Source**: 9de434e3
+
+### D20: English keyboard tests check default-off persistence and `EditorInfo.hintLocales`
+
+- **What**: `TerminalInputTest.englishKeyboardSettingControlsHintLocales` (using an isolated `ContextWrapper`) and `SearchExtraKeysInstrumentedTest.englishKeyboardSettingUpdatesSearchFieldHintLocales` verify `Settings` default-off persistence, `EditorInfo.hintLocales` propagation in `VtView` and `SearchBarView`, password-mode coexistence, and the absence of `IME_FLAG_FORCE_ASCII`.
+- **Why**: Default English keyboard preference propagation across both input surfaces needs regression coverage without forcing ASCII-only layouts.
+- **Tradeoffs**: Tests inspect `EditorInfo.hintLocales` directly rather than driving real IME layouts, and were not executed on a device in that change.
+- **Watch out**: Run `connectedDebugAndroidTest` on a device or emulator alongside manual Gboard and CJK IME checks before release.
+- **Source**: 30970360
+
+### D21: Backup tests cover atomic swaps, wake locks, round-trip boot, isolation, and toast notices
+
+- **What**: `BackupUnitTest`, `TerminalServiceLifecycleTest`, and five `BackupTest` instrumentation cases exercise atomic store swaps, error mapping, backup wake locks, round-trip guest boot, rollback, Privacy cross-purpose isolation, store-lock exclusion, and `TerminalService.Notice` toast-flag assertions across backup outcomes.
+- **Why**: Guest system backup spans JNI fd duplication, atomic filesystem swaps, `Rootfs.access` locking, Privacy isolation, and `TerminalService` lifecycle and toast notices, requiring both fast JVM tests and emulator coverage.
+- **Tradeoffs**: Emulator tests use `Uri.fromFile` and local `ParcelFileDescriptor` rather than interactive SAF pickers or biometrics, and the `Notice.toast` update was compile-checked only without re-running on an emulator.
+- **Watch out**: Provider-specific SAF quirks, real biometric prompts, and on-device `Toast.LENGTH_LONG` rendering under Privacy mode or activity transitions remain outside automated instrumentation coverage.
+- **Source**: 7c8c57c9, 8ec2095f

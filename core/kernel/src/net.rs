@@ -39,6 +39,9 @@ pub(crate) const IPPROTO_UDP: i32 = 17;
 pub(crate) const IPPROTO_MPTCP: i32 = 262;
 const IPPROTO_ICMPV6: i32 = 58;
 
+pub(crate) const SO_PASSPIDFD: i32 = 76;
+pub(crate) const SO_PEERPIDFD: i32 = 77;
+
 /// A guest socket.
 pub(crate) enum Socket {
     Inet(InetSocket),
@@ -99,6 +102,8 @@ pub(crate) struct InetSocket {
     /// `SO_RCVTIMEO`, `SO_SNDTIMEO`: we emulate blocking, so we also handle the timeouts.
     pub rcvtimeo: Option<Duration>,
     pub sndtimeo: Option<Duration>,
+    /// Stored locally even on hosts predating SO_PASSPIDFD.
+    pub passpidfd: bool,
     /// Which interface the traffic counts on ([`crate::traffic`]), only once the local address is
     /// settled.
     pub route: Option<crate::traffic::Route>,
@@ -226,6 +231,7 @@ impl InetSocket {
             answered: 0,
             rcvtimeo: None,
             sndtimeo: None,
+            passpidfd: false,
             route: None,
             opening: false,
             net: None,
@@ -339,7 +345,7 @@ pub(crate) fn is_local(addr: &[u8]) -> bool {
     if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }
-    appine_hal::net::interfaces().iter().any(|i| {
+    crate::netdev::host_interfaces().iter().any(|i| {
         i.addrs.iter().any(|(_, a, _)| {
             let own = match a.len() {
                 4 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&a[..]).unwrap())),
@@ -638,7 +644,7 @@ impl NetlinkDump {
 pub(crate) struct DumpMessages {
     /// `(message, end_section)`: when `end_section` is true, packing stops after this message so
     /// the next section (e.g. next address family or trailing `NLMSG_DONE`) starts in a fresh
-    /// datagram, matching Linux 6.1's `rtnl_dump_all` / `netlink_dump`.
+    /// datagram, matching Linux 6.12's `rtnl_dump_all` / `netlink_dump`.
     msgs: VecDeque<(Vec<u8>, bool)>,
     /// Sum of `m.len()` across `msgs`, for O(1) `SO_RCVBUF` accounting.
     bytes: usize,
@@ -665,10 +671,11 @@ impl DumpMessages {
         }
     }
 
-    /// Appends one message, ending the current section only when `end_section` is true.
-    fn push(&mut self, msg: Vec<u8>, end_section: bool) {
-        self.bytes = self.bytes.saturating_add(msg.len());
-        self.msgs.push_back((msg, end_section));
+    /// Packs the terminator with the final records when they fit in one datagram.
+    fn with_done(records: impl IntoIterator<Item = Vec<u8>>, done: Vec<u8>) -> Self {
+        let mut out = Self::new();
+        out.push_section(records.into_iter().chain([done]));
+        out
     }
 
     fn is_empty(&self) -> bool {
@@ -763,6 +770,10 @@ pub(crate) struct NetlinkSocket {
     pub passcred: bool,
     /// `SO_SNDTIMEO`: recorded only (sending to the kernel never waits).
     pub sndtimeo: Option<Duration>,
+    /// Validated classic BPF instructions (eight bytes each) for `SO_GET_FILTER`.
+    pub filter: Option<Vec<u8>>,
+    /// Once set by `SO_LOCK_FILTER`, prevents filter attachment and detachment.
+    pub filter_locked: bool,
     /// The generic `SOL_SOCKET` options it only records.
     pub opts: SockOpts,
     /// Creator's filesystem UID (`sock_i_uid`).
@@ -793,6 +804,8 @@ impl NetlinkSocket {
             flags: 0,
             passcred: false,
             sndtimeo: None,
+            filter: None,
+            filter_locked: false,
             opts: SockOpts::default(),
             uid: 0,
             gid: 0,
@@ -897,7 +910,7 @@ impl NetlinkSocket {
     }
 
     /// How many multicast groups the protocol has (Linux's `nl_table[].groups`: at least 32,
-    /// and `RTNLGRP_MAX` for `NETLINK_ROUTE` on 6.1).
+    /// and `RTNLGRP_MAX` for `NETLINK_ROUTE` on 6.12).
     pub fn ngroups(&self) -> u32 {
         if self.protocol == NETLINK_ROUTE {
             36
@@ -1026,7 +1039,7 @@ impl NetlinkSocket {
         };
         let strict = self.strict();
         match ty {
-            // As on Linux 6.1/6.8, links form one dump section, addresses one section per address
+            // As on Linux 6.12, links form one dump section, addresses one section per address
             // family (IPv4 first for AF_UNSPEC), and NLMSG_DONE its own trailing section; each
             // section is packed on demand to fit the reader's receive buffer. When filtering by
             // IFLA_MASTER or IFLA_LINKINFO's kind, the messages carry NLM_F_DUMP_FILTERED
@@ -1073,6 +1086,7 @@ impl NetlinkSocket {
                         .iter()
                         .filter(|l| !filtered || l.index() as i32 == filter_if)
                         .flat_map(|l| match l {
+                            Link::Host(i) if f == AF_INET => host.ipv4_addresses(i),
                             Link::Host(i) => addr_messages(i, f as u8),
                             Link::Virt(v, _) => crate::netdev::addr_messages(v, f),
                         })
@@ -1176,7 +1190,7 @@ impl NetlinkSocket {
                     None => vec![self.err_ack(req, ENODEV, None)],
                 }
             }
-            // As on Linux 6.1/6.8, each address family's routes form one dump section, followed by
+            // As on Linux 6.12, each address family's routes form one dump section, followed by
             // NLMSG_DONE, packed on demand to the caller's receive buffer.
             RTM_GETROUTE if dump => {
                 let f = match parse_route_dump(req, strict) {
@@ -1234,7 +1248,7 @@ impl NetlinkSocket {
                     Err((e, msg)) => vec![self.err_ack(req, e, msg)],
                 }
             }
-            // Rules form one dump section, followed by NLMSG_DONE, packed on demand.
+            // fib_nl_dumprule can finish in the datagram containing the last rule.
             RTM_GETRULE if dump => {
                 if strict && let Err((e, m)) = check_rule_dump(req) {
                     return self.dump_err(seq, e, false, m);
@@ -1243,9 +1257,10 @@ impl NetlinkSocket {
                 if rules.is_empty() {
                     return self.dump_err(seq, EAFNOSUPPORT, false, None);
                 }
-                let mut out = DumpMessages::new();
-                out.push_section(rules.iter().map(|m| reply(RTM_NEWRULE, NLM_F_MULTI, m)));
-                out.push_section([self.done_msg(seq, 0, false, None)]);
+                let out = DumpMessages::with_done(
+                    rules.iter().map(|m| reply(RTM_NEWRULE, NLM_F_MULTI, m)),
+                    self.done_msg(seq, 0, false, None),
+                );
                 vec![NetlinkItem::dump(out)]
             }
             // Network namespace numbers (`ip netns list`): assigned to the namespace of the peer
@@ -1590,6 +1605,11 @@ pub(crate) struct ConfigureResult {
 pub(crate) trait Host {
     /// The host's network interfaces.
     fn interfaces(&self) -> Vec<Interface>;
+    /// IPv4 address messages for a base interface, including namespace loopback labels.
+    fn ipv4_addresses(&self, iface: &Interface) -> Vec<Vec<u8>> {
+        addr_messages(iface, AF_INET as u8)
+    }
+
     /// The traffic counters of an interface ([`crate::traffic`]).
     fn stats(&self, name: &str) -> IfStats;
     /// The routes of the host's main table; when None they are synthesized from the interface
@@ -1838,7 +1858,7 @@ pub(crate) fn operstate(i: &Interface) -> u8 {
 /// The `RTM_NEWADDR`s on one interface (Linux's `inet_fill_ifaddr`, `inet6_fill_ifaddr`,
 /// attributes in the same order). Addresses are all taken as never expiring (`IFA_F_PERMANENT`,
 /// `ip addr` shows forever); their creation and update times are not known and are 0.
-fn addr_messages(i: &Interface, family: u8) -> Vec<Vec<u8>> {
+pub(crate) fn addr_messages(i: &Interface, family: u8) -> Vec<Vec<u8>> {
     // struct ifa_cacheinfo: preferred, valid (all ones is permanent), cstamp, tstamp
     let mut cacheinfo = [0xffu8; 16];
     cacheinfo[8..].fill(0);
@@ -1988,6 +2008,7 @@ impl Snapshot {
         for f in [AF_INET, AF_INET6] {
             for l in &links {
                 addrs.extend(match l {
+                    Link::Host(i) if f == AF_INET => host.ipv4_addresses(i),
                     Link::Host(i) => addr_messages(i, f as u8),
                     Link::Virt(v, _) => crate::netdev::addr_messages(v, f),
                 });
@@ -2189,7 +2210,7 @@ fn without_stats(m: &[u8]) -> (&[u8], Vec<(u16, &[u8])>) {
 const GENL_ID_CTRL: u16 = 0x10;
 /// Message types below this are netlink's own control messages (`NLMSG_NOOP` and so on).
 const NLMSG_MIN_TYPE: u16 = 0x10;
-/// The rtnetlink message types Linux 6.1 knows (`RTM_BASE` to `RTM_MAX`): their lowest two bits
+/// The rtnetlink message types Linux 6.12 knows (`RTM_BASE` to `RTM_MAX`): their lowest two bits
 /// tell new, delete, get and set apart.
 const RTM_BASE: u16 = 16;
 const RTM_MAX: u16 = 123;
@@ -2261,9 +2282,10 @@ fn generic_request(req: &[u8], pid: u32, cap: bool, ext: bool) -> Vec<NetlinkIte
                 // As on Linux, NLMSG_DONE shares the datagram with nlctrl when both fit in the
                 // caller's buffer, and splits cleanly onto the next recv when the buffer is smaller.
                 CTRL_CMD_GETFAMILY if dump => {
-                    let mut out = DumpMessages::new();
-                    out.push(reply(GENL_ID_CTRL, NLM_F_MULTI, &nlctrl_family()), false);
-                    out.push(reply(NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes()), true);
+                    let out = DumpMessages::with_done(
+                        [reply(GENL_ID_CTRL, NLM_F_MULTI, &nlctrl_family())],
+                        reply(NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes()),
+                    );
                     Ok(Some(NetlinkItem::dump(out)))
                 }
                 CTRL_CMD_GETFAMILY => parse_nlctrl_attrs(req)
@@ -2278,11 +2300,10 @@ fn generic_request(req: &[u8], pid: u32, cap: bool, ext: bool) -> Vec<NetlinkIte
                     .and_then(|a| {
                         a.check_nlctrl(true).map_err(|e| (e, None, None))?;
                         let msgs = nlctrl_policy(a.op).ok_or((ENOENT, None, a.op_offs))?;
-                        let mut out = DumpMessages::new();
-                        for m in msgs {
-                            out.push(reply(GENL_ID_CTRL, NLM_F_MULTI, &m), false);
-                        }
-                        out.push(reply(NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes()), true);
+                        let out = DumpMessages::with_done(
+                            msgs.iter().map(|m| reply(GENL_ID_CTRL, NLM_F_MULTI, m)),
+                            reply(NLMSG_DONE, NLM_F_MULTI, &0i32.to_le_bytes()),
+                        );
                         Ok(Some(NetlinkItem::dump(out)))
                     }),
                 _ => Err((EOPNOTSUPP, None, None)),
@@ -2522,7 +2543,7 @@ const DCCPDIAG_GETSOCK: u16 = 19;
 /// `SOCK_DIAG_BY_FAMILY` and `SOCK_DESTROY`, which start with a `sock_diag_req` (family, protocol).
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
-/// Linux 6.1's `AF_MAX`.
+/// Linux 6.12's `AF_MAX`.
 const AF_MAX: u8 = 46;
 
 /// Answers one request `req` (the whole message) on `NETLINK_SOCK_DIAG` (Linux's
@@ -2992,7 +3013,7 @@ pub(crate) fn proc_snmp(
     out
 }
 
-/// The TcpExt fields in `/proc/net/netstat` (Linux 6.1's `snmp4_net_list`).
+/// The TcpExt fields in `/proc/net/netstat` (Linux 6.12's `snmp4_net_list`).
 const NETSTAT_TCP: &str = "SyncookiesSent SyncookiesRecv SyncookiesFailed EmbryonicRsts \
 PruneCalled RcvPruned OfoPruned OutOfWindowIcmps LockDroppedIcmps ArpFilter TW TWRecycled \
 TWKilled PAWSActive PAWSEstab DelayedACKs DelayedACKLocked DelayedACKLost ListenOverflows \
@@ -3017,7 +3038,8 @@ TCPACKSkippedSynRecv TCPACKSkippedPAWS TCPACKSkippedSeq TCPACKSkippedFinWait2 \
 TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPWinProbe TCPKeepAlive TCPMTUPFail \
 TCPMTUPSuccess TCPDelivered TCPDeliveredCE TCPAckCompressed TCPZeroWindowDrop TCPRcvQDrop \
 TCPWqueueTooBig TCPFastOpenPassiveAltKey TcpTimeoutRehash TcpDuplicateDataRehash \
-TCPDSACKRecvSegs TCPDSACKIgnoredDubious TCPMigrateReqSuccess TCPMigrateReqFailure";
+TCPDSACKRecvSegs TCPDSACKIgnoredDubious TCPMigrateReqSuccess TCPMigrateReqFailure \
+TCPPLBRehash TCPAORequired TCPAOBad TCPAOKeyNotFound TCPAOGood TCPAODroppedIcmps";
 
 /// The IpExt fields (`snmp4_ipextstats_list`).
 const NETSTAT_IP: &str = "InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts \
@@ -3395,7 +3417,7 @@ mod tests {
         assert_eq!(families.concat().len(), 128);
     }
 
-    /// Route and rule dumps: one datagram per address family, and NLMSG_DONE another one; the
+    /// Route dumps use one section per family and a separate DONE, rule dumps coalesce DONE; the
     /// neighbour table is empty; errors for unsupported requests attach the whole request, and
     /// acks attach only the message header.
     #[test]
@@ -3425,7 +3447,7 @@ mod tests {
         let r = ask(&dump(RTM_GETROUTE, AF_INET6));
         assert_eq!(r.len(), 2);
         let r = ask(&dump(RTM_GETRULE, AF_INET));
-        assert_eq!((r.len(), r[0].len(), r[1][0].0), (2, 3, NLMSG_DONE));
+        assert_eq!((r.len(), r[0].len(), r[0][3].0), (1, 4, NLMSG_DONE));
         let r = ask(&dump(RTM_GETNEIGH, 0));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0][0].0, NLMSG_DONE);
@@ -3445,6 +3467,42 @@ mod tests {
         let r = ask(&message(1, NLM_F_REQUEST | NLM_F_ACK, 9, 0, &[]));
         assert_eq!(r[0][0].1.len(), 4 + 16);
         assert_eq!(r[0][0].1[..4], 0i32.to_le_bytes());
+    }
+
+    #[test]
+    fn rtnetlink_dump_boundaries() {
+        let mut s = NetlinkSocket::new(NETLINK_ROUTE, SOCK_RAW);
+        assert_eq!((RTM_MAX, s.ngroups(), AF_MAX), (123, 36, 46));
+        let mut dump = |ty, family, budget| {
+            s.handle(
+                &message(ty, NLM_F_REQUEST | NLM_F_DUMP, 7, 0, &[family, 0, 0, 0]),
+                &NOTHING,
+            );
+            drain(&mut s, budget)
+        };
+        for family in [AF_INET as u8, 0] {
+            let full = dump(RTM_GETRULE, family, 4096);
+            assert_eq!(full.len(), 1);
+            let msgs = parse(&full[0]);
+            let (done, rules) = msgs.split_last().unwrap();
+            assert_eq!(done.0, NLMSG_DONE);
+            assert!(!rules.is_empty() && rules.iter().all(|m| m.0 == RTM_NEWRULE));
+            let rule_bytes = full[0].len() - (16 + done.1.len());
+            let split = dump(RTM_GETRULE, family, rule_bytes);
+            assert_eq!(split, [&full[0][..rule_bytes], &full[0][rule_bytes..]]);
+        }
+        for ty in [RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE] {
+            let datagrams = dump(ty, 0, 4096);
+            let (done, records) = datagrams.split_last().unwrap();
+            assert!(!records.is_empty());
+            assert!(
+                records
+                    .iter()
+                    .flat_map(|d| parse(d))
+                    .all(|m| m.0 != NLMSG_DONE)
+            );
+            assert_eq!(parse(done), [(NLMSG_DONE, vec![0; 4])]);
+        }
     }
 
     #[test]
@@ -3730,11 +3788,9 @@ mod tests {
     fn netlink_queue_caps_to_so_rcvbuf_and_reports_peer() {
         let mut s = NetlinkSocket::new(NETLINK_ROUTE, SOCK_RAW);
         // Minimum SO_RCVBUF is 2304 bytes
-        assert!(
-            s.opts
-                .set(8 /* SO_RCVBUF */, &1i32.to_le_bytes(), false, false)
-                == Some(Ok(()))
-        );
+        s.opts
+            .set(8 /* SO_RCVBUF */, &1i32.to_le_bytes(), false, false)
+            .unwrap();
         assert_eq!(s.opts.rcvbuf(), 2304);
         assert!(s.enqueue(vec![0u8; 800], 0));
         assert!(s.enqueue(vec![0u8; 800], 0));
@@ -4522,6 +4578,7 @@ pub(crate) struct SockOpts {
     keepalive: bool,
     oobinline: bool,
     no_check: bool,
+    passpidfd: bool,
     sndbuf: i32,
     rcvbuf: i32,
     priority: i32,
@@ -4542,6 +4599,7 @@ impl Default for SockOpts {
             keepalive: false,
             oobinline: false,
             no_check: false,
+            passpidfd: false,
             sndbuf: BUF_DEFAULT,
             rcvbuf: BUF_DEFAULT,
             priority: 0,
@@ -4569,8 +4627,6 @@ impl SockOpts {
 
     const DEBUG: i32 = 1;
     const REUSEADDR: i32 = 2;
-    const TYPE: i32 = 3;
-    const ERROR: i32 = 4;
     const DONTROUTE: i32 = 5;
     const BROADCAST: i32 = 6;
     const SNDBUF: i32 = 7;
@@ -4586,10 +4642,8 @@ impl SockOpts {
     const SNDLOWAT: i32 = 19;
     const SNDBUFFORCE: i32 = 32;
     const RCVBUFFORCE: i32 = 33;
-    const PROTOCOL: i32 = 38;
-    const DOMAIN: i32 = 39;
 
-    /// setsockopt at `SOL_SOCKET`; None when `name` is not one of these options. `admin` is
+    /// setsockopt at `SOL_SOCKET`. `admin` is
     /// `CAP_NET_ADMIN` in the initial user namespace (`SO_DEBUG`, the `FORCE` forms), `net_admin`
     /// `CAP_NET_RAW` or `CAP_NET_ADMIN` over the owner of the socket's network namespace
     /// (priorities above 6).
@@ -4599,38 +4653,9 @@ impl SockOpts {
         value: &[u8],
         admin: bool,
         net_admin: bool,
-    ) -> Option<Result<(), crate::errno::Errno>> {
+    ) -> Result<(), crate::errno::Errno> {
         use crate::errno::Errno;
-        let known = matches!(
-            name,
-            Self::DEBUG
-                | Self::REUSEADDR
-                | Self::TYPE
-                | Self::ERROR
-                | Self::DONTROUTE
-                | Self::BROADCAST
-                | Self::SNDBUF
-                | Self::RCVBUF
-                | Self::KEEPALIVE
-                | Self::OOBINLINE
-                | Self::NO_CHECK
-                | Self::PRIORITY
-                | Self::LINGER
-                | Self::BSDCOMPAT
-                | Self::REUSEPORT
-                | Self::RCVLOWAT
-                | Self::SNDBUFFORCE
-                | Self::RCVBUFFORCE
-                | Self::PROTOCOL
-                | Self::DOMAIN
-        );
-        if !known {
-            return None;
-        }
-        // Each of them takes an int
-        let Some(b) = value.get(..4) else {
-            return Some(Err(Errno::EINVAL));
-        };
+        let b = value.get(..4).ok_or(Errno::EINVAL)?;
         let val = i32::from_le_bytes(b.try_into().unwrap());
         let on = val != 0;
         // sock_set_sndbuf, __sock_set_rcvbuf: at most half of INT_MAX, then doubled
@@ -4640,7 +4665,7 @@ impl SockOpts {
         // the maximum)
         let capped = |v: i32| (v as u32).min(BUF_DEFAULT as u32) as i32;
         match name {
-            Self::DEBUG if on && !admin => return Some(Err(Errno::EACCES)),
+            Self::DEBUG if on && !admin => return Err(Errno::EACCES),
             Self::DEBUG => self.debug = on,
             Self::REUSEADDR => self.reuseaddr = on,
             Self::REUSEPORT => self.reuseport = on,
@@ -4649,26 +4674,27 @@ impl SockOpts {
             Self::KEEPALIVE => self.keepalive = on,
             Self::OOBINLINE => self.oobinline = on,
             Self::NO_CHECK => self.no_check = on,
+            SO_PASSPIDFD => self.passpidfd = on,
             Self::SNDBUF => self.sndbuf = sndbuf(capped(val)),
             Self::RCVBUF => self.rcvbuf = rcvbuf(capped(val)),
-            Self::SNDBUFFORCE | Self::RCVBUFFORCE if !admin => return Some(Err(Errno::EPERM)),
+            Self::SNDBUFFORCE | Self::RCVBUFFORCE if !admin => return Err(Errno::EPERM),
             Self::SNDBUFFORCE => self.sndbuf = sndbuf(val.max(0)),
             Self::RCVBUFFORCE => self.rcvbuf = rcvbuf(val.max(0)),
             Self::PRIORITY if !(0..=6).contains(&val) && !net_admin => {
-                return Some(Err(Errno::EPERM));
+                return Err(Errno::EPERM);
             }
             Self::PRIORITY => self.priority = val,
             Self::LINGER => match value.get(4..8) {
-                None => return Some(Err(Errno::EINVAL)),
+                None => return Err(Errno::EINVAL),
                 Some(_) if !on => self.linger.0 = false,
                 Some(secs) => self.linger = (true, i32::from_le_bytes(secs.try_into().unwrap())),
             },
             Self::RCVLOWAT => self.rcvlowat = if val < 0 { i32::MAX } else { val.max(1) },
             Self::BSDCOMPAT => {}
-            // Read-only
-            _ => return Some(Err(Errno::ENOPROTOOPT)),
+            // Read-only and unknown options.
+            _ => return Err(Errno::ENOPROTOOPT),
         }
-        Some(Ok(()))
+        Ok(())
     }
 
     /// getsockopt at `SOL_SOCKET`; None when `name` is not one of these options.
@@ -4683,6 +4709,7 @@ impl SockOpts {
             Self::KEEPALIVE => int(self.keepalive as i32),
             Self::OOBINLINE => int(self.oobinline as i32),
             Self::NO_CHECK => int(self.no_check as i32),
+            SO_PASSPIDFD => int(self.passpidfd as i32),
             Self::SNDBUF => int(self.sndbuf),
             Self::RCVBUF => int(self.rcvbuf),
             Self::PRIORITY => int(self.priority),

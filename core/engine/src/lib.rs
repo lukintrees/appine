@@ -126,6 +126,7 @@ pub struct CpuState {
     brk: [u64; HW_SLOTS],
     watch: [WatchSlot; HW_SLOTS],
     stlb_used: [u64; STLB_ENTRIES / 64],
+    itlb_used: [u64; ITLB_ENTRIES / 64],
     stlb: Stlb,
 }
 
@@ -221,6 +222,66 @@ unsafe extern "C" {
     fn appine_fpcr_write_mask() -> u64;
 
     fn appine_dbt_new(key: u64, regs: DbtRegs) -> *mut RawDbt;
+    fn appine_dbt_cache_fingerprint(regs: DbtRegs, out: *mut u64);
+    fn appine_dbt_block_count(dbt: *const RawDbt) -> usize;
+    fn appine_dbt_source_block_count(dbt: *mut RawDbt, source: *const DbtSource) -> usize;
+    fn appine_dbt_source_block_counts(
+        dbt: *mut RawDbt,
+        sources: *const DbtSource,
+        counts: *mut usize,
+        count: usize,
+    );
+    fn appine_dbt_source_has_blocks(dbt: *mut RawDbt, source: *const DbtSource) -> bool;
+    fn appine_dbt_export_source(
+        dbt: *mut RawDbt,
+        source: *const DbtSource,
+        base: *const u8,
+        base_len: usize,
+        min_blocks: usize,
+        min_host_bytes: usize,
+        out: *mut *mut u8,
+        len: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_merge_images(
+        a: *const u8,
+        a_len: usize,
+        b: *const u8,
+        b_len: usize,
+        source: *const DbtSource,
+        regs: DbtRegs,
+        out: *mut *mut u8,
+        len: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_import_templates(
+        buf: *const u8,
+        len: usize,
+        source: *const DbtSource,
+        regs: DbtRegs,
+        out: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_validate_image(
+        buf: *const u8,
+        len: usize,
+        source: *const DbtSource,
+        regs: DbtRegs,
+    ) -> c_int;
+    fn appine_dbt_prewarm_source(
+        dbt: *mut RawDbt,
+        mmu: *const RawMmu,
+        buf: *const u8,
+        len: usize,
+        source: *const DbtSource,
+        out: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_prewarm_validated(
+        dbt: *mut RawDbt,
+        mmu: *const RawMmu,
+        buf: *const u8,
+        len: usize,
+        source: *const DbtSource,
+        out: *mut usize,
+    ) -> c_int;
+    fn appine_dbt_buf_free(buf: *mut u8);
     fn appine_dbt_trim();
     fn appine_dbt_unmap_written();
     fn appine_dbt_written_bytes() -> u64;
@@ -793,13 +854,15 @@ pub struct DbtStats {
     pub ungrouped: u64,
     /// Blocks compiled with a strip-mined in-page fast loop.
     pub fast_loops: u64,
+    /// Hot multi-block traces compiled.
+    pub traces: u64,
 }
 
 /// Which host registers Tier 1's translated code takes for itself (the guest registers with the
 /// same numbers are kept in [`CpuState`] instead, and instructions referring to them need an
 /// extra load or store). Only affects speed.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DbtRegs {
     /// x16, x17, x26–x28: rarely used in compiler-generated code.
     #[default]
@@ -824,15 +887,140 @@ pub const MEMOP_MEMMOVE: u32 = 3;
 pub const MEMOP_MEMCMP: u32 = 4;
 pub const MEMOP_MEMCHR: u32 = 5;
 pub const MEMOP_STRNCMP: u32 = 6;
+pub const MEMOP_STRLEN: u32 = 7;
+pub const MEMOP_STRCMP: u32 = 8;
 
 /// A mapping that translations come from ([`DbtSpace::set_sources`]): a guest address range, and
 /// an identity (the file and its version) from which identical content can be concluded.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DbtSource {
     pub start: u64,
     pub len: u64,
     pub id: [u64; 5],
+}
+
+/// An engine-produced cache image. Import validates format, compatibility and integrity.
+pub struct DbtCacheImage(Vec<u8>);
+
+/// A [`DbtCacheImage`] whose format, build/runtime fingerprint, source header, XXH64 checksum,
+/// and records have been validated for `(source, regs)`. Because the image bytes are immutable,
+/// [`DbtSpace::prewarm_validated_source`] can install it without re-running byte validation.
+pub struct ValidatedDbtCacheImage {
+    image: DbtCacheImage,
+    source: DbtSource,
+    regs: DbtRegs,
+}
+
+impl ValidatedDbtCacheImage {
+    pub fn as_image(&self) -> &DbtCacheImage {
+        &self.image
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.image.as_bytes()
+    }
+
+    pub fn source(&self) -> &DbtSource {
+        &self.source
+    }
+
+    pub fn regs(&self) -> DbtRegs {
+        self.regs
+    }
+
+    pub fn into_inner(self) -> DbtCacheImage {
+        self.image
+    }
+}
+
+impl DbtCacheImage {
+    /// Wraps bytes read from the host's private executable cache.
+    ///
+    /// # Safety
+    /// The producer must be trusted to supply engine-generated host instructions. The cache
+    /// checksum detects accidental damage but cannot authenticate the producer.
+    pub unsafe fn from_trusted_storage(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Validates format, fingerprint, source header, XXH64 checksum, and all records for
+    /// `(source, regs)`. Pure-byte validation; safe to call off the kernel BKL.
+    pub fn validate(
+        self,
+        source: DbtSource,
+        regs: DbtRegs,
+    ) -> Result<ValidatedDbtCacheImage, Self> {
+        let buf = self.as_bytes();
+        let rc = unsafe { appine_dbt_validate_image(buf.as_ptr(), buf.len(), &source, regs) };
+        if rc == 0 {
+            Ok(ValidatedDbtCacheImage {
+                image: self,
+                source,
+                regs,
+            })
+        } else {
+            Err(self)
+        }
+    }
+
+    /// Validates and merges two images for the same source and register set.
+    /// Entries from `self` win on duplicate PCs. The merge requires no template arena.
+    pub fn merge(&self, other: &Self, source: &DbtSource, regs: DbtRegs) -> Option<Self> {
+        let mut out = std::ptr::null_mut();
+        let mut len = 0;
+        unsafe {
+            let rc = appine_dbt_merge_images(
+                self.0.as_ptr(),
+                self.0.len(),
+                other.0.as_ptr(),
+                other.0.len(),
+                source,
+                regs,
+                &mut out,
+                &mut len,
+            );
+            Self::from_engine_output(rc, out, len)
+        }
+    }
+
+    /// # Safety
+    /// A successful non-null output must contain `len` initialized bytes and be
+    /// releasable with `appine_dbt_buf_free`.
+    unsafe fn from_engine_output(rc: c_int, out: *mut u8, len: usize) -> Option<Self> {
+        if rc != 0 || out.is_null() {
+            return None;
+        }
+        unsafe {
+            let bytes = std::slice::from_raw_parts(out, len).to_vec();
+            appine_dbt_buf_free(out);
+            Some(Self(bytes))
+        }
+    }
+}
+
+pub fn dbt_cache_fingerprint(regs: DbtRegs) -> [u64; 4] {
+    let mut fp = [0; 4];
+    unsafe { appine_dbt_cache_fingerprint(regs, fp.as_mut_ptr()) };
+    fp
+}
+
+/// Imports validated clean templates into the process-global arena.
+#[allow(clippy::result_unit_err)]
+pub fn import_dbt_templates(
+    image: &DbtCacheImage,
+    source: &DbtSource,
+    regs: DbtRegs,
+) -> Result<usize, ()> {
+    let mut loaded = 0;
+    let buf = image.as_bytes();
+    let rc =
+        unsafe { appine_dbt_import_templates(buf.as_ptr(), buf.len(), source, regs, &mut loaded) };
+    (rc == 0).then_some(loaded).ok_or(())
 }
 
 /// The Tier 1 translations of one address space (code cache, translation table), shared by all
@@ -842,6 +1030,7 @@ pub struct DbtSource {
 pub struct DbtSpace {
     raw: NonNull<RawDbt>,
     key: u64,
+    regs: DbtRegs,
 }
 
 // SAFETY: the C side protects the shared parts with its own lock (dbt.c's struct appine_dbt)
@@ -849,6 +1038,112 @@ unsafe impl Send for DbtSpace {}
 unsafe impl Sync for DbtSpace {}
 
 impl DbtSpace {
+    pub fn block_count(&self) -> usize {
+        unsafe { appine_dbt_block_count(self.raw.as_ptr()) }
+    }
+
+    /// Counts live shared blocks contained in a single source, without reading the template arena.
+    pub fn source_block_count(&self, source: &DbtSource) -> usize {
+        unsafe { appine_dbt_source_block_count(self.raw.as_ptr(), source) }
+    }
+
+    /// Counts live shared blocks contained in each source in a single pass over the block table.
+    pub fn source_block_counts(&self, sources: &[DbtSource]) -> Vec<usize> {
+        let mut counts = vec![0; sources.len()];
+        if !sources.is_empty() {
+            unsafe {
+                appine_dbt_source_block_counts(
+                    self.raw.as_ptr(),
+                    sources.as_ptr(),
+                    counts.as_mut_ptr(),
+                    sources.len(),
+                );
+            }
+        }
+        counts
+    }
+
+    /// Reports whether any live or parked shared block lies inside a single source.
+    pub fn has_source_blocks(&self, source: &DbtSource) -> bool {
+        unsafe { appine_dbt_source_has_blocks(self.raw.as_ptr(), source) }
+    }
+
+    /// Exports clean templates for live blocks and carries forward previously persisted entries.
+    pub fn export_source(
+        &self,
+        source: &DbtSource,
+        base: Option<&DbtCacheImage>,
+        min_blocks: usize,
+        min_host_bytes: usize,
+    ) -> Option<DbtCacheImage> {
+        let base = base.map_or(&[][..], DbtCacheImage::as_bytes);
+        let mut out = std::ptr::null_mut();
+        let mut len = 0;
+        unsafe {
+            let rc = appine_dbt_export_source(
+                self.raw.as_ptr(),
+                source,
+                base.as_ptr(),
+                base.len(),
+                min_blocks,
+                min_host_bytes,
+                &mut out,
+                &mut len,
+            );
+            DbtCacheImage::from_engine_output(rc, out, len)
+        }
+    }
+
+    /// Verifies the saved guest words and installs matching blocks in one batch.
+    #[allow(clippy::result_unit_err)]
+    pub fn prewarm_source(
+        &self,
+        mmu: &Mmu,
+        source: &DbtSource,
+        image: &DbtCacheImage,
+    ) -> Result<usize, ()> {
+        let mut installed = 0;
+        let buf = image.as_bytes();
+        let rc = unsafe {
+            appine_dbt_prewarm_source(
+                self.raw.as_ptr(),
+                mmu.raw.as_ptr(),
+                buf.as_ptr(),
+                buf.len(),
+                source,
+                &mut installed,
+            )
+        };
+        (rc == 0).then_some(installed).ok_or(())
+    }
+
+    /// Verifies the saved guest words and installs matching blocks in one batch for an image that
+    /// already passed [`DbtCacheImage::validate`], skipping redundant XXH64 checksumming and
+    /// per-record format validation.
+    #[allow(clippy::result_unit_err)]
+    pub fn prewarm_validated_source(
+        &self,
+        mmu: &Mmu,
+        image: &ValidatedDbtCacheImage,
+    ) -> Result<usize, ()> {
+        if self.regs != image.regs {
+            return Err(());
+        }
+        let mut installed = 0;
+        let buf = image.as_bytes();
+        let rc = unsafe {
+            appine_dbt_prewarm_validated(
+                self.raw.as_ptr(),
+                mmu.raw.as_ptr(),
+                buf.as_ptr(),
+                buf.len(),
+                &image.source,
+                &mut installed,
+            )
+        };
+        (rc == 0).then_some(installed).ok_or(())
+    }
+
     /// The most ranges [`DbtSpace::set_sources`] records.
     pub const SOURCES: usize = 64;
 
@@ -858,7 +1153,7 @@ impl DbtSpace {
     /// the instance is also recorded under it when it goes back to the pool.
     pub fn new(key: u64, regs: DbtRegs) -> Option<Arc<Self>> {
         NonNull::new(unsafe { appine_dbt_new(key, regs) })
-            .map(|raw| Arc::new(DbtSpace { raw, key }))
+            .map(|raw| Arc::new(DbtSpace { raw, key, regs }))
     }
 
     /// Before translations taken from the pool first run in a new address space: blocks in
@@ -932,6 +1227,14 @@ pub struct Dbt {
 unsafe impl Send for Dbt {}
 
 impl Dbt {
+    /// Whether Tier 1 is supported by the host (arm64 Linux, including Android).
+    pub const fn is_supported() -> bool {
+        cfg!(all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        ))
+    }
+
     /// Creates an instance used only by this thread; returns `None` when the host is not aarch64
     /// Linux.
     pub fn new() -> Option<Self> {

@@ -1,11 +1,11 @@
 # kernel/boot Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/kernel/boot.md` for the paired decision history (not yet created; decisions from before the split are D9, D35, D53, the host-stop part of D30 and the host-spawn part of D43 in `.agents/decisions/kernel/process.md`; the process reaping contract remains D16 there).
+> See `.agents/decisions/kernel/boot.md` for the paired decision history.
 >
 > Verified: 2026-11-14 (split out of the kernel/process full mapping of 2026-11-10; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-11-18 (targeted verification only since the full mapping; latest change: optional host renderer at machine startup)
+> Maintained: 2026-12-04 (targeted verification only since the full mapping; latest change: add kernel/dbt-cache outbound dependency after kernel/mmu split)
 
 ## Responsibilities
 
@@ -55,9 +55,11 @@ terminal bridge behaviour (`kernel/tty`).
 - `Machine::start_with_renderer` passes the optional renderer to the kernel and its presence to
   `Vfs::open_with_gpu` during store setup. Existing `Machine::start` callers pass no renderer.
 
-- `Machine::start` creates PID 1, the timer thread and the BKL watchdog; a contained panic is
-  an internal error. Options configure the store, memory and low-port policy, with
-  `debug.exception-trace` set before PID 1 is created when the host requests it.
+- `start_kernel` checks `Dbt::is_supported()` before opening the rootfs. An unsupported Tier 1
+  request returns `TierUnavailable` without allocating a translator. With Tier 1 and a store,
+  startup installs `Kernel::dbt_cache` without opening the cache directory.
+- Startup sets the requested memory, port and exception-trace options, creates PID 1 and starts the
+  timer and watchdog. A contained panic is an internal error.
 - The Android host enables exception tracing; the CLI wrapper keeps the arm64 default off.
 - Host-launched processes bypass `RLIMIT_NPROC` and `threads-max` by design; guest clone checks
   remain in `kernel/process`. Loading uses `kernel/exec`'s `loader::load`, and actual task and
@@ -99,8 +101,7 @@ terminal bridge behaviour (`kernel/tty`).
 - With init enabled, the program exiting or a power request starts shutdown; a reboot request
   ends the run rather than starting another kernel. Without init, the program's exit is followed
   by `kill_all`. The terminal bridge is joined before the report is returned.
-- Machine drop kills all remaining tasks, syncs the store, sets `shutting_down` and wakes
-  waiters, joins the timer thread, then stops the watchdog last.
+- Machine drop kills all remaining tasks, flushes any pending persistent DBT cache writes (`DbtDiskCache::flush_pending`), syncs the store, sets `shutting_down` and wakes waiters, joins the timer thread, then stops the watchdog last.
 
 ## Dependencies (inbound / outbound)
 
@@ -118,6 +119,7 @@ terminal bridge behaviour (`kernel/tty`).
 - `kernel/time`: timer worker lifetime; `kernel/exec`: program loading; `kernel/tty`: console
   attachment/detachment and the CLI bridge; `kernel/signal`: shutdown and host-stop signals.
 - `kernel/vfs`, `kernel/store`: opening the store, reading inittab, boot log and final sync;
+  `kernel/dbt-cache`: `DbtDiskCache::new` at `Machine::start` and `flush_pending` at `Machine::drop`;
   `kernel/oom` and `kernel/net`: initial limit and port-map options; `engine` (fault guard) and
   `engine/dbt` (tier availability); `hal`: host fd limit, events and stop-pipe polling.
 
@@ -125,9 +127,9 @@ terminal bridge behaviour (`kernel/tty`).
 
 - PID 1 has no guest program. General reparenting and wait semantics remain in `kernel/process`;
   a guest pid namespace's init is a separate process, not this virtual init.
-- Host spawn registers its group, init child and watched slot only after `task::start`
-  succeeds. The guest thread cannot run until the BKL is released; returned creation errors
-  detach the console and leave no registrations.
+- After host-thread creation, `task::start` registers the group. Host spawn then adds the child
+  to init and creates its watched slot before releasing the BKL. Creation errors detach the
+  console and leave no registrations.
 - The timer thread and watchdog use `kernel/process`'s BKL and `kernel/bug`'s containment
   contracts; boot does not duplicate their policies. Watchdog stop remains last in machine drop.
 - Inittab reads hold the BKL, including during shutdown when guest processes may still run.

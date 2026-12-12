@@ -1,4 +1,5 @@
 //! Integration tests for Tier 1 strip-mined fast-loop matcher extensions (`dbt_loop.c`):
+//! Counted and sentinel back-edges, forward branches, split-page LUTs, flag-setting affine groups,
 //! 32-bit M_REG induction indices (`UXTW`/`SXTW`), negative constant strides, shifted `ADD`
 //! pointer computations, bounded table-lookup `M_REG` streams, `ADDS`/`ADD+CBNZ`/`TBZ`/`TBNZ`
 //! loop closers, early-exit conditional side branches, header-tested `while` loops, raised
@@ -9,21 +10,14 @@
 use std::ptr::NonNull;
 
 use appine_engine::{
-    Access, Cpu, Dbt, DbtRegs, Exit, FaultKind, Mmu, PAGE_SIZE, WATCH_LOAD, WATCH_STORE, prot,
+    Access, Dbt, DbtRegs, Exit, FaultKind, PAGE_SIZE, WATCH_LOAD, WATCH_STORE, prot,
 };
 
-#[repr(C, align(4096))]
-struct Page([u8; 4096]);
+#[path = "dbt/guest.rs"]
+mod guest;
+use guest::{CODE, DATA, DATA_HOST_PAGES, Guest, SVC, branch_offset, imm19};
 
-const CODE: u64 = 0x40_0000;
-const STACK: u64 = 0x80_0000;
-const DATA: u64 = 0x100_0000;
-const SVC: u32 = 0xd400_0001;
 const EXIT_SVC: &[u32] = &[SVC];
-
-/// Host page index for each of the 6 guest data pages mapped at `DATA`:
-/// pages 0..1 contiguous RW, pages 2..3 reversed (non-contiguous) RW, page 4 RW, page 5 RO.
-const DATA_HOST_PAGES: [usize; 6] = [3, 4, 6, 5, 7, 8];
 
 const COND_EQ: u32 = 0;
 const COND_NE: u32 = 1;
@@ -33,45 +27,9 @@ const COND_MI: u32 = 4;
 const COND_GE: u32 = 10;
 const COND_LT: u32 = 11;
 
-struct Guest {
-    // Drop order: cpu -> mmu -> pages
-    cpu: Cpu,
-    mmu: Mmu,
-    pages: Box<[Page]>,
-}
-
 impl Guest {
-    /// Maps 2 code pages at `CODE`, 1 stack page below `STACK`, and 6 data pages at `DATA`
-    /// (see [`DATA_HOST_PAGES`]); page 6 is left unmapped.
     fn with_data() -> Self {
-        let mut pages: Box<[Page]> = (0..9).map(|_| Page([0; 4096])).collect();
-        for (i, page) in pages[3..].iter_mut().enumerate() {
-            for (j, byte) in page.0.iter_mut().enumerate() {
-                *byte = ((i * 37 + j * 13 + (j >> 4) * 7 + 1) & 0xff) as u8;
-            }
-        }
-        let mut mmu = Mmu::new();
-        let base = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
-        let rw = prot::READ | prot::WRITE;
-        unsafe {
-            mmu.map(CODE, base, 2 * PAGE_SIZE, prot::READ | prot::EXEC)
-                .unwrap();
-            mmu.map(STACK - PAGE_SIZE, base.add(2 * 4096), PAGE_SIZE, rw)
-                .unwrap();
-            for (page, &host) in DATA_HOST_PAGES.iter().enumerate() {
-                let p = if page == 5 { prot::READ } else { rw };
-                mmu.map(
-                    DATA + (page as u64) * PAGE_SIZE,
-                    base.add(host * 4096),
-                    PAGE_SIZE,
-                    p,
-                )
-                .unwrap();
-            }
-        }
-        let mut cpu = unsafe { Cpu::new(&mmu) };
-        cpu.state_mut().sp = STACK;
-        Guest { cpu, mmu, pages }
+        Self::with_data_pattern(|i, j| ((i * 37 + j * 13 + (j >> 4) * 7 + 1) & 0xff) as u8)
     }
 
     fn with_code(code_at: &[(u64, &[u32])]) -> Self {
@@ -88,14 +46,6 @@ impl Guest {
             self.mmu
                 .map(va, host, PAGE_SIZE, prot::READ | prot::WRITE)
                 .unwrap();
-        }
-    }
-
-    fn code(&mut self, addr: u64, insns: &[u32]) {
-        let off = (addr - CODE) as usize;
-        for (i, insn) in insns.iter().enumerate() {
-            let at = off + 4 * i;
-            self.pages[at / 4096].0[at % 4096..at % 4096 + 4].copy_from_slice(&insn.to_le_bytes());
         }
     }
 
@@ -123,28 +73,18 @@ impl Guest {
     }
 
     fn run_t1(&mut self, dbt: &mut Dbt, pc: u64) -> Exit {
-        let _ = &self.mmu;
         self.cpu.state_mut().pc = pc;
         dbt.run(&mut self.cpu)
     }
 
     fn run_t0(&mut self, pc: u64) -> Exit {
-        let _ = &self.mmu;
         self.cpu.state_mut().pc = pc;
         self.cpu.run()
     }
 }
 
-fn rel_words(from: u64, to: u64, mask: u32) -> u32 {
-    (((to as i64 - from as i64) >> 2) as u32) & mask
-}
-
-fn imm19(op: u32, from: u64, to: u64, low: u32) -> u32 {
-    op | (rel_words(from, to, 0x7_ffff) << 5) | low
-}
-
 fn tb(op: u32, from: u64, to: u64, rt: u32, bit: u32) -> u32 {
-    op | ((bit >> 5) << 31) | ((bit & 31) << 19) | (rel_words(from, to, 0x3fff) << 5) | rt
+    op | ((bit >> 5) << 31) | ((bit & 31) << 19) | (branch_offset(from, to, 0x3fff) << 5) | rt
 }
 
 fn adr_enc(op: u32, rd: u32, off: u32) -> u32 {
@@ -152,7 +92,7 @@ fn adr_enc(op: u32, rd: u32, off: u32) -> u32 {
 }
 
 fn b_imm(from: u64, to: u64) -> u32 {
-    0x1400_0000 | rel_words(from, to, 0x3ff_ffff)
+    0x1400_0000 | branch_offset(from, to, 0x3ff_ffff)
 }
 
 fn b_cond(from: u64, to: u64, cond: u32) -> u32 {
@@ -666,8 +606,7 @@ fn bounded_table_lookup_mreg_streams() {
         });
         assert_eq!(r.dbt.stats().exits_interp, before_interp, "{:?}", r.regs);
 
-        // 2. Table straddling NON-CONTIGUOUS host pages (page 2 -> page 3): dual-endpoint check
-        //    must detect addend mismatch and bail cleanly to slow loop with exact result!
+        // 2. The same loop with the two table pages reversed in host memory.
         r.check_loop(p1, &code1, None, |g| {
             let s = g.cpu.state_mut();
             s.x[1] = 0x1234_5678;
@@ -1135,6 +1074,123 @@ fn header_tested_while_loops() {
 }
 
 #[test]
+fn header_branch_uses_operands_at_cmp() {
+    for_each_regs(|r| {
+        let pc = CODE + 0x1040;
+        let done = pc + 24;
+        let code = [
+            0xeb04_00ff,                   // cmp x7, x4
+            0x9100_0467,                   // add x7, x3, #1
+            b_cond(pc + 8, done, COND_HS), // b.hs done
+            0x3840_1405,                   // ldrb w5, [x0], #1
+            0x9100_0463,                   // add x3, x3, #1
+            b_imm(pc + 20, pc),
+            SVC,
+        ];
+        for (i, initial) in [8, 0].into_iter().enumerate() {
+            let (exit, g) = r.check_loop(pc, &code, (i == 0).then_some(true), |g| {
+                warm_reads(g, &[DATA]);
+                let s = g.cpu.state_mut();
+                s.x[0] = DATA;
+                s.x[4] = 8;
+                s.x[7] = initial;
+            });
+            assert_eq!(exit, Exit::Svc { imm: 0 });
+            assert_eq!(g.cpu.state().x[3], if initial == 8 { 0 } else { 8 });
+        }
+    });
+}
+
+#[test]
+fn unpinned_pair_load_preserves_distinct_destinations() {
+    for_each_regs(|r| {
+        let base = match r.regs {
+            DbtRegs::Default => 16,
+            DbtRegs::Go => 21,
+        };
+        for (i, (rt, rt2)) in [(base, base + 1), (base + 1, base)].into_iter().enumerate() {
+            let pc = CODE + 0x1100 + i as u64 * 0x100;
+            let mut code = vec![
+                0x9100_0000 | base,                           // add xBase, x0, #0
+                0xa940_0000 | (rt2 << 10) | (base << 5) | rt, // ldp xRt, xRt2, [xBase]
+                0x8b00_00a5 | (rt << 16),                     // add x5, x5, xRt
+                0x8b00_00c6 | (rt2 << 16),                    // add x6, x6, xRt2
+                0x9100_4000,                                  // add x0, x0, #16
+            ];
+            for (at, unpinned) in [(pc, false), (pc + 0x40, true)] {
+                let body = code.len();
+                if unpinned {
+                    // Exhaust free borrow registers so translation uses unpinned emit_fast_memop.
+                    code.extend((0..31).map(|reg| 0xaa00_03ff | (reg << 16))); // mov xzr, xReg
+                }
+                code.push(0xd100_0463); // sub x3, x3, #1
+                code.push(cbnz(at + 4 * code.len() as u64, at, 3, true));
+                code.push(SVC);
+                let (exit, _) = r.check_loop(at, &code, Some(true), |g| {
+                    warm_reads(g, &[DATA]);
+                    g.cpu.state_mut().x[0] = DATA;
+                    g.cpu.state_mut().x[3] = 8;
+                });
+                assert_eq!(exit, Exit::Svc { imm: 0 });
+                code.truncate(body);
+            }
+        }
+    });
+}
+
+#[test]
+fn same_page_fast_loop_tracks_latch_beyond_checked_body() {
+    for_each_regs(|r| {
+        let pc = CODE + 0x1400;
+        let latch = pc + 255 * 4;
+        let done = latch + 4;
+        let base_reg: u32 = match r.regs {
+            DbtRegs::Default => 16,
+            DbtRegs::Go => 21,
+        };
+        let mut code = vec![
+            cbz(pc, done, 3, true),
+            0x9240_1e52, // and x18, x18, #0xff (bounds u_bits[18] = 8 for fast-loop LUT)
+            0x3900_0005, // strb w5, [x0] (marks loop non-read-only so split-LUT body is skipped)
+        ];
+        // Self-overwriting stolen-base M_REG loads (`ldrb w18, [xS0, x18]`) pin both xS0 and x18
+        // in the fast loop while preventing checked-body grouping and T0 reuse across loads so the
+        // checked body hits MAX_BLOCK_WORDS before the latch.
+        code.extend(std::iter::repeat_n(0x3872_6812 | (base_reg << 5), 250));
+        code.extend([0x3840_1405, 0xd100_0463, b_imm(latch, pc), SVC]); // ldrb post; sub; b; svc
+        let mut g = Guest::with_code(&[(pc, &code)]);
+        let before = r.dbt.stats();
+        assert_eq!(g.run_t1(r.dbt, pc), Exit::Svc { imm: 0 }); // zero-trip header exit
+        let built = r.dbt.stats();
+        assert_eq!(built.fast_loops - before.fast_loops, 1);
+        assert!(
+            built.insns - before.insns < 256,
+            "checked body reached the latch"
+        );
+
+        g.code(latch, &[SVC]);
+        r.dbt.invalidate(&g.cpu, latch, 4);
+        assert_eq!(r.dbt.stats().invalidated - built.invalidated, 1);
+
+        // The fresh instance sees the original process-global template before the live instance
+        // has a chance to publish a replacement for the changed program.
+        let mut fresh = Dbt::with_regs(r.regs).unwrap();
+        for dbt in [&mut fresh, &mut *r.dbt] {
+            g.cpu.state_mut().x[0] = DATA;
+            g.cpu.state_mut().x[base_reg as usize] = DATA;
+            g.cpu.state_mut().x[3] = 3;
+            g.cpu.state_mut().x[18] = 0;
+            let before = dbt.stats();
+            assert_eq!(g.run_t1(dbt, pc), Exit::Svc { imm: 0 });
+            assert_eq!(g.cpu.state().pc, done);
+            assert_eq!(g.cpu.state().x[3], 2);
+            assert_eq!(g.cpu.state().x[0], DATA + 1);
+            assert_eq!(dbt.stats().fast_loops, before.fast_loops);
+        }
+    });
+}
+
+#[test]
 fn adr_adrp_m_literal_and_raised_kick_budget() {
     for_each_regs(|r| {
         // 1. ADR + ADRP + read-only M_LITERAL (W, X, SW, Q) inside a fast loop (incl. stolen Rd!).
@@ -1251,5 +1307,656 @@ fn adr_adrp_m_literal_and_raised_kick_budget() {
         unsafe { kicker.kick() };
         assert_eq!(gsw.run_t1(r.dbt, p4), Exit::Kick, "{:?}", r.regs);
         assert_eq!(gsw.read_data_byte(DATA), 0xab, "{:?}", r.regs);
+    });
+}
+
+/// Populate the read TLB before entering the loop, including both ends of a split LUT.
+fn warm_reads(g: &mut Guest, addresses: &[u64]) {
+    let pc = CODE + 2 * PAGE_SIZE - 4;
+    g.code(pc, &[0x3940_03df]); // ldrb wzr, [x30]
+    let x30 = g.cpu.state().x[30];
+    for &addr in addresses {
+        g.cpu.state_mut().pc = pc;
+        g.cpu.state_mut().x[30] = addr;
+        assert_eq!(g.cpu.step(), None);
+    }
+    g.cpu.state_mut().x[30] = x30;
+}
+
+#[test]
+fn extended_lut_loads_across_split_pages() {
+    for_each_regs(|r| {
+        // An invariant Xm still needs the extension. UXTB supplies a bound on its own,
+        // while a full 16-bit UXTH index exceeds the largest supported LUT.
+        for (ext, matched) in [(0, true), (1, false)] {
+            let pc = CODE + 0x40 * ext as u64;
+            let code = [
+                0x3840_1429, // ldrb w9, [x1], #1
+                0x8b27_0a50 | (ext << 13),
+                0xb940_0216,
+                0x8b16_0000,
+                0xf100_0463,
+                b_cond(pc + 20, pc, COND_NE),
+                SVC,
+            ];
+            r.check_loop(pc, &code, Some(matched), |g| {
+                let s = g.cpu.state_mut();
+                s.x[1] = DATA;
+                s.x[3] = 30;
+                s.x[7] = 0xdead_beef_1234_0042;
+                s.x[18] = DATA + 0xc00;
+            });
+        }
+        for (variant, (ext, write)) in [(0, false), (1, false), (0, true)].into_iter().enumerate() {
+            let pc = CODE + 0x100 + variant as u64 * 0x80;
+            let mut code = vec![0x3840_1427]; // ldrb w7, [x1], #1
+            if ext == 0 {
+                code.push(0xca08_00e7); // eor x7, x7, x8 (unknown high bits)
+            }
+            code.extend([
+                0x8b27_0a50 | (ext << 13), // add x16, x18, w7, uxtb/uxth #2
+                0xb940_0216,               // ldr w22, [x16]
+                0x8b16_0000,               // add x0, x0, x22
+            ]);
+            if write {
+                code.push(0xb900_0160); // str w0, [x11] (aliases the LUT)
+            }
+            code.push(0xf100_0463); // subs x3, x3, #1
+            code.push(b_cond(pc + 4 * code.len() as u64, pc, COND_NE));
+            code.push(SVC);
+            let table = DATA + 3 * PAGE_SIZE - 19 * 4;
+            for (k, (base, count, tag, watch)) in [
+                (table, 80, 0, false),
+                (DATA + 4 * PAGE_SIZE - 64, 80, 0, false),
+                (table, 8, 0, false),
+                (table + 1, 80, 0, false),
+                (DATA + PAGE_SIZE - 64, 80, 0, false),
+                (table, 80, 0xab00_0000_0000_0000, false),
+                (table, 80, 0, true),
+                (DATA + 6 * PAGE_SIZE - 64, 80, 0, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (exit, guest) = r.check_loop(pc, &code, (k == 0).then_some(true), |g| {
+                    let input: Vec<_> = (0..count).map(|i| [0, 255, 18, 19][i % 4]).collect();
+                    g.write_data_bytes(DATA, &input);
+                    warm_reads(g, &[DATA, base]);
+                    if base + 1023 < DATA + 6 * PAGE_SIZE {
+                        warm_reads(g, &[base + 1023]);
+                    }
+                    let s = g.cpu.state_mut();
+                    s.x[1] = DATA;
+                    s.x[3] = count as u64;
+                    s.x[8] = 0xdead_beef_1234_5600;
+                    s.x[11] = base;
+                    s.x[18] = base | tag;
+                    if watch {
+                        s.set_hw_debug(&[], &[(base, base + 4, WATCH_LOAD)]);
+                    }
+                });
+                if watch {
+                    assert_eq!(
+                        exit,
+                        Exit::Fault {
+                            addr: base,
+                            access: Access::Read,
+                            kind: FaultKind::Watchpoint
+                        }
+                    );
+                } else if base + 1023 >= DATA + 6 * PAGE_SIZE {
+                    let (access, consumed) = if write {
+                        (Access::Write, 1)
+                    } else {
+                        (Access::Read, 2)
+                    };
+                    assert!(
+                        matches!(exit, Exit::Fault { access: a, kind: FaultKind::Page, .. } if a == access)
+                    );
+                    assert_eq!(guest.cpu.state().x[1], DATA + consumed);
+                } else {
+                    assert_eq!(exit, Exit::Svc { imm: 0 });
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn sentinel_register_tests_and_exact_page_boundary() {
+    for_each_regs(|r| {
+        for branch in 0..5 {
+            let pc = CODE + 0x400 + 0x40 * branch;
+            let rt = 18;
+            let test = match branch {
+                0 => cbz(pc + 8, pc, rt, false),
+                1 => cbnz(pc + 8, pc, rt, true),
+                2 => tbz(pc + 8, pc, rt, 3),
+                3 => tbnz(pc + 8, pc, rt, 3),
+                _ => cbz(pc + 8, pc + 16, rt, false),
+            };
+            let mut code = vec![
+                0xaa01_03e5, // mov x5, x1
+                0x3840_1432, // ldrb w18, [x1], #1
+                test,
+            ];
+            if branch == 4 {
+                code.push(b_imm(pc + 12, pc)); // while (*p++)
+            }
+            code.push(SVC);
+            let running = if branch == 0 || branch == 2 { 0 } else { 8 };
+            let end = DATA + 6 * PAGE_SIZE;
+            for (k, (len, stop, tag, watch)) in [
+                (37, true, 0, false),
+                (37, false, 0, false),
+                (5000, true, 0, false),
+                (37, true, 0xdd00_0000_0000_0000, false),
+                (37, true, 0, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let start = end - len;
+                let (exit, guest) = r.check_loop(pc, &code, (k == 0).then_some(true), |g| {
+                    g.write_data_bytes(start, &vec![running; len as usize]);
+                    if stop {
+                        g.write_data_bytes(end - 1, &[8 ^ running]);
+                    }
+                    warm_reads(g, &[start]);
+                    let s = g.cpu.state_mut();
+                    s.x[1] = start | tag;
+                    s.nzcv = 0xb000_0000;
+                    if watch {
+                        s.set_hw_debug(&[], &[(end - 5, end - 4, WATCH_LOAD)]);
+                    }
+                });
+                if watch || !stop {
+                    let addr = if watch { end - 5 } else { end };
+                    assert_eq!(
+                        exit,
+                        Exit::Fault {
+                            addr,
+                            access: Access::Read,
+                            kind: if watch {
+                                FaultKind::Watchpoint
+                            } else {
+                                FaultKind::Page
+                            }
+                        }
+                    );
+                } else {
+                    assert_eq!(exit, Exit::Svc { imm: 0 });
+                    assert_eq!(guest.cpu.state().x[5], (end - 1) | tag);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn sentinel_sort_and_lz_scans() {
+    for_each_regs(|r| {
+        for (k, reverse) in [false, true].into_iter().enumerate() {
+            let pc = CODE + 0x600 + k as u64 * 0x40;
+            let code = [
+                0xaa01_03e5,                                     // mov x5, x1
+                if reverse { 0xb85f_c423 } else { 0xb840_4423 }, // ldr w3, [x1], #-4/+4
+                if reverse { 0xd100_0673 } else { 0x9100_0673 }, // sub/add x19, x19, #1
+                if reverse { 0x6b03_005f } else { 0x6b02_007f }, // cmp w2,w3 or cmp w3,w2
+                b_cond(pc + 16, pc, COND_LO),
+                SVC,
+            ];
+            let (_, g) = r.check_loop(pc, &code, Some(true), |g| {
+                g.write_data_u32s(
+                    DATA,
+                    (0..100).map(|i| {
+                        if i == 40 {
+                            5
+                        } else if reverse {
+                            7
+                        } else {
+                            1
+                        }
+                    }),
+                );
+                warm_reads(g, &[DATA]);
+                let s = g.cpu.state_mut();
+                s.x[1] = if reverse { DATA + 99 * 4 } else { DATA };
+                s.x[2] = 5;
+            });
+            assert_eq!(g.cpu.state().x[5], DATA + 40 * 4);
+            assert_eq!(g.cpu.state().nzcv, 0x6000_0000);
+        }
+
+        for (k, same_target) in [true, false].into_iter().enumerate() {
+            let pc = CODE + 0x700 + k as u64 * 0x80;
+            let end = pc + 40;
+            let limit = if same_target { end } else { end + 16 };
+            let code = [
+                0x9100_04e7, // add x7, x7, #1
+                0x9100_06f7, // add x23, x23, #1
+                0xeb02_00ff, // cmp x7, x2
+                b_cond(pc + 12, limit, COND_EQ),
+                0xf102_0cff, // cmp x7, #0x83
+                b_cond(pc + 20, end, COND_EQ),
+                0x3867_6861, // ldrb w1, [x3, x7]
+                0x3877_6b80, // ldrb w0, [x28, x23]
+                0x6b00_003f, // cmp w1, w0
+                b_cond(pc + 36, pc, COND_EQ),
+                SVC,
+            ];
+            r.check_cases(
+                pc,
+                &[(pc, &code), (end + 16, EXIT_SVC)],
+                &[(9, 100), (200, 150), (200, 27)],
+                |g, &(bound, diff)| {
+                    g.write_data_bytes(DATA, &[4; 256]);
+                    g.write_data_bytes(DATA + 0x100, &[4; 256]);
+                    g.write_data_bytes(DATA + 0x100 + diff, &[7]);
+                    warm_reads(g, &[DATA]);
+                    let s = g.cpu.state_mut();
+                    s.x[2] = bound;
+                    s.x[3] = DATA;
+                    s.x[28] = DATA + 0x100;
+                },
+            );
+        }
+    });
+}
+
+#[test]
+fn internal_branches_merge_values_flags_and_store_permissions() {
+    for_each_regs(|r| {
+        // Cross a code page. Both paths reach the closing CMP, which must produce exit NZCV.
+        let pc = CODE + PAGE_SIZE - 12;
+        let code = [
+            0x3840_1432, // ldrb w18, [x1], #1
+            0x9100_04a5, // add x5, x5, #1
+            cbz(pc + 8, pc + 16, 18, false),
+            0x9100_0400, // add x0, x0, #1
+            0xeb06_00bf, // cmp x5, x6
+            b_cond(pc + 20, pc, COND_LO),
+            SVC,
+        ];
+        let (_, g) = r.check_loop(pc, &code, Some(true), |g| {
+            g.write_data_bytes(DATA, &[0, 1, 4, 0].repeat(25));
+            warm_reads(g, &[DATA]);
+            let s = g.cpu.state_mut();
+            s.x[1] = DATA;
+            s.x[6] = 100;
+        });
+        assert_eq!(g.cpu.state().x[0], 50);
+
+        let pc = CODE + 0x900;
+        let code = [
+            0x3840_1432,                 // ldrb w18, [x1], #1
+            0xf100_0463,                 // subs x3, x3, #1
+            tbz(pc + 8, pc + 16, 18, 0), // continue to the latch
+            0x3900_0052,                 // strb w18, [x2]
+            b_cond(pc + 16, pc, COND_NE),
+            SVC,
+        ];
+        for (k, (dst, input, fault)) in [
+            (DATA + 0x100, 3, false),
+            (DATA + 5 * PAGE_SIZE, 2, false),
+            (DATA + 5 * PAGE_SIZE, 3, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (exit, g) = r.check_loop(pc, &code, (k == 0).then_some(true), |g| {
+                g.write_data_bytes(DATA, &[input; 50]);
+                let s = g.cpu.state_mut();
+                s.x[1] = DATA;
+                s.x[2] = dst;
+                s.x[3] = 50;
+            });
+            if fault {
+                assert_eq!(
+                    exit,
+                    Exit::Fault {
+                        addr: dst,
+                        access: Access::Write,
+                        kind: FaultKind::Page
+                    }
+                );
+                assert_eq!(g.cpu.state().pc, pc + 12);
+            } else {
+                assert_eq!(exit, Exit::Svc { imm: 0 });
+            }
+        }
+
+        // An internal branch to the sentinel back-edge must still test the loaded byte.
+        let pc = CODE + 0x980;
+        let code = [
+            0x3840_1432, // ldrb w18, [x1], #1
+            tbnz(pc + 4, pc + 12, 18, 1),
+            0x9100_0400, // add x0, x0, #1
+            cbnz(pc + 12, pc, 18, false),
+            SVC,
+        ];
+        let (_, g) = r.check_loop(pc, &code, Some(true), |g| {
+            g.write_data_bytes(DATA, &[1, 2, 1, 2, 0]);
+            warm_reads(g, &[DATA]);
+            g.cpu.state_mut().x[1] = DATA;
+        });
+        assert_eq!(g.cpu.state().x[0], 3);
+
+        // A skipped CMP may leave the earlier unconditional SUBS flags live at the merge.
+        let pc = CODE + 0xa00;
+        let code = [
+            0x3840_1432, // ldrb w18, [x1], #1
+            0xf100_0463, // subs x3, x3, #1
+            cbz(pc + 8, pc + 16, 18, false),
+            0xf100_0a5f, // cmp x18, #2
+            b_cond(pc + 16, pc, COND_NE),
+            SVC,
+        ];
+        r.check_loop_cases(pc, &code, &[[1, 2, 1], [0, 0, 0]], |g, bytes| {
+            g.write_data_bytes(DATA, bytes);
+            warm_reads(g, &[DATA]);
+            let s = g.cpu.state_mut();
+            s.x[1] = DATA;
+            s.x[3] = 3;
+        });
+    });
+}
+
+#[test]
+fn reject_conditional_induction_and_uninvertible_back_edges() {
+    for_each_regs(|r| {
+        for (n, update) in [0x9100_0421, 0xd100_0463].into_iter().enumerate() {
+            let pc = CODE + 0xb00 + n as u64 * 0x40;
+            let mut code = vec![
+                0x3840_1420, // ldrb w0, [x1], #1
+                cbz(pc + 4, pc + 12, 0, false),
+                update, // add x1, x1, #1 or sub x3, x3, #1
+            ];
+            if n == 0 {
+                code.push(0xd100_0463);
+            }
+            code.push(cbnz(pc + 4 * code.len() as u64, pc, 3, true));
+            code.push(SVC);
+            r.check_loop(pc, &code, Some(false), |g| {
+                g.write_data_bytes(DATA, &[3; 100]);
+                let s = g.cpu.state_mut();
+                s.x[1] = DATA;
+                s.x[3] = 10;
+            });
+        }
+        for (n, cond) in [14, 15].into_iter().enumerate() {
+            let pc = CODE + 0xc00 + n as u64 * 0x40;
+            let code = [
+                0x3840_1420, // ldrb w0, [x1], #1
+                0xf100_001f, // cmp x0, #0
+                b_cond(pc + 8, pc + 16, COND_EQ),
+                b_cond(pc + 12, pc, cond),
+                SVC,
+            ];
+            r.check_loop(pc, &code, Some(false), |g| {
+                g.write_data_bytes(DATA, &[1, 1, 1, 0]);
+                g.cpu.state_mut().x[1] = DATA;
+            });
+        }
+        let pc = CODE + 0xc60;
+        let code = [
+            0x3840_1420, // ldrb w0, [x1], #1
+            cbz(pc + 4, pc + 12, 0, false),
+            0x9100_0463, // add x3, x3, #1
+            0xeb04_007f, // cmp x3, x4
+            b_cond(pc + 16, pc, COND_LO),
+            SVC,
+        ];
+        r.check_loop(pc, &code, Some(false), |g| {
+            g.write_data_bytes(DATA, &[1, 0, 1]);
+            let s = g.cpu.state_mut();
+            s.x[1] = DATA;
+            s.x[4] = 2;
+        });
+
+        // A skipped LSL leaves the original x9 live. Its shifted-index expression cannot
+        // authorize the load on the path that bypasses it.
+        let pc = CODE + 0xc80;
+        let code = [
+            0x3840_1440, // ldrb w0, [x2], #1
+            cbz(pc + 4, pc + 12, 0, false),
+            0xd37e_f4c9, // lsl x9, x6, #2
+            0x3869_6832, // ldrb w18, [x1, x9]
+            0x9100_04c6, // add x6, x6, #1
+            0xf100_0463, // subs x3, x3, #1
+            b_cond(pc + 24, pc, COND_NE),
+            SVC,
+        ];
+        r.check_loop(pc, &code, Some(false), |g| {
+            g.write_data_bytes(DATA, &[0, 1, 0, 1]);
+            let s = g.cpu.state_mut();
+            s.x[1] = DATA + 0x400;
+            s.x[2] = DATA;
+            s.x[3] = 4;
+            s.x[9] = 12;
+        });
+
+        // There is no dominating NZCV writer for the conditional back-edge.
+        let pc = CODE + 0xcc0;
+        let code = [
+            0x3840_1420,
+            cbz(pc + 4, pc + 12, 0, false),
+            0xf100_001f,
+            b_cond(pc + 12, pc, COND_NE),
+            SVC,
+        ];
+        r.check_loop(pc, &code, Some(false), |g| {
+            g.write_data_bytes(DATA, &[0]);
+            let s = g.cpu.state_mut();
+            s.x[1] = DATA;
+            s.nzcv = 0x4000_0000;
+        });
+    });
+}
+
+#[test]
+fn flag_setting_affine_groups_preserve_sp_and_scaled_indices() {
+    for_each_regs(|r| {
+        let pc = CODE + 0xd00;
+        let code = [
+            0xf940_03e0, // ldr x0, [sp]
+            0xb100_43f2, // adds x18, sp, #16
+            0xf940_0241, // ldr x1, [x18]
+            0xf100_2252, // subs x18, x18, #8
+            0xf940_0242, // ldr x2, [x18]
+            0xf100_205f, // cmp x2, #8
+            0xb100_401f, // cmn x0, #16
+            0xf940_0fe3, // ldr x3, [sp, #24]
+            SVC,
+        ];
+        let before = r.dbt.stats().insns_grouped;
+        r.check_loop(pc, &code, None, |g| g.cpu.state_mut().sp = DATA);
+        assert_eq!(r.dbt.stats().insns_grouped - before, 3);
+
+        let pc = CODE + 0xd80;
+        let code = [
+            0xf862_7820, // ldr x0, [x1, x2, lsl #3]
+            0xb100_0442, // adds x2, x2, #1
+            0xf862_7823, // ldr x3, [x1, x2, lsl #3]
+            0xf100_2021, // subs x1, x1, #8
+            0xf862_7824, // ldr x4, [x1, x2, lsl #3]
+            SVC,
+        ];
+        let before = r.dbt.stats().insns_grouped;
+        r.check_loop(pc, &code, None, |g| {
+            let s = g.cpu.state_mut();
+            s.x[1] = DATA + 32;
+            s.x[2] = 4;
+        });
+        assert_eq!(r.dbt.stats().insns_grouped - before, 2);
+    });
+}
+
+#[test]
+fn split_stream_pair_and_vector_loads_restore_all_five_exits() {
+    for_each_regs(|r| {
+        let pc = CODE + 0x100;
+        let end = pc + 13 * 4;
+        let code = [
+            0x3840_1427, // ldrb w7, [x1], #1
+            0x1200_14e7, // and w7, w7, #63
+            0x8b27_3250, // add x16, x18, w7, uxth #4
+            0x2940_5a15, // ldp w21, w22, [x16]
+            0x3dc0_0600, // ldr q0, [x16, #16]
+            0x4cdf_7201, // ld1 {v1.16b}, [x16], #16
+            tbnz(pc + 24, end + 4, 7, 0),
+            tbnz(pc + 28, end + 8, 7, 1),
+            tbnz(pc + 32, end + 12, 7, 2),
+            tbnz(pc + 36, end + 16, 7, 3),
+            0x8b16_0000, // add x0, x0, x22
+            0xf100_441f, // cmp x0, #17
+            tbnz(pc + 48, pc, 7, 5),
+            SVC,
+            SVC,
+            SVC,
+            SVC,
+            SVC,
+        ];
+        for page in [3, 1] {
+            let base = DATA + PAGE_SIZE * page - 512;
+            for (k, last) in [0, 1, 2, 4, 8].into_iter().enumerate() {
+                let (_, guest) =
+                    r.check_loop(pc, &code, (page == 3 && k == 0).then_some(true), |g| {
+                        g.write_data_bytes(DATA, &[32; 40]);
+                        g.write_data_bytes(DATA + 40, &[last]);
+                        warm_reads(g, &[DATA, base, base + 1039]);
+                        let s = g.cpu.state_mut();
+                        s.x[1] = DATA;
+                        s.x[18] = base;
+                        s.nzcv = 0xb000_0000;
+                    });
+                assert_eq!(guest.cpu.state().pc, end + (k as u64 + 1) * 4);
+                assert_eq!(guest.cpu.state().x[16], base + u64::from(last) * 16 + 16);
+            }
+        }
+    });
+}
+
+#[test]
+fn sentinel_memcmp_runway_and_precise_store_faults() {
+    for_each_regs(|r| {
+        let pc = CODE + 0x800;
+        let end = pc + 28;
+        let code = [
+            0xeb03_005f, // cmp x2, x3
+            b_cond(pc + 4, end, COND_EQ),
+            0x3863_6805, // ldrb w5, [x0, x3]
+            0x3863_6824, // ldrb w4, [x1, x3]
+            0x9100_0463, // add x3, x3, #1
+            0x6b04_00bf, // cmp w5, w4
+            b_cond(pc + 24, pc, COND_EQ),
+            SVC,
+        ];
+        // The limit can stop right at the end of the last mapped page. A larger limit faults
+        // at its first unmapped byte. Both cross the 1024-iteration kick budget.
+        for (i, len) in [4096, 4097].into_iter().enumerate() {
+            let start = DATA + 5 * PAGE_SIZE;
+            let (exit, g) = r.check_loop(pc, &code, (i == 0).then_some(true), |g| {
+                warm_reads(g, &[start]);
+                let s = g.cpu.state_mut();
+                s.x[0] = start;
+                s.x[1] = start;
+                s.x[2] = len;
+            });
+            assert_eq!(g.cpu.state().x[3], 4096);
+            if i == 0 {
+                assert_eq!(exit, Exit::Svc { imm: 0 });
+            } else {
+                assert_eq!(
+                    exit,
+                    Exit::Fault {
+                        addr: start + PAGE_SIZE,
+                        access: Access::Read,
+                        kind: FaultKind::Page
+                    }
+                );
+            }
+        }
+
+        let pc = CODE + 0x880;
+        let code = [
+            0x3840_1432, // ldrb w18, [x1], #1
+            0x3800_1452, // strb w18, [x2], #1
+            cbnz(pc + 8, pc, 18, false),
+            SVC,
+        ];
+        for (k, stop) in [true, false].into_iter().enumerate() {
+            let ro = DATA + 5 * PAGE_SIZE;
+            let (exit, g) = r.check_loop(pc, &code, (k == 0).then_some(true), |g| {
+                g.write_data_bytes(DATA, &[1; 100]);
+                if stop {
+                    g.write_data_bytes(DATA + 63, &[0]);
+                }
+                let s = g.cpu.state_mut();
+                s.x[1] = DATA;
+                s.x[2] = ro - 64;
+            });
+            assert_eq!(g.cpu.state().x[2], ro);
+            if stop {
+                assert_eq!(exit, Exit::Svc { imm: 0 });
+            } else {
+                assert_eq!(
+                    exit,
+                    Exit::Fault {
+                        addr: ro,
+                        access: Access::Write,
+                        kind: FaultKind::Page
+                    }
+                );
+                assert_eq!(g.cpu.state().pc, pc + 4);
+            }
+        }
+    });
+}
+
+#[test]
+fn fast_loop_direct_nwatch_prologue() {
+    for_each_regs(|r| {
+        let pc = CODE + 0x9c0;
+        let code = [
+            0xf840_8423,                  // ldr x3, [x1], #8
+            0x8b03_0000,                  // add x0, x0, x3
+            0xf100_0442,                  // subs x2, x2, #1
+            b_cond(pc + 12, pc, COND_NE), // b.ne pc
+            SVC,
+        ];
+        // Without watchpoints, fast loop runs and matches Tier 0.
+        let (exit_ok, g_ok) = r.check_loop(pc, &code, Some(true), |g| {
+            warm_reads(g, &[DATA]);
+            let s = g.cpu.state_mut();
+            s.x[0] = 0;
+            s.x[1] = DATA;
+            s.x[2] = 32;
+            s.nzcv = 0xb000_0000;
+        });
+        assert_eq!(exit_ok, Exit::Svc { imm: 0 });
+        assert_eq!(g_ok.cpu.state().x[1], DATA + 32 * 8);
+
+        // With an active watchpoint, the direct ldr wT0, [CTX, #nwatch] prologue bails to the
+        // checked loop and hits the exact watchpoint on iteration 5.
+        let watch_addr = DATA + 5 * 8;
+        let (exit_wp, g_wp) = r.check_loop(pc, &code, None, |g| {
+            warm_reads(g, &[DATA]);
+            let s = g.cpu.state_mut();
+            s.x[0] = 0;
+            s.x[1] = DATA;
+            s.x[2] = 32;
+            s.set_hw_debug(&[], &[(watch_addr, watch_addr + 8, WATCH_LOAD)]);
+        });
+        assert_eq!(
+            exit_wp,
+            Exit::Fault {
+                addr: watch_addr,
+                access: Access::Read,
+                kind: FaultKind::Watchpoint,
+            }
+        );
+        assert_eq!(g_wp.cpu.state().x[1], watch_addr);
+        assert_eq!(g_wp.cpu.state().x[2], 32 - 5);
     });
 }

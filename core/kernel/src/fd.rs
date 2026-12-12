@@ -6,13 +6,18 @@
 
 use std::fs::File;
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak as SyncWeak};
 use std::time::Duration;
 
 use crate::cell::RefCell;
 use crate::errno::Errno;
-use crate::pipe::PipeEnd;
+use crate::kernel::{Kernel, Tid};
+use crate::pipe::{FastPipe, PipeEnd};
+use crate::process::ThreadGroup;
 use crate::pseudo::PseudoNode;
+use crate::task::Task;
 use crate::tty::PtyEnd;
 use crate::vfs::Node;
 use crate::vfs::dev::Device;
@@ -82,6 +87,31 @@ pub(crate) struct FuseSnapshot {
     pub file: File,
     pub stat: crate::vfs::store::Stat,
     pub blksize: u32,
+}
+
+/// Shared store directory snapshot held by an open directory description without deep-cloning
+/// the cached `Arc<[DirEntry]>` from `Store::readdir`.
+pub(crate) struct StoreDirEntries {
+    pub dot: Ino,
+    pub dotdot: Ino,
+    pub entries: Arc<[DirEntry]>,
+}
+
+impl StoreDirEntries {
+    pub(crate) fn len(&self) -> usize {
+        2 + self.entries.len()
+    }
+
+    pub(crate) fn get(&self, idx: usize) -> Option<(Ino, u32, &[u8])> {
+        match idx {
+            0 => Some((self.dot, crate::vfs::store::mode::S_IFDIR, b".")),
+            1 => Some((self.dotdot, crate::vfs::store::mode::S_IFDIR, b"..")),
+            i => self
+                .entries
+                .get(i - 2)
+                .map(|e| (e.ino, e.mode, e.name.as_slice())),
+        }
+    }
 }
 
 /// The kind of an open file.
@@ -155,6 +185,8 @@ pub enum FileKind {
     MessageQueue(Rc<RefCell<crate::syscall::MessageQueue>>),
     /// A seccomp notification fd (`SECCOMP_FILTER_FLAG_NEW_LISTENER`).
     SeccompNotify(crate::seccomp::Listener),
+    /// Configuration and lifetime of a new or picked filesystem instance.
+    FsContext(Rc<RefCell<crate::syscall::FsContextFile>>),
     /// An eBPF program ([`crate::bpf`]).
     Bpf(std::rc::Rc<crate::bpf::Prog>),
     /// A file in a FUSE filesystem other than a directory, read and written through its daemon
@@ -249,6 +281,8 @@ impl ProcEvent {
 
 /// An open file.
 pub struct OpenFile {
+    /// Opener of this description. Files created internally outside a syscall have no opener.
+    pub(crate) f_cred: Option<crate::cred::FileCred>,
     /// Store inode, pinned object and host write access for an O_PATH reopen through procfs.
     /// An overlay path keeps its overlay node separately from this backing inode.
     pub(crate) path_object: Option<(Ino, File, bool)>,
@@ -260,8 +294,13 @@ pub struct OpenFile {
     ns_pin: Option<crate::syscall::NsPin>,
     /// The kind.
     pub kind: FileKind,
+    /// Shared store directory snapshot for `FileKind::Directory` on `Node::Store` (avoids cloning
+    /// `Store::readdir`'s cached `Arc<[DirEntry]>` into `FileKind::Directory::entries`).
+    pub(crate) store_dir: Option<StoreDirEntries>,
     /// Access mode and status flags (without `O_CLOEXEC`).
     pub flags: u32,
+    /// This open created the named file (Linux FMODE_CREATED).
+    pub created: bool,
     /// File position; for a directory, the index of the next entry.
     pub pos: u64,
     /// Display name at open time, also used for files without a tracked dentry.
@@ -351,12 +390,15 @@ impl OpenFile {
             _ => Vec::new(),
         };
         Rc::new(RefCell::new(OpenFile {
+            f_cred: None,
             path_object: None,
             mq_path: None,
             fuse_path: None,
             ns_pin: None,
             kind,
+            store_dir: None,
             flags: flags & !oflags::O_CLOEXEC,
+            created: false,
             pos: 0,
             path,
             dentry: None,
@@ -378,6 +420,14 @@ impl OpenFile {
             pseudo: false,
             tree: None,
         }))
+    }
+
+    /// Whether `caller` satisfies Linux 6.12's `LOOKUP_LINKAT_EMPTY` check for this open file.
+    pub(crate) fn allows_link(&self, caller: &crate::cred::Cred) -> bool {
+        self.f_cred.as_ref().map_or_else(
+            || caller.capable(crate::cred::cap::DAC_READ_SEARCH),
+            |opener| opener.allows_link(caller),
+        )
     }
 
     pub(crate) fn pin_fuse_path(&mut self, vfs: &crate::vfs::Vfs) -> Result<(), Errno> {
@@ -487,6 +537,7 @@ impl OpenFile {
             | FileKind::Inotify(_)
             | FileKind::Pidfd(_)
             | FileKind::SeccompNotify(_)
+            | FileKind::FsContext(_)
             | FileKind::Bpf(_)
             | FileKind::MessageQueue(_) => None,
             FileKind::Render { ino, .. } => Some(node_of(*ino)),
@@ -637,31 +688,105 @@ impl SignalFd {
     }
 }
 
-/// The process a pidfd refers to. It holds a weak reference: after the pid is given to another
-/// process, it still refers to the original one.
+/// Stable process or thread identity, independent of numeric pid reuse.
+#[derive(Clone)]
 pub struct Pidfd {
-    pub tgid: crate::kernel::Tid,
-    pub group: std::rc::Weak<RefCell<crate::process::ThreadGroup>>,
+    pub tgid: Tid,
+    pub group: Weak<RefCell<ThreadGroup>>,
+    pub tid: Tid,
+    pub task: Option<Weak<Task>>,
+    pub thread: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PidfdState {
+    Live,
+    Zombie,
+    Reaped,
 }
 
 impl Pidfd {
-    /// Returns the process's thread group if it has not been reaped yet (it may be a zombie).
-    pub fn group(
-        &self,
-        k: &crate::kernel::Kernel,
-    ) -> Option<Rc<RefCell<crate::process::ThreadGroup>>> {
-        let g = self.group.upgrade()?;
-        k.groups
-            .get(&self.tgid)
-            .is_some_and(|o| Rc::ptr_eq(o, &g))
-            .then_some(g)
+    pub(crate) fn process(
+        tgid: Tid,
+        group: Weak<RefCell<ThreadGroup>>,
+        task: Option<Weak<Task>>,
+    ) -> Self {
+        Self {
+            tgid,
+            group,
+            tid: tgid,
+            task,
+            thread: false,
+        }
     }
 
-    /// All threads have exited (poll readable).
-    pub fn exited(&self) -> bool {
-        self.group
-            .upgrade()
-            .is_none_or(|g| g.borrow().threads.is_empty())
+    pub(crate) fn thread(
+        tid: Tid,
+        tgid: Tid,
+        group: Weak<RefCell<ThreadGroup>>,
+        task: Option<Weak<Task>>,
+    ) -> Self {
+        Self {
+            tgid,
+            group,
+            tid,
+            task,
+            thread: true,
+        }
+    }
+
+    pub(crate) fn is_leader(&self) -> bool {
+        self.tid == self.tgid
+    }
+
+    pub(crate) fn group(&self, k: &Kernel) -> Option<Rc<RefCell<ThreadGroup>>> {
+        let group = self.group.upgrade()?;
+        Rc::ptr_eq(k.groups.get(&self.tgid)?, &group).then_some(group)
+    }
+
+    pub(crate) fn leader_group(&self, k: &Kernel) -> Option<Rc<RefCell<ThreadGroup>>> {
+        if self.is_leader() {
+            self.group(k)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn task(&self, k: &Kernel) -> Option<Rc<Task>> {
+        if self.is_leader() {
+            // A worker that execs takes over the leader pid within the same group.
+            self.group(k)?;
+            return k.tasks.get(&self.tgid).cloned();
+        }
+        let task = self.task.as_ref()?.upgrade()?;
+        (task.tid.get() == self.tid && Rc::ptr_eq(k.tasks.get(&self.tid)?, &task)).then_some(task)
+    }
+
+    pub(crate) fn target_pid(&self, k: &Kernel) -> Option<Tid> {
+        if self.is_leader() {
+            self.group(k).map(|_| self.tgid)
+        } else {
+            self.task(k).map(|_| self.tid)
+        }
+    }
+
+    pub(crate) fn poll_state(&self) -> PidfdState {
+        if self.is_leader() {
+            match self.group.upgrade() {
+                None => PidfdState::Reaped,
+                Some(g) if g.borrow().threads.is_empty() => PidfdState::Zombie,
+                Some(_) => PidfdState::Live,
+            }
+        } else if self
+            .task
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|t| t.tid.get() == self.tid)
+        {
+            PidfdState::Live
+        } else {
+            PidfdState::Reaped
+        }
     }
 }
 
@@ -876,6 +1001,9 @@ const MIN_CAPACITY: usize = 64;
 
 /// A process's fd table.
 pub struct FdTable {
+    /// Invalidates fast fd snapshots when a pipe slot is installed, replaced or closed.
+    /// A copied table gets its own epoch even when its slots are identical.
+    pipe_epoch: Arc<AtomicU64>,
     slots: Vec<Option<Slot>>,
     /// Logical table capacity (`fdt->max_fds`): starts at 64 and grows in powers of two, capped
     /// at the kernel's `nr_open` rounded up to 64 when expanding. Closing a file clears its slot
@@ -885,6 +1013,9 @@ pub struct FdTable {
     /// `get_unused_fd_flags`: an open_fds bit with no file): new fds skip them, dup2 onto one is
     /// EBUSY, and every other call sees them closed.
     reserved: Vec<usize>,
+    /// Guaranteed lower bound on the lowest free fd (every slot `< next_fd` is occupied or
+    /// reserved), keeping ordinary fd allocation O(1) amortized.
+    next_fd: usize,
     /// Has taken POSIX record locks (the locks belong to the fd table, see `crate::locks`).
     pub holds_locks: bool,
 }
@@ -892,9 +1023,11 @@ pub struct FdTable {
 impl Default for FdTable {
     fn default() -> Self {
         Self {
+            pipe_epoch: Arc::default(),
             slots: Vec::new(),
             capacity: MIN_CAPACITY,
             reserved: Vec::new(),
+            next_fd: 0,
             holds_locks: false,
         }
     }
@@ -909,7 +1042,99 @@ fn capacity_for(need: usize, nr_open: usize) -> usize {
     pow2.min(cap)
 }
 
+/// Upper bound on descriptor numbers cached per thread for the anonymous-pipe fast path.
+/// High fds (e.g. `dup3` near `nr_open`) fall back to the BKL instead of allocating sparse vectors.
+pub(crate) const FAST_PIPE_MAX_FD: usize = 1024;
+
+fn is_fast_fd(file: &FileRef) -> bool {
+    matches!(file.borrow().kind, FileKind::Pipe(_) | FileKind::Pty(_))
+}
+
+pub(crate) struct FastPipeFd {
+    pub pipe: SyncWeak<FastPipe>,
+    pub watch_bit: u64,
+    pub read: bool,
+    pub write: bool,
+}
+
+impl FastPipeFd {
+    fn from_file(file: &OpenFile) -> Option<Self> {
+        let FileKind::Pipe(end) = &file.kind else {
+            return None;
+        };
+        let read = file.readable();
+        let write = file.writable();
+        if !read && !write {
+            return None;
+        }
+        let pipe = end.pipe.borrow();
+        if pipe.fifo.is_some() {
+            return None;
+        }
+        Some(Self {
+            pipe: pipe.fast_weak(),
+            watch_bit: crate::kernel::pipe_watch_bit(crate::pipe::object(&end.pipe)),
+            read,
+            write,
+        })
+    }
+}
+
+pub(crate) struct FastTtyFd {
+    pub output: SyncWeak<crate::tty::TtyOutput>,
+    pub watch_bit: u64,
+    pub born: u32,
+}
+
+impl FastTtyFd {
+    fn from_file(file: &OpenFile) -> Option<Self> {
+        let FileKind::Pty(end) = &file.kind else {
+            return None;
+        };
+        if end.master || !file.writable() {
+            return None;
+        }
+        let tty = end.tty.borrow();
+        Some(Self {
+            output: tty.fast_output_weak(),
+            watch_bit: crate::kernel::pipe_watch_bit(crate::kernel::wake::of(&end.tty)),
+            born: end.born,
+        })
+    }
+}
+
 impl FdTable {
+    pub(crate) fn pipe_epoch(&self) -> &Arc<AtomicU64> {
+        &self.pipe_epoch
+    }
+
+    fn invalidate_pipe_fds(&self, changed: bool) {
+        if changed {
+            self.pipe_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn fast_pipes(&self) -> Vec<Option<FastPipeFd>> {
+        self.collect_fast_fds(FastPipeFd::from_file)
+    }
+
+    pub(crate) fn fast_ttys(&self) -> Vec<Option<FastTtyFd>> {
+        self.collect_fast_fds(FastTtyFd::from_file)
+    }
+
+    fn collect_fast_fds<T>(&self, extract: impl Fn(&OpenFile) -> Option<T>) -> Vec<Option<T>> {
+        let mut out = Vec::new();
+        for (fd, slot) in self.slots.iter().take(FAST_PIPE_MAX_FD).enumerate() {
+            if let Some(slot) = slot
+                && let Some(entry) = extract(&slot.file.borrow())
+            {
+                out.resize_with(fd + 1, || None);
+                out[fd] = Some(entry);
+            }
+        }
+        out
+    }
+
     /// An empty table.
     pub fn new() -> Self {
         Self::default()
@@ -972,15 +1197,20 @@ impl FdTable {
         range: Range<usize>,
         nr_open: usize,
     ) -> Result<i32, Errno> {
+        let from_lower = range.start <= self.next_fd;
         let fd = self.free_slot(range)?;
         self.grow_for(fd as usize, nr_open)?;
         self.replace_slot(fd as usize, Slot { file, cloexec });
+        if from_lower {
+            self.next_fd = fd as usize + 1;
+        }
         Ok(fd)
     }
 
     /// The lowest free fd in the requested range.
-    pub fn free_slot(&self, mut range: Range<usize>) -> Result<i32, Errno> {
-        range
+    pub fn free_slot(&self, range: Range<usize>) -> Result<i32, Errno> {
+        let start = range.start.max(self.next_fd);
+        (start..range.end)
             .find(|&i| self.slots.get(i).is_none_or(Option::is_none) && !self.reserved.contains(&i))
             .map(|i| i as i32)
             .ok_or(Errno::EMFILE)
@@ -990,12 +1220,16 @@ impl FdTable {
     /// or AF_UNIX `SCM_RIGHTS` delivery), respecting `nr_open` when expanding the table, until
     /// [`fill`](Self::fill) or [`unreserve`](Self::unreserve).
     pub fn reserve(&mut self, range: Range<usize>, nr_open: usize) -> Result<i32, Errno> {
+        let from_lower = range.start <= self.next_fd;
         let fd = self.free_slot(range)?;
         self.grow_for(fd as usize, nr_open)?;
         if self.slots.len() <= fd as usize {
             self.slots.resize(fd as usize + 1, None);
         }
         self.reserved.push(fd as usize);
+        if from_lower {
+            self.next_fd = fd as usize + 1;
+        }
         Ok(fd)
     }
 
@@ -1004,12 +1238,18 @@ impl FdTable {
     pub fn fill(&mut self, fd: i32, file: FileRef, cloexec: bool) {
         let i = fd as usize;
         self.reserved.retain(|&r| r != i);
-        self.slots[i] = Some(Slot { file, cloexec });
+        self.replace_slot(i, Slot { file, cloexec });
     }
 
     /// Gives back fd `fd`, which [`reserve`](Self::reserve) took (Linux's `put_unused_fd`).
     pub fn unreserve(&mut self, fd: i32) {
-        self.reserved.retain(|&r| r != fd as usize);
+        if let Ok(i) = usize::try_from(fd) {
+            let before = self.reserved.len();
+            self.reserved.retain(|&r| r != i);
+            if self.reserved.len() != before {
+                self.next_fd = self.next_fd.min(i);
+            }
+        }
     }
 
     /// Installs at the given fd, returning the file it replaced (dup2/dup3).
@@ -1050,7 +1290,17 @@ impl FdTable {
         if self.slots.len() <= i {
             self.slots.resize(i + 1, None);
         }
-        self.slots[i].replace(slot).map(|old| old.file)
+        self.invalidate_pipe_fds(
+            is_fast_fd(&slot.file)
+                || self.slots[i]
+                    .as_ref()
+                    .is_some_and(|old| is_fast_fd(&old.file)),
+        );
+        let old = self.slots[i].replace(slot).map(|old| old.file);
+        if i == self.next_fd {
+            self.next_fd = i + 1;
+        }
+        old
     }
 
     /// Gets the open file for an fd.
@@ -1090,21 +1340,24 @@ impl FdTable {
 
     /// Closes an fd, returning the closed file.
     pub fn close(&mut self, fd: i32) -> Result<FileRef, Errno> {
-        let slot = usize::try_from(fd)
-            .ok()
-            .and_then(|i| self.slots.get_mut(i))
-            .ok_or(Errno::EBADF)?;
-        slot.take().map(|s| s.file).ok_or(Errno::EBADF)
+        let i = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let slot = self.slots.get_mut(i).ok_or(Errno::EBADF)?;
+        let file = slot.take().ok_or(Errno::EBADF)?.file;
+        self.next_fd = self.next_fd.min(i);
+        self.invalidate_pipe_fds(is_fast_fd(&file));
+        Ok(file)
     }
 
     /// execve: closes every fd with the close-on-exec flag, returning the closed files.
     pub fn close_on_exec(&mut self) -> Vec<FileRef> {
         let mut closed = Vec::new();
-        for slot in &mut self.slots {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|s| s.cloexec) {
                 closed.extend(slot.take().map(|s| s.file));
+                self.next_fd = self.next_fd.min(i);
             }
         }
+        self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
         closed
     }
 
@@ -1113,12 +1366,17 @@ impl FdTable {
     pub fn close_range(&mut self, first: usize, last: usize, cloexec_only: bool) -> Vec<FileRef> {
         let mut closed = Vec::new();
         let end = last.saturating_add(1).min(self.slots.len());
-        for slot in self.slots.iter_mut().take(end).skip(first) {
+        for (i, slot) in self.slots.iter_mut().enumerate().take(end).skip(first) {
             match slot {
                 Some(s) if cloexec_only => s.cloexec = true,
-                _ => closed.extend(slot.take().map(|s| s.file)),
+                Some(_) => {
+                    closed.extend(slot.take().map(|s| s.file));
+                    self.next_fd = self.next_fd.min(i);
+                }
+                None => {}
             }
         }
+        self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
         closed
     }
 
@@ -1135,10 +1393,15 @@ impl FdTable {
     }
 
     fn copy_slots(&self, len: usize, nr_open: usize) -> Self {
+        // Reservations are not copied to the child, so the child's lowest free slot may drop to
+        // the earliest parent reservation.
+        let min_reserved = self.reserved.iter().copied().min().unwrap_or(len);
         Self {
+            pipe_epoch: Arc::default(),
             slots: self.slots[..len].to_vec(),
             capacity: capacity_for(len, nr_open),
             reserved: Vec::new(),
+            next_fd: self.next_fd.min(min_reserved).min(len),
             holds_locks: false,
         }
     }
@@ -1337,5 +1600,87 @@ mod tests {
         let (unshared, closed) = t.unshare_close_range(180, 191, false, 192).unwrap();
         assert_eq!(unshared.capacity(), 192);
         assert_eq!(closed.len(), 2);
+    }
+
+    #[test]
+    fn next_fd_invariant_holds_across_all_mutations() {
+        let assert_invariant = |t: &FdTable| {
+            for i in 0..t.next_fd {
+                assert!(
+                    t.slots.get(i).is_some_and(Option::is_some) || t.reserved.contains(&i),
+                    "next_fd={} skipped free slot {}",
+                    t.next_fd,
+                    i
+                );
+            }
+        };
+
+        let mut t = FdTable::new();
+        let f = OpenFile::new(FileKind::Host(1), oflags::O_WRONLY);
+        assert_invariant(&t);
+
+        // Sequential installs advance next_fd monotonically.
+        for expected in 0..10 {
+            assert_eq!(t.install(f.clone(), expected % 2 == 1, 0..64), Ok(expected));
+            assert_eq!(t.next_fd, expected as usize + 1);
+            assert_invariant(&t);
+        }
+
+        // Installing at a higher minimum does not skip lower free slots.
+        t.close(4).unwrap();
+        assert_eq!(t.next_fd, 4);
+        assert_invariant(&t);
+        assert_eq!(t.install(f.clone(), false, 15..64), Ok(15));
+        assert_eq!(t.next_fd, 4);
+        assert_invariant(&t);
+
+        // Fixed install_at on next_fd advances next_fd; above next_fd keeps it.
+        assert!(t.install_at(20, f.clone(), false, 64).unwrap().is_none());
+        assert_eq!(t.next_fd, 4);
+        assert!(t.install_at(4, f.clone(), false, 64).unwrap().is_none());
+        assert_eq!(t.next_fd, 5);
+        assert_invariant(&t);
+        // Next install from 0 scans past occupied 5..10 and lands on 10.
+        assert_eq!(t.install(f.clone(), false, 0..64), Ok(10));
+        assert_eq!(t.next_fd, 11);
+        assert_invariant(&t);
+
+        // Reserve, fill, and unreserve update next_fd accurately.
+        assert_eq!(t.reserve(0..64, MAX_FDS), Ok(11));
+        assert_eq!(t.next_fd, 12);
+        assert_invariant(&t);
+        assert_eq!(t.reserve(0..64, MAX_FDS), Ok(12));
+        assert_eq!(t.next_fd, 13);
+        // Child clone drops parent reservations, so child's next_fd must allow allocating slot 11.
+        let mut child = t.clone();
+        assert_invariant(&child);
+        assert_eq!(child.install(f.clone(), false, 0..64), Ok(11));
+        assert_invariant(&child);
+
+        t.fill(11, f.clone(), false);
+        assert_eq!(t.next_fd, 13);
+        assert_invariant(&t);
+        t.unreserve(12);
+        assert_eq!(t.next_fd, 12);
+        assert_invariant(&t);
+        assert_eq!(t.install(f.clone(), false, 0..64), Ok(12));
+        assert_eq!(t.next_fd, 13);
+
+        // close_range with cloexec_only=true keeps next_fd; cloexec_only=false lowers it.
+        assert!(t.close_range(6, 8, true).is_empty());
+        assert_eq!(t.next_fd, 13);
+        assert_eq!(t.close_range(6, 8, false).len(), 3);
+        assert_eq!(t.next_fd, 6);
+        assert_invariant(&t);
+        assert_eq!(t.install(f.clone(), false, 0..64), Ok(6));
+        assert_eq!(t.next_fd, 7);
+
+        // close_on_exec lowers next_fd to the lowest closed cloexec fd (fd 1).
+        let closed = t.close_on_exec();
+        assert!(!closed.is_empty());
+        assert_eq!(t.next_fd, 1);
+        assert_invariant(&t);
+        assert_eq!(t.install(f.clone(), false, 0..64), Ok(1));
+        assert_invariant(&t);
     }
 }

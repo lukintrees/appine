@@ -3,479 +3,443 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/kernel/fuse.md` for the paired decision history.
 >
-> Verified: 2026-11-26 (full mapping: source-verified rewrite; 18 adversarial claims checked by independent verifier — 13 confirmed, 5 partial, 0 refuted; all partial findings and audit corrections patched below)
+> Verified: 2026-12-12 (full refresh: 16 adversarial claims checked by independent verifier — 16 confirmed, 0 partial, 0 refuted; 2 confirmed source bugs and protocol debt recorded below)
 >
-> Maintained: 2026-11-26 (targeted verification of device read, readv and splice delivery)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: readdir bounds/termination handling and zero-byte notify::STORE FillPages resizing)
 
 ## Responsibilities
 
-A guest daemon reads requests from an attached `/dev/fuse` and writes replies or cache notifications. The
-implementation targets the Linux 6.1 FUSE interface.
+Linux 6.12 FUSE (`fs/fuse`) client letting guest daemons serve filesystems by reading requests and
+writing replies or cache notifications on an attached `/dev/fuse`.
 
-- `core/kernel/src/vfs/fuse.rs` owns the wire protocol, connection, device, node cache, retry queries,
-  open/forget accounting and periodic mapped-page writeback.
-- `core/kernel/src/syscall/fuse.rs` implements operations on FUSE nodes and handles. It orders pathname
-  checks, mutations, I/O, mapping fills and eviction around waits that release the big kernel lock (BKL).
+- `core/kernel/src/vfs/fuse.rs` owns the wire format, `Conn`, `DevFile`, `Fuses` node cache,
+  `FUSE_RETRY` queries, open/forget accounting, notifications, and periodic mapped-page writeback.
+- `core/kernel/src/syscall/fuse.rs` owns file, directory, attribute, xattr, socket-bind, mapping
+  fill/writeback, prefault, flush, and node-sweep operations around waits that drop the BKL.
 
 ## Key types
 
-- `Conn` owns instance options, namespaces, INIT state, device/open counts and queues. A `Req` has a wire
-  message, Pending/Sent/Done state and independent background, forced and interrupted flags. `DevFile`
-  records the device inode, opener namespace and optional connection.
-- `Fuses` indexes connections by device and nodes by internal `FuseId` and (device, wire node ID).
-  `Node::Fuse(mnt, id)` also identifies the mount. A cached node holds parent/name, attributes, children,
-  link, lookup count, lock state and pins. `Entry` carries separate name and attribute deadlines.
-- `Query` records a syscall miss. `Handle` counts an open, distinguishes daemon fh/open flags from file
-  status flags, and supplies a borrow-free `Io` for waits. `Released` carries final-drop accounting.
-- `Fill` pins an open description, `FillPages` holds shared mapped data, and `BgWriteback` owns an
-  outstanding write's bytes and busy guard. `FuseExe` retains executed-node identity.
-  `FileKind::FuseSnapshot` serves a reopened deleted image.
+- `Conn` owns `dev`, `Options`, mounter `user_ns`/`pid_ns`, `InitState` (`Waiting`/`Ready`/`Refused`),
+  `aborted`, negotiated `minor`/`flags`/`max_write`/`max_read`, `no` bitmask of `ENOSYS` opcodes,
+  `devs` count, `pending`/`interrupts`/`forgets` queues, `requests` map, `forget_batch`, `opens`
+  refcounts, `doomed` node-ID set, and `rename_busy`. `Req` holds `message`, `ReqState`
+  (`Pending`/`Sent`/`Done`), `background`, `force`, `interrupted`, and optional `BgWriteback`.
+- `DevFile` holds optional `conn`, device `ino`, and `opener_ns`.
+- `Fuses` indexes `conns` by device, `nodes` by monotonic `FuseId`, `by_nodeid` by `(dev, nodeid)`,
+  adaptive `sweep_at`, `mapped` node set, and `next_writeback`. `Node::Fuse(mnt, id)` adds mount
+  identity. `Node` holds `parent`/`name`, `Attr` (with optional `btime_ns`), validity deadlines and
+  syscall tokens, `attr_seen`, `children`, single-syscall `link`, `io_busy`/`dir_busy`/`dir_waiters`,
+  weak `pages: Weak<FillPages>`, `retry_writeback`, `nlookup`, weak `path_pin`/`sock_pin`,
+  `unlinked`, `no_sec` (`S_NOSEC` hint), and `seen` clock.
+- `Query` (`Lookup`, `LookupWalk`, `Getattr`, `Statx`, `Readlink`, `Program`, `FileCaps`) records a
+  syscall miss. `Handle` tracks open `fh`/`open_flags`/`flags`/`dir`/`no_release` and extracts a
+  borrow-free `Io`. `Released` carries deferred drop accounting.
+- `Fill` pins an open file, `FillPages` shares mapped memfd backing across opens/links/binds, and
+  `BgWriteback` owns an in-flight background write's bytes and clears `bg_busy` on drop.
+  `FuseExe` retains executed-node identity; `FileKind::FuseSnapshot` serves reopened deleted images.
 
 ## Public entry points
 
 | Caller | Principal entry points |
 | --- | --- |
-| Mount, daemon fd, poll | `Options::parse`, `send_init`, `dev_read`, `dev_write`, `dev_ioctl`, `DevFile::readiness`, `Conn::abort` |
-| Walker, dispatcher | `cached_child`, `cached_attr_fh`, `new_syscall`, `need`, `serve`, `prefault`, `sweep` |
-| File and namespace syscalls | `open`, `create`, `read`, `write`, `lseek`, `fill_dir`, `stat_fh`, `setattr`, `set_xattr`, `rename_at`, `bind_socket` |
-| MM, exec, teardown | `map_fill`, `fill`, `sync_mapping`, `flush_dirty`, `fill_for_dump`, `program`, `file_caps`, `flush_at_exit`, `flush_released` |
+| Mount, device, poll | `Options::parse`, `send_init`, `dev_read` / `dev_read_with`, `dev_write`, `dev_ioctl`, `DevFile::readiness`, `Conn::abort` |
+| Walker, dispatcher | `cached_child`, `cached_attr` / `cached_attr_fh`, `cached_statx`, `new_syscall`, `need`, `serve`, `prefault`, `sweep` |
+| File and namespace syscalls | `open`, `create`, `read`, `write`, `lseek`, `fill_dir`, `fsync`, `fallocate`, `stat_fh`, `statfs`, `access`, `may_chdir`, `setattr`, `truncate`, `ftruncate`, `xattr_permission`, `set_xattr`, `mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rename_at`, `bind_socket` |
+| MM, exec, teardown | `map_fill`, `fill`, `fill_for_dump`, `sync_mapping`, `remove_mapped`, `flush_mappings`, `flush_dirty`, `program`, `file_caps`, `flush` / `flush_as` / `flush_all`, `flush_at_exit`, `flush_released` |
 
 ## Data flow / lifecycle
 
 ### Establishing an instance
 
-Opening misc device 10:229 (`/dev/fuse`, mode 0666) gives an unattached description. Reads/writes require
-attachment (`EPERM`), seek gives `ESPIPE`, poll gives `POLLERR`. A duplicated fd shares the description.
+`/dev/fuse` (misc `10:229`, mode `0666`) opens unattached; `dup` shares the `DevFile`. Unattached
+read/write gives `EPERM`, poll `POLLERR`, seek `ESPIPE`.
 
-`fuse_mount` parses options before examining the fd. `fd/user_id/group_id/max_read` are decimal, `rootmode`
-is octal with a recognized type, and owners must map into kernel IDs. `allow_other/default_permissions` take
-no value. The parser accepts `source=`, skips empty fields and bare VFS options (ro/rw, sync/async, dirsync,
-mand/nomand, lazytime/nolazytime). Bad options or numbers, unmapped IDs and `blksize` give `EINVAL`.
+`fuse_mount` parses options before fd lookup: decimal `fd`/`user_id`/`group_id`/`max_read`, octal
+`rootmode` with valid `S_IFMT`, kernel-mapped `user_id`/`group_id`, valueless `allow_other` and
+`default_permissions`, required-value `source=`, empty fields, and bare `ro`/`rw`/`sync`/`async`/
+`dirsync`/`mand`/`nomand`/`lazytime`/`nolazytime`. Unknown options, bad numbers, unmapped IDs, and
+`blksize` give `EINVAL`. `fuse.<subtype>` needs a nonempty suffix; suffix plus `subtype=` or
+duplicate `subtype=` gives `EINVAL`; plain `fuse` allows one empty `subtype=`. Mountinfo shows
+`.subtype` if set, connection-namespace `user_id`/`group_id`, enabled permission flags, and
+`max_read` (floor 4096, omitted when `u32::MAX`).
 
-A type suffix in `fuse.<subtype>` must be nonempty. A suffix plus `subtype=`, or duplicate subtype options,
-give `EINVAL`. Plain `fuse` accepts a single empty `subtype=` value. Mountinfo appends a present subtype
-after a dot. It shows IDs in the connection namespace, enabled permission options and the requested max_read
-floored at 4096, omitting the `u32::MAX` sentinel.
+- Missing/unopened fd gives `EINVAL`. An attached `FuseDev` mounts its registered instance root
+  again keeping original options and connection owner (`ENOTCONN` if collected, `EBUSY` on
+  `CMD_CREATE_EXCL`).
+- Fresh instances require `rootmode`, `user_id`, `group_id`, and a `FuseDev` opened in caller's
+  user namespace. VFS allocates dev/mount, sets superblock flags/owner, creates self-parented root
+  node `1` with `rootmode` and `attr_seen = false`, attaches `DevFile`, queues background
+  `FUSE_INIT` without waiting, and bumps `fast_changed`.
 
-- Missing/unopened fd gives `EINVAL`. An attached FUSE fd mounts the existing registered instance's root
-  again, retaining its original options. This needs no new owner, rootmode or INIT. A collected instance
-  gives `ENOTCONN`.
-- A new instance requires rootmode, user_id, group_id and a FUSE device opened in the caller's user
-  namespace. The VFS allocates a device/mount and sets the superblock owner. Root node ID 1 starts with the
-  supplied mode, its own parent and no fresh attributes. Mount attaches the fd and queues background INIT
-  without waiting.
+`FUSE_INIT` offers protocol `7.41`, 128 KiB `max_readahead`, and a 64-byte payload (reserved zero).
+Offered low flags: `ATOMIC_O_TRUNC`, `EXPORT_SUPPORT`, `BIG_WRITES`, `DONT_MASK`, `AUTO_INVAL_DATA`,
+`NO_OPEN_SUPPORT`, `PARALLEL_DIROPS`, `HANDLE_KILLPRIV`, `MAX_PAGES`, `NO_OPENDIR_SUPPORT`,
+`INIT_EXT`. High word offers only `HAS_EXPIRE_ONLY` (bit 35). Passthrough ioctls return `ENOTTY`;
+`ASYNC_READ`, `WRITEBACK_CACHE`, `READDIRPLUS`, remote locks, and splice flags are unoffered.
 
-`FUSE_INIT` offers 7.37, 128 KiB readahead and `ATOMIC_O_TRUNC`, `EXPORT_SUPPORT`, `BIG_WRITES`,
-`DONT_MASK`, `AUTO_INVAL_DATA`, `NO_OPEN_SUPPORT`, `PARALLEL_DIROPS`, `HANDLE_KILLPRIV`, `MAX_PAGES`,
-`NO_OPENDIR_SUPPORT`. It omits ASYNC_READ, WRITEBACK_CACHE, READDIRPLUS, remote locks and splice flags. An
-error, missing major/minor pair or major other than 7 refuses new RPCs with `ECONNREFUSED` until abort
-takes precedence. Otherwise the
-kernel stores the minor verbatim, zero-pads missing tail fields and intersects flags with the offer. The
-ceiling is 32 pages, or the returned max_pages clamped to 1–256 with MAX_PAGES. Both the reply's max_write
-and the option's max_read are clamped to 4096 through ceiling × 4096 bytes.
+`init_reply` presets `InitState::Refused`, rejects `body.len() > 64` or error with nonempty body
+(`EINVAL`, still consuming INIT), and zero-fills short replies to 64 bytes. Nonzero error or
+`major != 7` leaves `Refused` (later RPCs get `ECONNREFUSED` until abort takes precedence) while
+succeeding the device write. Otherwise stores `minor` verbatim; `minor < 6` negotiates zero flags,
+else intersects offered 64-bit flags (reading `flags2` only when daemon returns `INIT_EXT`). Page
+ceiling is 32, or daemon `max_pages` clamped to `1..=256` with `MAX_PAGES`. `max_write` is 4096 for
+`minor < 5`, else clamped to `4096..=ceiling*4096`; `max_read` clamps mount `max_read` to the same
+range.
 
 ### Request and device state
 
-After INIT, `call` maps fsuid/fsgid through the connection user namespace (overflow IDs if unmapped) and the
-caller's thread ID through its PID namespace (zero if invisible). `call_as` uses supplied credentials,
-including real IDs for access without AT_EACCESS. Background request credentials are zero. The 40-byte
-little-endian input header includes length, opcode, unique, node ID and credentials. Normal uniques start at
-2 and advance by two. Enqueue appends to the pending FIFO and wakes readers. Callers release the BKL and
-wait on a separate answer object.
+After INIT becomes `Ready`, `call` maps `fsuid`/`fsgid` through `conn.user_ns` (`OVERFLOW_ID` if
+unmapped) and `tid` through `conn.pid_ns` (0 if invisible). `call_as` uses supplied `Cred` (real
+IDs for `access` without `AT_EACCESS`); background calls send zero credentials. The 40-byte LE
+header carries `len`, `opcode`, `unique`, `nodeid`, `uid`, `gid`, `pid`, `padding`. Normal uniques
+start at 2 and step by 2. Enqueue appends to `pending`, wakes `readers`, drops BKL, and waits on
+separate `answers`.
 
-During INIT a kill ends an ordinary wait with `EINTR`. Forced waits can continue. A signal marks an
-interruptible request. For a sent request it queues `FUSE_INTERRUPT` if supported. For a pending one,
-delivery queues the interrupt. Its header unique sets the original's low bit and its body names the
-original. A killed caller retracts an unread ordinary request with `EINTR`. A sent or forced request stays
-outstanding. A killed forced caller does not initiate a new interrupt. On shutdown, a killed waiter that
-must abandon a sent or forced request marks it background and returns `EINTR`.
+During `wait_init`, a kill aborts ordinary waits (`EINTR`), while forced waits proceed unless
+`stopping`. In `wait_answer`, signals mark interruptible requests: `Sent` requests immediately queue
+`FUSE_INTERRUPT` (unless `no::INTERRUPT`) with `unique | 1` and original unique in body; `Pending`
+requests set `interrupted` so commit queues it on delivery. Kill retracts unread ordinary requests
+(`EINTR`); sent or forced requests keep waiting, and killed forced callers send no new interrupt.
+On shutdown (`stopping`), a killed waiter abandoning a pending/sent request marks it `background`
+and returns `EINTR`.
 
 | Device operation | Contract |
 | --- | --- |
-| Read | Require `max(8192, 80 + max_write)` bytes before the abort check. Deliver live interrupts, eligible forgets, then the oldest pending request. Empty reads give `EAGAIN` when nonblocking or `ERESTARTSYS` when interrupted while blocking. |
-| Forget | With no pending requests, drain forgets. With both queues continuously populated, 16 forget messages alternate with eight ordinary requests. One entry or minor below 16 uses `FUSE_FORGET`. Otherwise `FUSE_BATCH_FORGET` packs as many (node ID, nlookup) pairs as fit. Each message gets a unique and no reply slot. |
-| Oversized request | Skip and continue reading. Foreground SETXATTR completes with `E2BIG`, other foreground requests with `EIO`. Oversized background requests are dropped. |
-| Write | A full 16-byte output header and exact total length are mandatory (`EINVAL`). After the abort check, unique zero dispatches a notification. Error replies are header-only with errno from −511 to −1. Replies require a sent request (`ENOENT` otherwise). A header-only interrupt reply can disable generation (`ENOSYS`) or requeue (`EAGAIN`). The original remains sent. |
-| Completion | A foreground waiter takes its Done result. Device writes consume background INIT, RELEASE and periodic WRITE completions. ENOSYS is remembered per OPEN/OPENDIR, FLUSH, ACCESS, CREATE, FSYNC/FSYNCDIR, each xattr opcode, LSEEK, FALLOCATE or RENAME2. Callers define their fallbacks. |
-| Poll and clone | A borrowable live device is writable and becomes readable for pending requests, forgets or a live interrupt. Unattached/aborted gives `POLLERR`, a borrow conflict gives writable bits only. `FUSE_DEV_IOC_CLONE` reads a source fd and attaches an unattached destination to the source connection. Both device opener namespaces must match. Invalid source/destination gives `EINVAL`. Unknown device commands give `ENOTTY`. |
+| Read (`dev_read_with`) | Checks `len >= max(8192, 80 + max_write)` (`EINVAL`) before `aborted` (`ENODEV`). Stages live `Sent` interrupts, eligible forgets, then oldest pending request. Empty nonblock → `EAGAIN`; interrupted empty blocking read → `ERESTARTSYS`. |
+| Forget | Drains freely when `pending` is empty. With both active, alternates 16 forget messages and 8 ordinary requests (`forget_batch`). Single entry or `minor < 16` sends `FUSE_FORGET`; else `FUSE_BATCH_FORGET` packs as many `(nodeid, nlookup)` pairs as fit. Consumes one unique, no reply slot. |
+| Oversized request | Skipped in `stage_read`: foreground `SETXATTR` gets `E2BIG`, other foreground gets `EIO`, background is dropped (triggering `note_request_done`). |
+| Write (`dev_write`) | Requires ≥16-byte header and exact `len == data.len()` (`EINVAL`), then checks `aborted` (`ENOENT`). `unique == 0` dispatches notification. Valid errors are `-511..=-1` (`EINVAL` otherwise). Matches `orig = unique & !1` against `Sent` requests (`ENOENT`). Handles `INIT` reply (if low bit 0) before error-body check. Interrupt reply (`unique & 1 != 0`) must be header-only: `ENOSYS` sets `no::INTERRUPT`, `EAGAIN` requeues. |
+| Completion | Foreground waiter removes `Done` result; device write consumes background `INIT`, `RELEASE`/`RELEASEDIR`, and `BgWriteback` replies. `ENOSYS` sets `Conn::no` for `OPEN`/`OPENDIR`, `FLUSH`, `ACCESS`, `CREATE`, `FSYNC`/`FSYNCDIR`, xattr ops, `LSEEK`, `FALLOCATE`, `RENAME2`, `STATX`. |
+| Poll and clone | Live borrowable device reports `POLLOUT\|POLLWRNORM`, plus `POLLIN\|POLLRDNORM` for pending, forgets, or live `Sent` interrupts. Unattached/aborted gives `POLLERR`; borrow conflict returns writable bits only. `FUSE_DEV_IOC_CLONE` (`0x8004_e500`) attaches an unattached `DevFile` to source fd's connection when `opener_ns` matches (`EINVAL` otherwise; unknown ioctl `ENOTTY`). |
 
-Scalar and vectored device I/O use an 8 MiB per-chunk staging limit (large scalar or vectored writes can
-dispatch multiple independently validated chunks), and a zero-length scalar write or zero-total-length
-`readv` returns 0 before attachment or framing checks.
-
-Scalar and vectored reads commit delivery after copying the entire message to daemon memory.
-Device-to-pipe splice uses the device's O_NONBLOCK and commits after inserting the whole message into
-free pipe slots. At commit, an ordinary request becomes `Sent` and queues its interrupt if needed.
-An interrupt or forget leaves its queue, and a forget message consumes one unique. A user-copy fault
-returns `EFAULT` even if a prefix was copied. Insufficient pipe room returns `EIO`. Both errors preserve
-queue order and the forget interleaving counter.
-
-Pipe-to-device splice reserves the pipe, snapshots available bytes up to the requested length including
-live vmsplice contents, then writes. A header-length mismatch returns `EINVAL` before consumption.
+Scalar/vector `/dev/fuse` I/O caps at `FUSE_CHUNK` (8 MiB). Writes may dispatch multiple chunks.
+Empty scalar write or zero-total `readv` returns 0 before device checks. Scalar/vector reads commit
+(`commit_read`) only after full copy to user memory; `/dev/fuse`-to-pipe `splice` (using device
+`O_NONBLOCK`) requires `ceil(msg_len / PIPE_BUF)` free pipe slots and commits after push. Faults
+(`EFAULT`, even after prefix copy) or insufficient pipe slots (`EIO`) leave queues, `next_unique`,
+and `forget_batch` intact. Pipe-to-device splice snapshots available pipe data up to `len` and
+validates framing before consuming.
 
 ### Notifications
 
-- INVAL_INODE expires attributes on a known node (`ENOENT` if absent). Negative offset stops there.
-  Otherwise revoke overlapping mapped pages in every mm, through EOF for a nonpositive length.
-- INVAL_ENTRY and DELETE validate name length (≤1024) and terminating NUL. Both forget the name and stale a
-  known parent's attributes. An unknown parent succeeds. DELETE consumes the child ID but acts on
-  parent/name.
-- STORE validates payload length, offset addition and node identity, extending cached size as needed. With
-  live backing and nonzero payload, full cold pages and complete EOF tails become filled, partial
-  materialized pages accept the slice and update tracked clean bytes, and partial cold pages stay cold;
-  nonempty STORE advances the backing generation and invalidates overlapping Tier 1 executable translations
-  when it touches materialized pages. Zero-byte STORE skips updating live backing even when it extends
-  `attr.size`.
-- POLL succeeds without a wake action. RETRIEVE gives `ENOSYS`, unknown codes `EINVAL`. Guest inotify events
-  originate separately at syscall level.
+- `INVAL_INODE`: rejects trailing bytes (`EINVAL`), stales attrs on known `(dev, nodeid)` (`ENOENT`
+  if missing). Negative offset stops there; else revokes overlapping mapped pages across all mms
+  (through EOF when `len <= 0`).
+- `INVAL_ENTRY` and `DELETE`: check `namelen <= 1024` and terminating NUL at `namelen` (`EINVAL`;
+  trailing bytes ignored). `INVAL_ENTRY` with `EXPIRE_ONLY` (`1`) stales parent attrs and zeroes
+  child deadline/token (`ENOENT` if parent or child missing), keeping open dentries/proc-fd paths
+  so only the next walk sends `LOOKUP`. Plain `INVAL_ENTRY` and `DELETE` (which discards `child`
+  ID and ignores flags) forget the name, stale parent attrs, disconnect matching open descriptions
+  (`dentry_unlinked`), and return `Ok(())` even if absent.
+- `STORE`: validates `data.len() == size`, `offset + size` overflow (`EINVAL`), and node existence
+  (`ENOENT`). With live `FillPages`, calls `notify_store` before updating `attr.size` when
+  `end > attr.size`: zero-byte stores past EOF resize `FillPages` and return `Ok(false)` without
+  code invalidation; nonempty stores also advance generation, fill complete cold pages and EOF
+  tails, update partial materialized pages and clean baselines, leave partial cold pages cold, and
+  invalidate overlapping Tier 1 executable code when materialized pages change.
+- `POLL` returns `Ok(())`; `RETRIEVE` returns `ENOSYS`; unknown codes return `EINVAL`. Guest
+  inotify events originate at syscall level.
 
 ### Walks and retries
 
-`new_syscall` assigns this thread a globally fresh token and clears lookup errors, program copies and
-capability results. Cached names and attributes survive to their individual deadlines or through their
-fetching syscall, even at zero TTL. Symlink targets last only for that token. The VFS reads cached type,
-parent (including `..`) and target while resolving paths.
+`new_syscall` advances the global thread `TOKEN` and clears thread-local `LOOKUP_ERRORS`,
+`PROGRAMS`, and `FILE_CAPS` (`STATX_REPLY` is keyed by `token()`). Cached names/attrs stay valid
+until their deadline or through the fetching syscall even at zero TTL; symlink targets last one
+token. Walks read cached type, parent (`..`), and link target.
 
-A miss records a `Query` with `need` and returns internal `FUSE_RETRY` (600). A component over 1024 bytes
-gives `ENAMETOOLONG`. At a plain-name miss, `lookup_walk` gathers consecutive plain components, stopping
-before dot, dot-dot, empty/oversized names or other steps. A single name uses `Query::Lookup`.
-`Query::LookupWalk` reuses later cached children and sends one LOOKUP per miss in one service pass. Before
-continuing it checks kill, mount crossings, directory type and search permission, fetching attributes
-directly if necessary. The ordinary walk resumes at a symlink, crossing, error or batch boundary.
+On miss, `need` stores `Query` and returns internal `FUSE_RETRY` (600). Names >1024 B give
+`ENAMETOOLONG`. `Vfs::lookup_walk` batches consecutive plain components (stopping before empty, `.`,
+`..`, or >1024 B) into `Query::LookupWalk` (or `Query::Lookup` for one name). `serve` replays
+cached children and sends one `LOOKUP` per miss in one pass, checking kill, mount crossings,
+directory type, and search permission (`may_search_in_walk`, fetching attrs directly if needed)
+before each subsequent step.
 
-LOOKUP errno `ENOENT` caches absence for the token. A successful node ID zero supplies a negative-entry
-deadline. Other errors except `EINTR` enter per-thread `LOOKUP_ERRORS` by (parent, name) for the replaying
-handler. Fresh child entries take precedence. Entering or forgetting a name clears its recorded error.
-READLINK rejects empty or NUL-containing targets with `EIO`.
+`LOOKUP` `ENOENT` caches absence for the current token; node ID 0 caches negative validity. Other
+non-`EINTR` errors enter `LOOKUP_ERRORS` by `(dir, name)` for replay (fresh cache entries take
+precedence; `enter`/`enter_negative`/`forget_child` clear the error). Empty or NUL-containing
+`READLINK` replies give `EIO`.
 
-On retry the dispatcher first services any wanted mapping page, converting a fill failure to `EFAULT` or
-`EINTR` to `ERESTARTSYS`. Otherwise `serve` takes the recorded query. Success replays the syscall under the
-same token. More than 16,384 retries or a missing query gives `EIO`.
+On `FUSE_RETRY`, syscall dispatch first services `mm::take_wanted()` via `fuse::fill` (`EINTR` →
+`ERESTARTSYS`, other errors → `EFAULT`), else `fuse::serve`. Success replays with the same token;
+missing query or >16,384 retries (`FUSE_RETRIES`) gives `EIO`.
 
 ### Node identity and eviction
 
-`enter` rejects root ID 1 as a child (`EIO`). A known same-type ID gains a lookup count. A different type
-gets a new internal ID. A known directory entered beneath itself gives `ELOOP` after incrementing nlookup.
-Success records parent/name, attributes, recency and token and clears cached link/unlink state. A new name
-can rescue a doomed wire ID. `moved` updates nonroot files and directories unless that would loop. A node
-can have several names but only one recorded parent/name.
+`enter` rejects `ROOT_ID` (`1`) as a child (`EIO`). Same-type known `(dev, nodeid)` increments
+`nlookup` and clears `doomed`; a directory moving under itself returns `ELOOP` after incrementing
+`nlookup`. Different-type reuse allocates a fresh `FuseId` and clears `doomed`. Success updates
+`seen`, clears `unlinked` and `link`, updates `parent`/`name` (non-root), caches attrs/entry for
+token, and clears lookup errors. `moved` updates non-root `parent`/`name` unless cyclic. A node
+tracks only one `parent`/`name` even with hard links.
 
-The key `3 << 62 | id` names the node to locks, executable write exclusion, inotify and AF_UNIX. `id_of`
-decodes it. The daemon's stat inode can use all 64 bits. Eviction returns the node's accumulated nlookup.
+`fuse::key(id) = 3 << 62 | id` (`id_of` decodes) identifies the node in locks, `executing`,
+inotify, and AF_UNIX; daemon `st_ino` may use all 64 bits.
 
-`sweep` drains removed mapping ranges before checking `SWEEP`. Its `in_use` scan keeps task roots/cwds, fd
-nodes including O_PATH, distinct mms' executable and mapped image keys, live groups' FuseExe nodes, mount
-roots/points and recorded dentry parents, and inotify watch keys. A holder borrow conflict in `in_use`
-re-arms SWEEP and any full-drop request; a connection borrow conflict inside `evict` returns 0 without
-re-arming sweep flags. `evict` adds instance roots, counted opens, live path/socket pins, I/O or directory
-locks/waiters and requests still in the table (including rename's other directory and link's source), then
-keeps their ancestors.
+`syscall::fuse::sweep` (gated in `post_syscall_sweeps` by `mm::has_unmapped_fills() || SWEEP`)
+drains unmapped shared fill ranges first, then checks `SWEEP` and `DROP`. `in_use` retains task
+roots/cwds, open fd nodes (including `O_PATH`), distinct mms' `exe` and `mapped_inos` keys, live
+groups' `ExeFile::fuse`, `vfs.mount_nodes()`, and inotify watch keys; any borrow conflict re-arms
+`SWEEP` (and `DROP`). `Fuses::evict` returns 0 without re-arming if a `Conn` is borrowed. It adds
+roots, `path_pin`/`sock_pin`/`opens`, locked or waited nodes (`io_busy`/`dir_busy`/`dir_waiters`),
+and `busy_nodeids` (including secondary IDs of `RENAME`/`RENAME2`/`LINK`), then retains all
+ancestors.
 
-- Last unlink, rmdir and non-exchange overwrite of a last link mark the nonroot node unlinked and `doomed`
-  and request a sweep. The check uses cached nlink, decremented for files, zeroed for directories. A doomed
-  node's request completion with no opens or a final synthetic close can trigger another sweep.
-- Unused doomed nodes and unused descendants go leaves-first (from a hash set, without age sorting) even
-  below the bulk threshold. A new node above `sweep_at` schedules work. After the doomed pass, a count over
-  16,384 triggers bulk trimming to 12,288 where possible. `vm.drop_caches` 2 or 3 targets all unused nodes.
-  Bulk trimming removes the oldest-entered eligible leaves first.
-- Bulk work sets `sweep_at = max(16384, live + max(live / 4, 4096))`. The trigger can fall as nodes go. On
-  full drop a node held only by RELEASE/RELEASEDIR loses aliases in its recorded parent and is doomed
-  pending the reply. Independent pins can keep an unlinked node until a later sweep.
-- Eviction removes the node, mapping registration and any index still pointing to it. It prunes names of
-  gone nodes and expired negative entries, queues counts for non-aborted connections and wakes readers.
-  Whole-instance collection removes its tables directly.
+- Last `unlink`, `rmdir`, or non-exchange last-link overwrite marks non-root node `unlinked` and
+  `doomed` and sets `SWEEP` (decrementing cached `nlink` for files, zeroing for dirs). Completing a
+  request on a doomed node with no opens, or final drop without a queued `RELEASE` (or on refused/
+  aborted conn), re-arms `SWEEP`.
+- `evict` first removes unused doomed nodes and their unused cached descendants leaves-first. Bulk
+  LRU trimming runs on `DROP` (`vm.drop_caches` bit 2 → target 0) or when `nodes.len() > 16384`
+  (target `12288`), forgetting oldest-`seen` eligible leaves first and updating
+  `sweep_at = max(16384, live + max(live / 4, 4096))` (or shrinking `sweep_at` when nodes drop).
+- On `DROP`, nodes kept solely by an in-flight `RELEASE`/`RELEASEDIR` lose entries in their
+  recorded parent and enter `doomed`. Forgetting removes the node, `mapped`, and matching
+  `by_nodeid`, queues `(nodeid, nlookup)` on non-aborted conns, prunes gone/expired child entries,
+  and wakes `readers`. `Fuses::remove` drops an unmounted instance directly and wakes lock waiters
+  if any removed node was locked.
 
 ### Permissions and metadata reads
 
-`Conn::allows` applies even to root. With allow_other the caller must be in the connection's user namespace
-or a descendant. Otherwise real, effective and saved UIDs must all match the configured user_id and all
-three GIDs the group_id. These are kernel-ID comparisons. With default_permissions, `Vfs::fuse_permission`
-checks cached attributes, requesting stale ones on retry. A caller able to search all directories can skip
-fetching attributes for directory search. Without default_permissions, executing a regular file still
-requires some execute bit. Access and chdir/fchdir/chroot use ACCESS where the daemon decides permission.
-Unsupported ACCESS succeeds.
+`Conn::allows` gates even root: with `allow_other`, caller's `UserNs` must be `conn.user_ns` or a
+descendant; otherwise real/effective/saved UIDs and GIDs must all match `user_id`/`group_id`. With
+`default_permissions`, `Vfs::fuse_permission` checks cached attrs (skipping attr fetch for
+directory search if `searches_all()`). Without `default_permissions`, executing a regular file
+still requires an execute bit (`0o111`). `access` and `may_chdir` (`chdir`/`fchdir`/`chroot`) use
+`FUSE_ACCESS` when `!default_permissions` (`ENOSYS` succeeds).
 
-Stat denial gives `EACCES`. Statfs denial returns only `FUSE_SUPER_MAGIC` with the other words zero.
-Successful stat uses the instance device, daemon inode, mapped owners and daemon block size when nonzero.
-STATFS supplies capacity/file counts and sizes. Attr parsing rejects unknown file types. GETATTR and SETATTR
-reject type changes with `EIO`.
+Stat denial gives `EACCES`; statfs denial returns `[FUSE_SUPER_MAGIC, 0, ...]`. Stat uses mount
+device, daemon `ino`, mapped kernel owners, and daemon `blksize` if nonzero. `Attr::parse` rejects
+invalid `S_IFMT` or `atime_nsec`/`mtime_nsec >= 1e9` (`EIO`); `GETATTR`/`SETATTR`/`STATX` reject
+type changes (`EIO`).
 
-For a stale regular file opened by the daemon, `Handle::fh()` supplies `FUSE_GETATTR_FH`, even for numeric
-fh zero. This reaches fstat, empty-path fd stats, proc-fd stats, copy_file_range size checks, first mmap
-backing creation and fd-based attribute changes. Fresh attributes need no request. Directory, O_PATH and
-synthetic opens supply no regular fh.
+`stat_fh` routes to `cached_statx` when `force_sync` or `STATX_BTIME` is requested, else
+`cached_attr_fh`. `fetch_statx` waits for INIT, sends `op::STATX` (52) when `STATX_BTIME` is
+requested and `minor >= 39 && no & no::STATX == 0`, else falls back to `getattr` (`ENOSYS` sets
+`no::STATX` and falls back). `statx_out` requires exact 288-byte (`32 + 256`) reply, checks
+`valid_type` and `< 1e9` nanoseconds on validity and all 4 timestamps, and sets `btime_ns` only if
+reply mask includes `STATX_BTIME`. `STATX_REPLY` retains the result (even lacking `btime_ns` or at
+zero TTL) for the current syscall token.
+
+`Handle::fh()` returns `Some(fh)` whenever `!no_release` (including numeric `fh == 0`), supplying
+`FUSE_GETATTR_FH` to fstat, empty-path/proc-fd stats, `copy_file_range` size checks, first mmap
+backing creation, `lseek`, `ftruncate`, append writes, and fd-based `setattr`. Directories,
+`O_PATH`, and synthetic opens supply `None`.
 
 ### Open and create
 
-- Opening a symlink gives `ELOOP`, and opening a directory with write/CREAT/TRUNC gives `EISDIR`. A regular
-  truncating open needs a writable mount/superblock (`EROFS`) and adds write permission to the mask. After
-  permission checks, O_NOATIME needs ownership (`EPERM`), regular write access needs a writable mount,
-  writing/truncating an executing image gives `ETXTBSY`, and O_DIRECTORY needs a directory. O_PATH opens a
-  path description.
-- Standalone OPEN/OPENDIR strips O_CREAT, O_EXCL and O_NOCTTY. It strips O_TRUNC unless INIT accepted
-  ATOMIC_O_TRUNC. ENOSYS for either opcode yields a counted synthetic handle with fh zero, KEEP_CACHE and no
-  release, reused as the policy for later opens of that kind. A non-atomic truncating open follows OPEN with
-  size SETATTR. An atomic one holds the I/O lock across OPEN and backing resize to zero.
-- CREATE requires a writable mount and parent write/search permission. It sends flags less O_NOCTTY, mode
-  and umask. DONT_MASK leaves permission bits for the daemon to mask. Success requires a regular entry plus
-  open result. ENOSYS falls back to MKNOD under the parent lock, then OPEN without O_TRUNC after unlocking.
-  EEXIST without O_EXCL in either create path invalidates the cached absence and retries lookup. Successful
-  fallback reports one creation.
-- OPEN and CREATE share `finish_open`. For regular handles without retained O_TRUNC, absence of
-  `FOPEN_KEEP_CACHE` invalidates the inode's mapped pages across aliases. Retained truncation resizes
-  backing even with KEEP_CACHE, including CREATE returning an already mapped inode.
-- S_IFIFO uses the FIFO table keyed by `key(id)`, S_IFCHR uses `open_char_device` by rdev, S_IFBLK uses
-  `loopdev::open`. Char/block return `EACCES` for MS_NODEV or a non-initial superblock user namespace
-  (SB_I_NODEV). After mount permission, nonzero rdev goes through cgroup device BPF. FIFO/char take a
-  temporary pin across dispatch. Resulting descriptions exposing a FUSE node can pin it through
-  `OpenFile::fuse_path`. O_DIRECT on FIFO/char gives `EINVAL`, S_IFSOCK open gives `ENXIO`. Special opens
-  send no FUSE_OPEN.
+- Symlink open gives `ELOOP`; directory with write/`O_CREAT`/`O_TRUNC` gives `EISDIR`. Regular
+  `O_TRUNC` requires writable mount/sb (`EROFS`) and adds `MAY_WRITE`. Char/block opens give
+  `EACCES` on `MS_NODEV` or `conn.user_ns.level > 0` (`SB_I_NODEV`), then check nonzero `rdev`
+  against cgroup device BPF. `O_NOATIME` requires `cred.owns` (`EPERM`); regular write needs
+  writable mount; writing/truncating an executing image gives `ETXTBSY`; `O_DIRECTORY` requires
+  directory; `O_DIRECT` on FIFO/char gives `EINVAL`; `S_IFSOCK` gives `ENXIO`.
+- `fuse::open` strips `O_CREAT`/`O_EXCL`/`O_NOCTTY`, plus `O_TRUNC` unless `ATOMIC_O_TRUNC`.
+  `ENOSYS` yields a counted synthetic handle (`fh = 0`, `KEEP_CACHE`, `no_release = true`). With
+  `O_TRUNC`, atomic mode holds `with_io` across `fuse::open` and `resize_mapping(0)`; non-atomic
+  calls `fuse::open` then holds `with_io` for `truncate_with_killpriv_locked(0)`; both stale attrs.
+- `create` checks writable mount and parent `MAY_WRITE | MAY_EXEC`, then holds `with_dir_lock`
+  across `FUSE_CREATE` (flags less `O_NOCTTY`, mode, umask; `DONT_MASK` leaves masking to daemon;
+  expects regular entry + 128-byte offset `fuse_open_out`) or `MKNOD` fallback (`make_node_locked`,
+  avoiding duplicate `IN_CREATE`). `EEXIST` without `O_EXCL` forgets child and triggers
+  `Query::Lookup` retry. After unlocking `dir_busy`, `CREATE` with retained `O_TRUNC` resizes any
+  existing `FillPages` under `with_io`; `MKNOD` fallback calls `fuse::open` without `O_TRUNC`.
+- `finish_open` invalidates mapped pages on regular non-truncating opens lacking `KEEP_CACHE` and
+  increments `Conn::opens`. Special opens (`S_IFIFO`/`S_IFCHR`/`S_IFBLK`) dispatch in-process
+  without `FUSE_OPEN` (FIFO/char pin the node across dispatch).
 
 ### File and directory I/O
 
-Regular READ/WRITE split at negotiated limits and stop on a short reply. Scalar staging is capped at 8 MiB.
-A daemon error after a completed piece can return a partial count. READ clips excess data, WRITE counts
-beyond the submitted piece give `EIO`. Reads overlay dirty mapped bytes on returned data. Writes update
-materialized backing and clean baselines for the accepted bytes and expire attributes.
+Regular `READ`/`WRITE` loop at negotiated `max_read`/`max_write` and stop on short reply (scalar
+staging caps at 8 MiB). Errors after a completed chunk return the partial count. `READ` clips
+excess and overlays dirty mapped bytes (taking `with_io` when mapped). `WRITE` count exceeding
+submitted length gives `EIO`; accepted bytes grow/update `FillPages` and expire attrs.
 
-`PosGuard` serializes implicit regular-file position changes and seek per description (`getdents64` uses a
-separate path). Explicit offsets leave its position unchanged. Read copy-out accounts for bytes delivered.
-`FOPEN_STREAM` uses zero for the ordinary start and leaves the position alone. STREAM and NONSEEKABLE reject
-explicit-offset `pread`/`pwrite` and seek with `ESPIPE`; native AIO ignores the offset on these handles.
-Current `O_APPEND` or `RWF_APPEND` selects EOF via GETATTR under the same node's `io_busy` lock through
-WRITE, even across independent opens. RLIMIT_FSIZE cuts writes or gives SIGXFSZ and `EFBIG` at the limit.
+`PosGuard` serializes implicit position and `lseek` per description. `FOPEN_STREAM` reads/writes at
+offset 0 without advancing; `STREAM`/`NONSEEKABLE` reject explicit offsets and `lseek` (`ESPIPE`);
+native AIO ignores offset on them. `write` clears `O_APPEND` on wire `io.flags` and re-ORs
+`file.flags & O_APPEND` only when `append` is active (honoring `F_SETFL` and `RWF_NOAPPEND`); for
+nonempty writes it clears privileges before `with_io`, then under `with_io` fetches EOF via
+`getattr` when `append` is true, enforces `RLIMIT_FSIZE` (`fsize_room`), and writes.
 
-`FIONREAD` on a regular live FUSE file or FuseSnapshot uses fd stat. It returns wrapping size minus position
-narrowed to signed 32 bits, possibly negative past EOF. File SEEK_END issues GETATTR. DATA/HOLE tries LSEEK
-unless it is already known unsupported, then assumes data to EOF and a hole at EOF. Fallback offsets below
-zero or at/past EOF give `ENXIO`. Invalid whence, negative result or CUR/END overflow gives `EINVAL`.
+`FIONREAD` on live regular FUSE and `FuseSnapshot` uses wrapping `size - pos` narrowed to `i32`.
+`lseek` `SEEK_END` uses `getattr`; `SEEK_DATA`/`SEEK_HOLE` tries `FUSE_LSEEK` on regular files
+unless `no::LSEEK`, falling back to data-to-EOF / hole-at-EOF (`ENXIO` for `< 0` or `>= EOF`).
+Negative result or overflow gives `EINVAL`.
 
-READDIR requests one page at a time from offset zero, following the last parsed entry's daemon offset until
-an empty reply. It preserves inode, type, names and supplied dot entries. Empty, slash-containing, truncated
-or over-1024-byte names give `EIO`. The description caches the full vector. Guest getdents64 uses the next
-vector index as d_off. Directory SET/CUR/END/DATA/HOLE uses cached size or handle-free GETATTR when size is
-needed. It never sends LSEEK. A resulting position of zero clears the listing.
+`READDIR` fetches 4 KiB pages from offset 0 until an empty reply or a page yielding no complete
+entry, matching Linux `parse_dirfile`: rejecting empty, `/`-containing, or >1024-byte names
+(`EIO`), breaking cleanly on trailing incomplete headers (<24 B) or records whose 8-byte-aligned
+size exceeds remaining bytes, and caching the full `Vec<DirEntry>` per description. Directory
+`lseek` uses cached size or handle-free `getattr` (never `FUSE_LSEEK`); seeking to 0 clears cached
+entries.
 
-`write_sync` invokes `FUSE_FSYNC` for synchronous regular FUSE output, including sendfile, splice and
-copy_file_range, unless FSYNC is already known unsupported. O_SYNC/RWF_SYNC requests full sync,
-O_DSYNC/RWF_DSYNC data-only. File sync writes back the node before FSYNC. Directory sync uses FSYNCDIR.
-Unsupported sync succeeds, other errors can reach the writer after bytes moved. Range copies use the
-kernel's read/write loops.
+`write_sync` sends `FUSE_FSYNC` for `O_SYNC`/`O_DSYNC`/`RWF_SYNC`/`RWF_DSYNC` regular writes
+(`sync_handle` ignores `ENOSYS`). `fsync` writes back the whole inode before `FSYNC`; directories
+use `FSYNCDIR`. Range copies use kernel read/write loops.
 
 ### Directory changes and Unix sockets
 
-Mutations hold `dir_busy` across the RPC and child-entry update (`LINK` stales the source and socket bind
-installs `sock_pin` after the creation helper returns). `dir_waiters` pins waiting directories.
-Operations on distinct directories can proceed independently. Cross-directory rename pins both parents
-before waiting, takes `rename_busy` first for a directory move (including exchange), then locks in
-increasing FuseId order and rechecks ancestry. Waits observe kill, shutdown and connection abort. Guard
-drops unlock and wake waiters.
+Lock hierarchy: `RenameGuard` → `DirGuard(lo)` → `DirGuard(hi)`, never held with `io_busy` or
+`pos_busy`. `DirWaiter` increments `dir_waiters` to pin both parents before waiting; waits check
+kill/stopping/abort (`ENOTCONN` on abort). Guard drops unlock and wake `wake::LOCK`.
 
-- MKDIR, MKNOD and SYMLINK check dot names, existence, read-only state and parent write/search permission.
-  MKDIR keeps permission/sticky bits. Device MKNOD checks CAP_MKNOD then cgroup ACC_MKNOD, except for
-  character whiteout 0:0. Type-specific creation replies must match the requested type. Success enters the
-  child and stales the parent.
-- LINK checks destination existence and read-only state before same-mount identity (`EXDEV`). Protected
-  hardlinks use cached attributes, ownership and mount read/write permission. Parent write/search precedes
-  `EPERM` for a directory source. Success stales the source.
-- UNLINK/RMDIR apply dot-name, trailing-slash, read-only, parent write/search, sticky, type and mount-point
-  checks. The sticky rule applies with default_permissions. Mount points give `EBUSY`. The daemon decides emptiness. Success drops the name, stales parent and
-  child, and accounts for the lost link.
-- Rename checks mount identity, dot names, read-only state, source/destination, NOREPLACE/EXCHANGE
-  conditions, parent permissions and sticky rules, types, mount points and ancestry. A cycle gives `EINVAL`.
-  Flags select RENAME2 (unsupported gives `EINVAL`), otherwise RENAME. Success forgets both names, expires
-  affected attributes and moves the source. Exchange moves the other node too, while replacement accounts
-  for its lost link.
-- AF_UNIX bind issues MKNOD with S_IFSOCK and 0777 through the same umask policy. Dot names/collisions give
-  `EADDRINUSE`. A trailing slash on an existing name gives `EADDRINUSE`, on a missing name `ENOENT`. While
-  the bound socket lives, its weak `sock_pin` protects the node from eviction. Connect checks write
-  permission and socket type before resolving the binding by FUSE key.
+| Operation | Checks and effects |
+| --- | --- |
+| `mkdir`, `mknod`, `symlink` | Check `.`/`..`, parent search, existence (`EEXIST`), ro, parent `W\|X`. `mkdir` keeps `0o1777`; device `mknod` checks `CAP_MKNOD` then cgroup `ACC_MKNOD` except char `0:0` whiteout. `make_node_locked` checks reply type (`EIO`), stales parent, enters child; `make` emits `IN_CREATE`. |
+| `link` | Checks `.`/`..`, existence, ro, same mount (`EXDEV`), `protected_hardlinks`, parent `W\|X`, non-dir (`EPERM`). Emits `IN_ATTRIB` + `IN_CREATE`, stales source. |
+| `unlink` / `rmdir` | Checks `.`/`..`, ro, child lookup, trailing slash, parent `W\|X`, sticky (`default_permissions`), type, local mount point (`EBUSY`). Drops name, stales parent/child, accounts `unlinked`, emits inotify. |
+| `rename_at` | Checks mount (`EXDEV`), `.`/`..`, ro, lookups, `NOREPLACE`/`EXCHANGE`, parent perms/sticky, types, mount points, loop (`EINVAL`, rechecked under locks). Flags select `RENAME2` (`ENOSYS` → `EINVAL`), else `RENAME`. Forgets both names, stales affected nodes, calls `moved` (both on exchange) or `unlinked` (on replace), emits paired move/delete inotify. |
+| `bind_socket` | `MKNOD` with `S_IFSOCK`, `0o777` + umask policy. `.`/`..`/collision → `EADDRINUSE`; trailing slash → `EADDRINUSE` if exists else lookup error. Installs weak `sock_pin` preventing eviction while bound. |
 
 ### Attributes, xattrs and privilege clearing
 
-Chmod, chown, timestamp changes and truncation select SETATTR fields. Times distinguish omit, now and
-explicit values. The request maps IDs up into the connection namespace and carries FH when supplied.
-Attribute handlers enforce read-only state, mount access and, with default_permissions, local
-owner/group/capability rules. Write permission can suffice to set both times to now. SETATTR under io_busy
-caches the reply and uses its returned size for a size change.
+`setattr` takes `with_io`, maps `uid`/`gid` up through `conn.user_ns`, encodes `FATTR_*`, rejects
+type change (`EIO`, staling attrs), caches reply, and resizes `FillPages` using the returned size
+when `set.size.is_some()`. `fallocate` allows `0`, `KEEP_SIZE`, or `KEEP_SIZE | PUNCH_HOLE`
+(`EOPNOTSUPP` otherwise or on `ENOSYS`), checks `RLIMIT_FSIZE` when potentially growing, stales
+attrs, and punches/grows `FillPages` under `with_io`. Path `truncate` checks `RLIMIT_FSIZE` up
+front; `ftruncate` checks `len > limit && len > getattr()?.size` (`SIGXFSZ`/`EFBIG`) inside the
+same `with_io` lock as `truncate_with_killpriv_locked`.
 
-Fallocate accepts zero, KEEP_SIZE, or KEEP_SIZE|PUNCH_HOLE. Unsupported mode or daemon ENOSYS gives
-`EOPNOTSUPP`. A potentially growing operation checks RLIMIT_FSIZE. Success expires attributes and grows or
-punches mapped backing as appropriate. Truncate/ftruncate apply the size limit through their path/fd routes.
+`xattr_permission` enforces `CAP_SYS_ADMIN` for `trusted.*` (read `ENODATA`, write `EPERM`),
+regular/dir + mount R/W (plus `cred.owns` on sticky dir writes) for `user.*`, `CAP_SETFCAP` over
+file for `security.capability`, and `CAP_SYS_ADMIN` for other `security.*` writes. `size == 0`
+`GET`/`LIST` returns length; oversized reply gives `ERANGE`; `ENOSYS` maps to `EOPNOTSUPP`.
 
-Trusted xattrs require CAP_SYS_ADMIN (unauthorized read `ENODATA`, write `EPERM`). User xattrs need regular
-file or directory type and mount read/write permission. Sticky directory writes also require `Cred::owns`.
-Changing security.capability needs CAP_SETFCAP over the file, other security writes CAP_SYS_ADMIN. Size-zero
-GET/LIST returns a length, an oversized reply to a nonzero buffer gives `ERANGE`. Values and daemon lists
-pass through. Unsupported GET/LIST/SET/REMOVE each map to `EOPNOTSUPP`.
-
-HANDLE_KILLPRIV delegates privilege clearing. Otherwise nonempty descriptor writes apply any needed mode
-SETATTR and remove capabilities before WRITE. Non-atomic truncation combines size and any mode change in
-SETATTR, then strips capabilities. Chown applies its mode rule and considers capability removal even for an
-otherwise empty change. Write/truncate clear setuid and group-executable setgid without the relevant
-CAP_FSETID. Non-directory chown clears setuid, and clears setgid for group execute or when neither group
-membership nor capability preserves it. On regular files `remove_file_caps` probes capability length before
-REMOVE when supported. `Node::no_sec` suppresses repeated killpriv probes after absence/removal. Explicit
-capability set/remove updates the hint.
+When `!HANDLE_KILLPRIV`: nonempty writes clear set-id via `setattr` and remove caps before
+`with_io`; non-atomic truncates combine mode + size in `SETATTR` then strip caps; chown applies its
+mode rule and strips caps. `remove_file_caps` probes length via `getxattr(..., 0)` before
+`REMOVEXATTR` when supported, using `Node::no_sec` (`S_NOSEC`) to skip repeat probes (updated by
+explicit `security.capability` set/remove and `Query::FileCaps` absence).
 
 ### Mappings and executable images
 
 #### Demand paging and invalidation
 
-Each live-file mapping's `Fill` retains its readable source description. The first creates a sparse memfd at
-cached inode size (fh-aware GETATTR if needed). Opens, hard links and bind mounts of that node share
-`FillPages` by file offset. Shared write permission, including mprotect upgrades, requires a writable fd.
-Direct-I/O handles refuse shared mmap with `ENODEV`. Mount noexec restricts execution, and private stores
-use host copy-on-write.
+`map_fill` refuses shared mmap of `FOPEN_DIRECT_IO` handles (`ENODEV`), reuses or creates one
+sparse memfd `FillPages` per node (via `cached_attr_fh` for size), tracks it in `Fuses::mapped`,
+and registers writable opens as writers. Shared write (and `mprotect` upgrade) requires a writable
+fd; private stores use host CoW.
 
-A fault takes io_busy and refreshes stale size with generation-checked GETATTR without recursive
-invalidation. The default read window is up to 32 pages, sequential readahead up to 512. Short read-around
-stores complete pages. If the faulted page is missing, `window_from` restarts there. Forward reads collect
-the first page until complete, known EOF or an empty reply. Confirmed early EOF can fill the partial/empty
-page without marking the whole window valid. A generation change discards an overtaken reply. Refill merges
-dirty local bytes against their prior baseline.
+`fill_page` takes `with_io`, refreshes stale size (`refresh_mapping_size` using generation-checked
+`getattr_no_inval` to avoid recursive invalidation), and reads the window (up to 32 pages default,
+512 sequential readahead). Short read-around stores complete pages and restarts via `window_from`
+if the faulted page is still missing; forward reads loop until a full page, `fill.size()`, or
+0-byte EOF. Generation changes discard overtaken replies. `FillPages::store` merges dirty local
+bytes against clean baselines.
 
-Invalidation revokes overlapping translations in each distinct mm and expires filled ranges without waiting
-for io_busy. Materialized bytes and local changes survive for reconciliation. With FUSE_AUTO_INVAL_DATA a
-same-type LOOKUP or GETATTR reporting changed size or mtime after an earlier attribute reply invalidates
-existing backing. Notifications and open policy can also invalidate. Shrink revokes translations before
-resize. Hole punching clears affected resident bytes.
+`invalidate_pages` revokes overlapping translations in every distinct mm and expires filled ranges
+under the BKL without waiting for `io_busy`. With `AUTO_INVAL_DATA`, same-type `LOOKUP`, `GETATTR`,
+or `STATX` showing changed `size` or `mtime_ns` after `attr_seen` invalidates `FillPages`. Shrink
+calls `truncating` before resize; hole punching clears affected resident bytes.
 
-`prefault` services selected user buffers before a syscall consumes data, advances offsets or installs fds.
-These include scalar/vector I/O, poll arrays, copy/splice offsets, fd pairs and socket buffers. It leaves
-errors for the syscall to surface. Stateful socket and remote-memory copies can fill locally.
-MAP_POPULATE/MAP_LOCKED, mlock, mlock2, mlockall, remap_file_pages, MADV_WILLNEED and MADV_POPULATE use
-operation-specific range walks. Core dumps force fills for ELF-header checks and selected data pages. Cold
-pages are unavailable when the dumping task holds a serving device and no non-killed task holds one for that
-connection.
+`prefault` fills cold FUSE pages before side-effecting syscalls (`epoll_pwait`/`epoll_pwait2`,
+`pipe2`, `getdents64`, scalar/vector read/write, `sendfile`, `pselect6`, `ppoll`, `vmsplice`,
+`splice`, `copy_file_range`, `socketpair`, `sendto`, `getsockopt`, `sendmsg`, `sendmmsg`), leaving
+errors for the syscall. `fill_for_dump` forces fills (up to `FUSE_RETRIES + 1` iterations),
+returning `ENOTCONN` if `dump_owns_last_device` detects only the dying process holds a serving fd.
 
 #### Writeback
 
-Foreground writeback compares tracked pages in range against clean bytes, clips contiguous changed runs at
-current EOF and sends forced WRITE with FUSE_WRITE_CACHE through a retained shared writer. Only acknowledged
-bytes from the submitted snapshot become clean. A short foreground mapped writeback gives `EIO`, leaving
-unaccepted bytes dirty. Guest stores during an RPC can differ from the acknowledged snapshot.
+Foreground `writeback` takes forced `with_io`, refreshes stale size, clips dirty runs against
+`pages.size()`, sends forced `FUSE_WRITE` with `FUSE_WRITE_CACHE` through a retained writer,
+acknowledges only accepted bytes, and returns `EIO` on short write. Whole-inode success clears
+`retry_writeback`. `sync_mapping` (`MS_SYNC`) writes back the range then sends data-only `FSYNC`;
+`fsync` and `flush_as` write back `[0, u64::MAX)`. Unmap/fixed replacement queues removed shared
+ranges flushed in `sweep`; exec and exit call `flush_mappings`; failures retain `retry_writeback`.
 
-MS_SYNC writes changed runs in shared ranges and waits for data-only FSYNC when supported. Regular fsync and
-close write back the whole inode first. Unmap/fixed replacement records removed shared ranges with write
-capability for syscall-end flushing. Exec and exit flush outgoing shared ranges. Failed teardown retains a
-writable Fill and dirty backing for retry.
-
-The machine timer calls `flush_dirty` under the BKL. `vm.dirty_writeback_centisecs` defaults to 500 (5 s),
-disabled at ≤0. When due, an idle ready node with a writer, tracked bytes and known size can queue one
-bounded dirty run. Its `BgWriteback` holds `bg_busy` against foreground `with_io` operations (exec snapshot
-reads directly). A valid reply acknowledges its prefix. A full reply can chain another run. Short or failed
-replies leave data for later. Dropping the guard on completion, error, oversized removal or abort clears the
-bit and wakes waiters.
+Machine timer calls `flush_dirty` under the BKL honoring `vm.dirty_writeback_centisecs` (default
+500 = 5 s, `<= 0` disables). When due, `queue_next_bg_writeback` sends one bounded background
+`FUSE_WRITE` for an idle ready node, setting `bg_busy` via `BgWriteback` (blocking foreground
+`with_io`). Valid replies acknowledge accepted bytes, stale attrs, and chain another run if full;
+dropping `BgWriteback` clears `bg_busy` and wakes `wake::LOCK`.
 
 #### Exec, procfs and inotify
 
-`process::open_fuse` requires a regular executable, mount execute permission and no MS_NOEXEC. Its internal
-image inode is the FUSE key. `Query::Program` opens read-only, reports the logical open, fetches size and
-copies up to it into a host memfd. A short ordinary READ ends the snapshot at the actual byte count. The
-temporary handle drops. The syscall caches the copy by node ID for replay, including interpreter resolution.
+`process::open_fuse` checks regular executable, `fuse_permission(..., MAY_EXEC)`, and no
+`MS_NOEXEC`, tagging `st.ino = fuse::key(id)`. `Query::Program` opens read-only, reports logical
+open (`ExecOpens::fuse_opened`), fetches size, and snapshots into a memfd (stopping at short read),
+caching in `PROGRAMS` across retries.
 
-The `mnt_may_suid` gate requires a mount without MS_NOSUID and a caller in the connection namespace or a
-descendant. Exec also checks ID mappings, group execute for setgid and no_new_privs. For eligible images,
-`Query::FileCaps` fetches up to 64 bytes of security.capability. Known unsupported GETXATTR skips the
-request. ENODATA/EOPNOTSUPP records absence, ERANGE becomes EINVAL, EINTR propagates. Results/errors are
-cached for replay. Exec parses capability bytes in the connection user namespace. Re-exec through a matching
-recorded executable can fall back to saved bytes on ENOTCONN/ENOENT/ESTALE. Parsing still needs that
-namespace.
+`mnt_may_suid` requires no `MS_NOSUID` and caller in `conn.user_ns` or a descendant. Eligible
+images run `Query::FileCaps` (up to 64 B `security.capability`; `ENODATA`/`EOPNOTSUPP` sets
+`no_sec` and caches `Ok(None)`; `ERANGE` → `EINVAL`; `EINTR` propagates), parsed in `conn.user_ns`.
 
-`ExeFile::fuse` records the mount, node pin, stat, block size and capability bytes alongside `ExeFile.host`.
-A linked `/proc/<pid>/exe` magic link follows the node across rename/replacement. Last unlink or a missing
-node with a saved host file selects OpenExe. Readlink resolves the node's path when possible and otherwise
-marks the recorded path deleted. Reopen produces a FuseSnapshot with zero links. Reads/mmap use saved bytes,
-stat preserves FUSE identity, and re-exec rechecks execute permission, noexec and nosuid. Write-open while
-executing gives ETXTBSY, otherwise the snapshot route rejects it with ENOENT after earlier checks.
+`ExeFile::fuse` stores mount, `FuseId`, stat, `blksize`, and saved caps alongside `ExeFile::host`.
+Linked `/proc/<pid>/exe` follows `Node::Fuse`; unlinked or vanished nodes select `OpenExe` and
+reopen as `FileKind::FuseSnapshot` (`nlink = 0`, refreshing attrs if still cached, checking
+`allows`/`default_permissions`/`O_NOATIME`/ro/dir, rejecting write opens with `ETXTBSY` if
+executing else `ENOENT`). Ordinary live mmaps carry daemon inodes and share path allocation with
+their `Fill::source`; `mapped_paths` distinguishes them from `FuseSnapshot`/program image keys in
+`/proc/<pid>/maps`.
 
-Ordinary live FUSE mmap labels carry full-width daemon inodes. Program, interpreter and reopened
-`FuseSnapshot` mappings carry internal keys. Maps/smaps distinguish ordinary mappings by the source path
-allocation, preserving even high-bit daemon inode numbers. They resolve image keys to cached daemon inodes
-(zero if missing) and skip store deletion marking in both FUSE cases.
-
-Inotify watches use the node key. Descriptions track parent/name and unlink state for access, modify and
-close events. Namespace changes report create, link count, deletion, paired rename cookies and move-self as
-applicable. Unlink/replacement updates descriptions for IN_EXCL_UNLINK. Truncate/fallocate report
-modification, chmod/chown and xattr changes report attribute events, and timestamp events depend on which
-times changed. `Query::Program` reports the logical open before its GETATTR and data copy (outer exec can
-fetch stale attributes earlier), so a later read failure can still deliver open and close. ExecOpens reuses
-matching logical opens and avoids duplicate access events across retries.
+Inotify uses `fuse::key(id)` and emits syscall-layer create, attrib, delete, paired rename,
+move-self, and unlink (`IN_EXCL_UNLINK`) events. `ExecOpens` deduplicates exec open/access events
+across `FUSE_RETRY` passes and closes on failure.
 
 ### Close, abort and collection
 
-Regular close records the synthetic-open and `FOPEN_NOFLUSH` state, attempts whole-inode writeback, then
-uses the saved result and cached FLUSH support to decide whether to send forced FLUSH. When sent, FLUSH
-carries a lock owner derived from the closing fd table. Close removes the fd and reports errors. Dup
-replacement, close_range, close-on-exec and last-fd-table exit ignore flush errors. Directories have no
-per-close FLUSH.
+`flush_as` captures `no_release`/`FOPEN_NOFLUSH`, runs whole-inode `writeback`, then sends forced
+`FUSE_FLUSH` with `lock_owner(table)` unless skipped or `no::FLUSH`. `close(2)` surfaces errors;
+dup replacement, `close_range`, CLOEXEC, and `flush_at_exit` (when `Rc::strong_count(&cx.t.fds) <= 2`)
+ignore them. Directories skip `FUSE_FLUSH`.
 
-Final handle drop decrements the node's open count and queues background RELEASE/RELEASEDIR for a real
-handle on a usable connection. A borrow conflict defers both actions in a thread-local `Released`.
-`flush_released` retries under the BKL at syscall end and exit. The TLS destructor leaks residual records to
-avoid dropping non-atomic references outside the BKL.
+`Handle::drop` decrements `Conn::opens` and queues background `RELEASE`/`RELEASEDIR` (when
+`!no_release`). If `conn` is borrowed, it pushes `Released` to thread-local `RELEASED` and sets
+`tl_sweep::FUSE_RELEASED`; `flush_released` retries at syscall end and thread exit. `ReleasedQueue`'s
+TLS destructor leaks residual items (`mem::forget`) to avoid non-atomic `Rc` drops outside the BKL.
 
-Last attached device close normally aborts. MNT_FORCE aborts before the busy check, so even EBUSY can leave
-the mount aborted. Lazy detach preserves held mounts. Mount holders include cwd/root, fds and in-transit
-descriptions, mapped mounts, loop backing and live groups' executables. `Vfs::collect` removes an instance
-absent from both attached and retained detached mounts. Removal drops its cache and aborts if the connection
-is borrowable, otherwise it wakes both sides.
-
-Abort clears pending, interrupt and forget queues, drops background requests, preserves completed results
-and ends unanswered foreground requests with ECONNABORTED. Readers, answer and lock waiters wake. New calls
-get ENOTCONN, sufficiently large device reads ENODEV, well-framed writes ENOENT and poll POLLERR.
+Closing the last attached `DevFile` aborts `Conn`. `umount2(MNT_FORCE)` aborts before busy checks.
+`Vfs::collect` removes instances absent from both attached and retained detached mounts via
+`Fuses::remove` (aborting if borrowable, else waking `readers`/`answers`). `Conn::abort` clears
+pending/interrupt/forget queues, drops background requests, ends unanswered foreground requests
+with `ECONNABORTED`, and wakes `readers`, `answers`, and `wake::LOCK`.
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- VFS, mount and syscall dispatch own walks, mounts, retry and end-of-syscall cleanup. File, pipe, poll,
-  xattr and AF_UNIX dispatch route operations by node and description kind.
-- MM, guest faults, remote copies, core dumps and timers request fills or writeback. Exec consumes
-  snapshots. Procfs consumes image keys and mount options and lists `nodev fuse`. Inotify consumes node keys
-  and syscall events.
+- VFS, mount, and syscall dispatch own walks, mounts, `FUSE_RETRY` loop, `prefault`, and gated
+  `post_syscall_sweeps` (`FUSE_RELEASED` → `flush_released`; `has_unmapped_fills || SWEEP` →
+  `sweep`). File, pipe, poll, xattr, and AF_UNIX dispatch route by `Node::Fuse` / `FileKind::Fuse*`.
+- MM, faults, remote copies, core dumps, and machine timer request fills or writeback. Exec
+  consumes `Query::Program`/`FileCaps` and `FuseSnapshot`. Procfs reads `mapped_paths`, options,
+  and lists `nodev fuse`. Inotify consumes `fuse::key` and syscall events.
 
 ### Outbound
 
-- Credential/namespace and cgroup code supplies ID conversion, permission and device checks. Mount tables
-  supply flags, holders and read-only state. Request waits use kernel wake objects.
-- File helpers supply position guards, size limits, write exclusion and special-device dispatch. The HAL
-  supplies memfds. MM supplies backing and translation invalidation. Eviction reads task, group, fd, mount
-  and watch registries.
+- Credentials/namespaces and cgroup BPF supply ID mapping, DAC, and device checks. Mount tables
+  supply flags, holders, and ro state. Waits use `wake::Object` and `wake::LOCK`.
+- File helpers supply `PosGuard`, `RLIMIT_FSIZE`, `executing`, `write_sync`, and special-device
+  opens. HAL supplies memfds. MM supplies `FillPages` and translation/code invalidation.
 
 ## Invariants and gotchas
 
-- Propagate FUSE_RETRY through existence and permission checks. Finish retryable checks before mutations, or
-  fill locally to preserve completed work.
-- Drop borrows before waiting. Another thread can sweep or unmount meanwhile. Across a wait, retain a
-  handle, path pin, guard, request reference or scanned holder. Recheck node existence after an RPC before
-  indexing.
-- A path pin follows its description, including open_tree and O_PATH in transit over AF_UNIX. Node eviction
-  and mount collection scan different holders. Ancestry checks, getcwd and proc-exe depend on acyclic
-  parents.
+- Propagate `FUSE_RETRY` through existence/permission checks before mutations, or fill locally.
+- Drop all `RefCell` borrows before waiting; another thread can sweep or unmount meanwhile. Retain
+  a handle, `path_pin`, guard, request, or scanned holder across waits and recheck node existence.
+- `dev_read_with` delivery callbacks must retain the BKL without yielding so no concurrent reader
+  stages the same message before `commit_read`.
+- `path_pin` follows its `OpenFile` (including `open_tree` and `O_PATH` in AF_UNIX transit). Node
+  eviction and mount collection scan different holder sets. Acyclic parents are required by
+  `is_within`, `getcwd`, and `/proc/<pid>/exe`.
 
 ## Confirmed bugs / technical debt
 
-- POSIX, OFD and flock locks are local. The guest lacks fuseblk and fusectl. The client lacks protocol
-  IOCTL, POLL, COPY_FILE_RANGE, TMPFILE, READDIRPLUS and notify RETRIEVE.
-- First getdents64 reads the complete directory before returning entries. Memory and initial latency grow
-  with the listing.
-- READDIR parsing silently ignores an incomplete trailing header (<24 bytes), leaves the next offset
-  unchanged on a nonempty reply with no complete record, and advances by padded record length without
-  verifying trailing padding bytes exist.
-- Zero-byte `STORE` with an offset past cached EOF extends `attr.size` while the `size > 0` guard skips
-  resizing live mapped backing, leaving existing mappings at the old EOF.
+- POSIX, OFD, and flock locks are local. Guest lacks `fuseblk`, `fusectl`, `IOCTL`, `POLL`,
+  `COPY_FILE_RANGE`, `TMPFILE`, `READDIRPLUS`, passthrough backing, and `notify::RETRIEVE`.
+- First `getdents64` reads the entire directory before returning entries; memory and initial
+  latency grow with listing size.
 
 ## Open questions
 
-- Can normal teardown reach the borrow conflicts where device drop skips its count update or instance
-  removal wakes waiters without setting the abort flag?
-- Would READDIRPLUS reduce lookup traffic enough to justify its lookup accounting?
+- Can normal teardown reach the borrow conflicts where `DevFile::drop` skips decrementing `devs` or
+  `Fuses::remove` wakes waiters without setting `aborted`?
+- Would `READDIRPLUS` reduce lookup traffic enough to justify its lookup accounting?
 
 ## To verify
 
-- Compare INIT refusal, forced/interrupt waits, forget interleaving and insufficient splice capacity against
-  a native Linux 6.1 daemon trace.
-- Compare shared direct-I/O mapping refusal, short fault reads and partial cold-page STORE on Linux 6.1 with
-  identical negotiated flags.
+- Compare forced/interrupt waits, forget interleaving, and insufficient splice capacity against a
+  native Linux 6.12 daemon trace.
+- Compare shared direct-I/O mapping refusal, short fault reads, and partial cold-page `STORE` on
+  Linux 6.12 with identical negotiated flags.

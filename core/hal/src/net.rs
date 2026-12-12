@@ -93,6 +93,54 @@ pub fn getsockopt(fd: i32, level: i32, name: i32, len: usize) -> Result<Vec<u8>,
     Ok(buf)
 }
 
+/// Byte offset of the input capacity and output match count in Linux's tcp_ao_getsockopt.
+pub const TCP_AO_NKEYS: usize = 272;
+pub const TCP_AO_GET_KEYS: i32 = 41;
+
+/// A TCP-AO key dump. Records use the query's stride. Linux returns the native record size
+/// in optlen and the total number of matches even for a count-only query.
+pub struct TcpAoKeys {
+    pub records: Vec<u8>,
+    pub record_size: u32,
+    pub matched: u32,
+}
+
+pub fn get_ao_keys(fd: i32, query: &[u8]) -> Result<TcpAoKeys, i32> {
+    const COUNT_END: usize = TCP_AO_NKEYS + 4;
+    const MAX_DUMP: usize = 1 << 20;
+    let stride = query.len();
+    if stride > MAX_DUMP {
+        return Err(libc::ENOBUFS);
+    }
+    // Linux zero-extends a short input struct and writes nkeys even for short strides.
+    let mut buf = vec![0; stride.max(COUNT_END)];
+    buf[..stride].copy_from_slice(query);
+    let requested = u32::from_ne_bytes(buf[TCP_AO_NKEYS..COUNT_END].try_into().unwrap());
+    let capacity = requested.min((MAX_DUMP / stride.max(1)) as u32);
+    buf[TCP_AO_NKEYS..COUNT_END].copy_from_slice(&capacity.to_ne_bytes());
+    buf.resize(buf.len().max(capacity as usize * stride), 0);
+    let mut size = stride as libc::socklen_t;
+    check(unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_AO_GET_KEYS,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    })?;
+    let matched = u32::from_ne_bytes(buf[TCP_AO_NKEYS..COUNT_END].try_into().unwrap());
+    if matched.min(requested) > capacity {
+        return Err(libc::ENOBUFS);
+    }
+    buf.truncate(matched.min(capacity) as usize * stride);
+    Ok(TcpAoKeys {
+        records: buf,
+        record_size: size,
+        matched,
+    })
+}
+
 /// getsockopt(`SO_GET_FILTER`): the classic BPF program attached to a socket. Linux's
 /// `sk_get_filter` takes optlen as a count of instructions, 8 bytes each, and answers the
 /// program's count, so the buffer holds `count` instructions (with 0 only the count is asked);
@@ -436,16 +484,13 @@ pub fn interfaces() -> Vec<Interface> {
     while !cur.is_null() {
         let a = unsafe { &*cur };
         cur = a.ifa_next;
-        let name = unsafe { std::ffi::CStr::from_ptr(a.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        let index = unsafe { libc::if_nametoindex(a.ifa_name) };
-        let entry = match list.iter_mut().position(|i| i.name == name) {
+        let name = unsafe { std::ffi::CStr::from_ptr(a.ifa_name) }.to_string_lossy();
+        let entry = match list.iter_mut().position(|i| i.name == name.as_ref()) {
             Some(i) => &mut list[i],
             None => {
                 list.push(Interface {
-                    name,
-                    index,
+                    name: name.into_owned(),
+                    index: 0,
                     flags: a.ifa_flags,
                     mtu: if a.ifa_flags & libc::IFF_LOOPBACK as u32 != 0 {
                         65536
@@ -480,6 +525,9 @@ pub fn interfaces() -> Vec<Interface> {
             }
             libc::AF_PACKET => {
                 let ll = unsafe { &*(a.ifa_addr as *const libc::sockaddr_ll) };
+                if ll.sll_ifindex > 0 {
+                    entry.index = ll.sll_ifindex as u32;
+                }
                 if ll.sll_halen == 6 {
                     let mut mac = [0u8; 6];
                     mac.copy_from_slice(&ll.sll_addr[..6]);
@@ -490,6 +538,14 @@ pub fn interfaces() -> Vec<Interface> {
         }
     }
     unsafe { libc::freeifaddrs(ifa) };
+    // Fallback if the host omitted an AF_PACKET entry for an interface: query its index once.
+    for entry in &mut list {
+        if entry.index == 0
+            && let Ok(name) = std::ffi::CString::new(entry.name.as_str())
+        {
+            entry.index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        }
+    }
     list.sort_by_key(|i| i.index);
     list
 }
@@ -1014,5 +1070,24 @@ mod tests {
         close(s);
         close(c);
         close(listener);
+    }
+
+    #[test]
+    fn interfaces_deduplicate_names_and_match_if_nametoindex() {
+        let list = interfaces();
+        assert!(!list.is_empty(), "expected at least loopback interface");
+        let mut names = std::collections::HashSet::new();
+        for iface in &list {
+            assert!(
+                names.insert(iface.name.as_str()),
+                "duplicate interface name {}",
+                iface.name
+            );
+            let cname = std::ffi::CString::new(iface.name.as_str()).unwrap();
+            let expected = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+            assert_eq!(iface.index, expected, "index mismatch for {}", iface.name);
+            assert!(iface.index > 0);
+        }
+        assert!(list.windows(2).all(|w| w[0].index <= w[1].index));
     }
 }

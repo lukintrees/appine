@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/setup"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D8 were seeded by hand from the retired design doc
 > §11.1 and §11.4 and the round records in `docs/rounds/`, so their sources cite rounds; later
 > entries cite commits.
 
@@ -57,13 +57,13 @@
 - **Watch out**: A non-200 reply to an unsupported Range ends the source, and only the final hash checks the 206 payload’s correctness.
 - **Source**: round 99 (`99-choose-rootfs`); design doc §11.4; 30d0fab3; 20137e4c; d053be24; 39e55b4b
 
-### D4: Mirror selection uses completed probes before publication
+### D4: Imports choose a mirror automatically and users can switch presets on a running guest
 
-- **What**: Choose the fastest completed probe at configuration time, breaking ties in distro order and falling back to the official mirror.
-- **Why**: A post-import worker could race store replacement.
-- **Tradeoffs**: Faster late answers are discarded.
-- **Watch out**: Slow networks can leave the official source configured.
-- **Source**: rounds 99 (`99-choose-rootfs`), 190 (`190-settings-default-alpine`), 203 (`203-mirror-keeps-lines`); a1367531; 20137e4c; d053be24; 39e55b4b, 568b6a48
+- **What**: Import picks the fastest completed probe (distro order breaks ties, with the official mirror as fallback), and an explicit switch stages the same preset template beside the live file, rechecks the live file’s fingerprint and renames it into place.
+- **Why**: Choosing the initial mirror before publication avoids a background write racing store replacement, while an explicit switch lets users change sources without restarting.
+- **Tradeoffs**: Import ignores late probes, and even an added comment makes a live file count as custom when matching presets.
+- **Watch out**: A guest editor can still change the file between the final fingerprint check and the rename.
+- **Source**: rounds 99 (`99-choose-rootfs`), 190 (`190-settings-default-alpine`), 203 (`203-mirror-keeps-lines`); a1367531; 20137e4c; d053be24; 39e55b4b, 568b6a48, b7f8f58f
 
 ### D5: Tabs log in as the first regular user by default, who is set up to become root
 - **What**: The login setting defaults to "auto" (the regular account with the lowest UID, else root); the first time a regular user becomes the login account it is added to wheel with doas (Alpine, installed offline from the bundled package) or to sudo (Debian, installed online), and NOPASSWD rules are written only while the account has no password.
@@ -218,7 +218,31 @@
 - **Watch out**: Direct callers of individual `ensure*` helpers still fail fast unless they pass `onFailure`, and unreadable one-time markers skip their migration instead of re-seeding user-deleted files.
 - **Source**: 12ac97cf, f7d164db
 
-### D48: Arch Linux ARM is a third distro, with a rootfs built from packages and pinned as a release asset
+### D48: Rootfs setup batches operations in one `StoreAccess` session and skips unchanged rewrites
+
+- **What**: `Rootfs` setup helpers run through an internal `StoreAccess` backed by `Native.withStore`, skipping byte-identical overwrites for `/var/cache/appine/doas.apk` and `/usr/local/libexec/appine-open-url` (`writeIfChanged`), skipping `xdg-open.sh` and `appine-gpu.sh` reads/writes when a non-legacy regular file exists, returning `StartPreparation(browserReady, openRcDone)` from `prepareStart`, and reading `/etc/passwd` once in `loginAccount`.
+- **Why**: `Rootfs.prepareStart` previously incurred roughly thirteen exclusive `Store::open` and `fdatasync` cycles per Alpine cold start while unconditionally rewriting unchanged binaries and re-reading launcher assets.
+- **Tradeoffs**: Checking equality reads `doas.apk` and `appine-open-url` on each cold start instead of blindly overwriting them, and `prepareStart` changes its return type from `Boolean` to `StartPreparation`.
+- **Watch out**: Byte-identical files keep their existing mode and owner, and an obstructed `openrc-setup-done` marker returns `openRcDone = false` without reporting a `prepareStart` error so `ensureOpenRc` handles it.
+- **Source**: 641769ab
+
+### D49: Interactive Bash saves new history at each primary prompt
+
+- **What**: Interactive Bash enables `histappend` for normal exits and runs `history -a` at each primary prompt when history is enabled, `HISTFILE` is nonempty and `HISTFILESIZE` is not zero.
+- **Why**: An Android force-stop skips Bash’s exit-time save, so a new login could lose commands that had already finished.
+- **Tradeoffs**: A command can still be lost if Bash dies before reaching the next prompt.
+- **Watch out**: An edited profile can skip migration, and replacing `PROMPT_COMMAND` can disable the save hook.
+- **Source**: 35c0736b
+
+### D50: Rootfs backup import swaps atomically with crash recovery and asynchronous cleanup
+
+- **What**: `Rootfs` streams exports and staged `rootfs.tmp` imports with cancellation checks before validation/sync/swap, `onFinalizing` callbacks, atomic `rootfs -> rootfs.old` and `rootfs.tmp -> rootfs` swap with `recoverSwap` (run from `startOrImport` and `prepare`, avoiding `access.write` in `isReady`), `commitDistro`, `BackupFailure`/`BackupError` mapping, and `stageForCleanup()` retiring replaced or aborted trees to sibling `rootfs.trash-*` directories deleted on a serial daemon `appine-rootfs-cleanup` executor drained before a new import or reset.
+- **Why**: Restoring a backup must preserve the existing rootfs across cancellation, validation errors, `ENOSPC`, or mid-swap crashes without racing `DocumentsProvider` opens or stalling completion on synchronous directory deletion under `access.write`.
+- **Tradeoffs**: Import requires headroom for both `rootfs` and `rootfs.tmp`, disk space from retired trees is reclaimed asynchronously in the background, and an immediate crash leaves `rootfs.trash-*` until the next `recoverSwap`, `importBackup`, or `reset`.
+- **Watch out**: A crash between `swapStore`'s directory sync and `commitDistro` can briefly desync the stored distro preference, rapidly filling the new guest before background deletion finishes sees reduced free space, and large-store device testing remains pending.
+- **Source**: 7c8c57c9, 0e8b2b24
+
+### D51: Arch Linux ARM is a third distro, with a rootfs built from packages and pinned as a release asset
 
 - **What**: `Rootfs.Distro.ARCH` ("Arch Linux ARM") downloads `archlinuxarm-aarch64-minimal.tar.gz` from the fork's GitHub release, pinned by sha256 and length, and writes `/etc/pacman.d/mirrorlist` with `Server = <base>/$arch/$repo` lines, the probed mirror first and the rest after it. The tarball is built by `scripts/build-arch-rootfs`: `pacman --root` into a directory with `systemd` and `libmakepkg-dropins` assumed installed, the Arch Linux ARM keyring initialized under `qemu-aarch64-static`, no bind mounts, then systemd's units/sysusers/tmpfiles files, its NSS modules and its PAM modules removed, and the wheel and users groups and `/etc/os-release` written. `login.sh` selects the wheel group with sudo on `/etc/arch-release` and tests `$tool` rather than `$group = wheel`, so Arch does not take Alpine's addgroup/doas path; the bash and zsh rc hooks now cover every non-Alpine store.
 - **Why**: The official `ArchLinuxARM-aarch64-latest.tar.gz` cannot be pinned (no version, digest or length), weighs about 0.9 GB, ships systemd as init and has no `/etc/inittab`, which the kernel's boot parser reads. A rootfs built from packages is 86 MiB, verifiable by digest like Debian's, and boots the way Appine expects.
@@ -252,3 +276,5 @@
 - ~~Leaving login or nested zsh and nested Debian bash without Appine hooks~~ → replaced by **D20** in acc5a7a0 (2026-11-25)
 - ~~Losing the ash ENV hook under stock doas -s~~ → replaced by **D20** in 6e0c0f16 (2026-11-26)
 - ~~Failing startup before boot on existing-store per-start configuration write errors (including a non-directory `/etc/skel` in D42)~~ → replaced by **D47** in 12ac97cf (2026-11-26, implicit refinement)
+- ~~D4 limited package-source writes to import, even for an explicit user selection (568b6a48)~~ → replaced by **D4** in b7f8f58f (2026-11-28)
+- ~~Deleting `rootfs.old` and aborted `rootfs.tmp` trees synchronously inside `swapStore`, `importBackup` and `recoverSwap` (7c8c57c9)~~ → replaced by **D50** in 0e8b2b24 (2026-12-09, implicit refinement)

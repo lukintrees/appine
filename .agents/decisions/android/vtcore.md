@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/vtcore"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe)
 >
 > Decisions made before android/vtcore was split from android/vt retain their `android/vt` tags in `.agents/decisions/android/vt.md`: D1, D3, D4 and the parsing side of D5–D7; earlier `android/terminal` decisions remain in `.agents/decisions/android/terminal.md`: D2, D5, D6, D8, D16, D17, D32, D33, D35–D39 and D42–D49.
 
@@ -63,6 +63,46 @@
 - **Tradeoffs**: JNI and Kotlin carry the native generation.
 - **Watch out**: Cancel unfinished escape sequences on explicit reset.
 - **Source**: 565f4a4e
+
+### D8: `vt-pump` batches console run-state reads, caches foreground lookups, and truncates transcripts in C
+
+- **What**: `on_render_hold` records only `held` and `held_since`, `vt-pump` reads output plus password/foreground identity in one `Machine::read_console_run_state` call with `FgCache::resolve` (using `fg_pgrp` for status expiry and skipping or caching `console_foreground_process`), and `appine_vt_transcript` formats a bounded tail (`format_transcript_tail`, `utf8_tail_offset`, `keep_text_slice`) truncated to 256 Ki UTF-16 code units before JNI.
+- **Why**: Per-read console polling took four BKL locks and queried guest `mm.args` even for OSC 133 shells, `on_render_hold` allocated a full render state under `Tab.term`, and `appine_vt_transcript` decompressed and copied up to 10 MiB across JNI only for Kotlin to keep the tail.
+- **Tradeoffs**: `FgCache` misses in ash or unmarked shells still query `console_foreground_process` once per foreground transition, and sparse short-line scrollback falls back to full formatting after testing the tail window.
+- **Watch out**: A guest process mutating its own `argv` memory in place without `execve` or `PR_SET_NAME` keeps the cached fallback title until a foreground change or probe timeout.
+- **Source**: 2f321b12
+
+### D9: Native theme changes initialize the light palette once and return pending replies
+
+- **What**: Generate the shared light palette with `pthread_once` and drain queued replies before `VtNative.setTheme` returns.
+- **Why**: Concurrent calls could race during palette setup, and idle programs could wait indefinitely for a mode 2031 report.
+- **Tradeoffs**: The JNI method now returns a nullable byte array for the session to write.
+- **Watch out**: Verify on a device that an idle program subscribed to mode 2031 receives the report.
+- **Source**: 3ddcc3bb
+
+### D10: The light terminal uses Catppuccin Latte
+
+- **What**: Use Latte’s background (`#eff1f5`), foreground (`#4c4f69`) and 16 ANSI colours, generate the extended palette with `harmonious = false`, and keep the built-in dark palette on black.
+- **Why**: Latte gives the light terminal a softer background than pure white.
+- **Tradeoffs**: Some pastel ANSI colours have contrast ratios of only 1.6–3.0 to 1, and 256-colour and truecolour output have no minimum contrast guarantee.
+- **Watch out**: Check yellow, pink, white and faint text on a phone display.
+- **Source**: 6bf21519
+
+### D11: Frame captures take priority over foreground feeds and active-tab compression
+
+- **What**: `Tab` adds `frame_waiting`, leaf `frame_gate` (lock order `render -> term -> frame_gate`), and `last_output_ms` so `Tab::feed_run` yields between 8 KiB foreground slices (draining replies before unlocking) and `vt-compress` yields and paces active-tab steps at 25 ms whenever `FrameWait::enter` signals a waiting frame, while exposing lock-free `VtNative.recentlyActive` and `VtNative.compressAll(excludeTab)`.
+- **Why**: 64 KiB `appine_vt_feed` holds, unfair bionic mutex barging, 1 ms active-tab `vt-compress` steps, and foreground `compressAll` could starve UI frames under high-throughput console output.
+- **Tradeoffs**: `Tab` grows slightly and foreground reads split into 8 KiB feed calls when a frame arrives mid-burst, while uncontended reads still complete in one lock hold.
+- **Watch out**: On-device frame pacing under heavy continuous output and Android < 14 memory pressure has been verified by builds and unit tests only and still needs physical-device profiling.
+- **Source**: 870c9810
+
+### D12: `vt-pump` caches synced fallback titles across chunks using a reset epoch
+
+- **What**: `Tab` adds `title_reset_epoch: AtomicU64` (bumped under `term` when `VtNative_reset` clears `Term.1`) and `TitleSync` caches the last synchronized fallback title per pump so unchanged `update.title` values skip re-locking `Tab::term` under both `PROMPT_FULL` and `PROMPT_ASH`.
+- **Why**: `VtNative_pump` previously re-acquired `Tab::term` on every 64 KiB output chunk to compare `term.1` against `update.title` even when steady-state output produced the same fallback title.
+- **Tradeoffs**: Adds one atomic field on `Tab` and one `Acquire` load per output chunk whenever `update.title` is `Some`.
+- **Watch out**: Any future code path that clears or mutates `Term.1` outside `TitleSync::sync` must also bump `Tab::title_reset_epoch` while holding `term`, or `vt-pump` can skip re-syncing `Term.1`.
+- **Source**: 52f254c5
 
 ## Superseded
 

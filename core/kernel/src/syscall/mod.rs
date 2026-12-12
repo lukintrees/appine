@@ -38,11 +38,12 @@ mod xattr;
 pub(crate) use aio::{AioContext, check_polls as check_aio_polls, released as aio_released};
 pub(crate) use fs::ENTROPY;
 pub(crate) use fs::{close_replaced, create_exclusive, dev_ino, unlink_path, write_at};
+pub(crate) use inotify::unlinked as dentry_unlinked;
 pub(crate) use inotify::{Inotify, NsPin, Opened, Registry, host_change, kernfs_modified, pin_ns};
 pub(crate) use lease::Lease;
 pub(crate) use loopdev::{LoopOpen, Loops};
 pub(crate) use misc::Restart;
-pub(crate) use mount::collect_unused;
+pub(crate) use mount::{FsContextFile, collect_unused};
 pub(crate) use mqueue::{
     Limits as MqLimits, MessageQueue, MqDir, MqUsage, closed as mqueue_closed, find as mqueue_find,
 };
@@ -535,6 +536,10 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             280 => bpf::bpf(cx, a[0] as i32, a[1], a[2] as u32),
             428 => mount::open_tree(cx, a[0] as i32, a[1], a[2] as u32),
             429 => mount::sys_move_mount(cx, (a[0] as i32, a[1]), (a[2] as i32, a[3]), a[4] as u32),
+            430 => mount::fsopen(cx, a[0], a[1] as u32),
+            431 => mount::fsconfig(cx, a[0] as i32, a[1] as u32, a[2], a[3], a[4] as i32),
+            432 => mount::fsmount(cx, a[0] as i32, a[1] as u32, a[2] as u32),
+            433 => mount::fspick(cx, a[0] as i32, a[1], a[2] as u32),
             442 => mount::mount_setattr(cx, (a[0] as i32, a[1]), a[2] as u32, a[3], a[4] as usize),
             284 => mem::mlock(cx, a[0], a[1], a[2] as u32, true),
             285 => fs::copy_file_range(
@@ -577,6 +582,17 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             448 => mem::process_mrelease(cx, a[0] as i32, a[1] as u32),
             449 => misc::futex_waitv(cx, a[0], a[1] as u32, a[2] as u32, a[3], a[4] as i32),
             451 => fs::cachestat(cx, a[0] as i32, a[1], a[2], a[3] as u32),
+            452 => fs::fchmodat2(cx, a[0] as i32, a[1], a[2] as u32, a[3] as u32),
+            453 => Err(Errno::ENOSYS), // map_shadow_stack is x86-only on Linux 6.12.
+            454 => misc::futex_wake(cx, a[0], a[1], a[2] as i32, a[3] as u32),
+            455 => misc::futex_wait(cx, a[0], a[1], a[2], a[3] as u32, a[4], a[5] as i32),
+            456 => misc::futex_requeue(cx, a[0], a[1] as u32, a[2] as i32, a[3] as i32),
+            457 => mount::statmount(cx, a[0], a[1], a[2] as usize, a[3] as u32),
+            458 => mount::listmount(cx, a[0], a[1], a[2] as usize, a[3] as u32),
+            459 => cred::lsm_get_self_attr(cx, a[0] as u32, a[1], a[2], a[3] as u32),
+            460 => cred::lsm_set_self_attr(cx, a[0] as u32, a[1], a[2] as u32, a[3] as u32),
+            461 => cred::lsm_list_modules(cx, a[0], a[1], a[2] as u32),
+            462 => mem::mseal(cx, a[0], a[1], a[2] as u32),
             _ => {
                 // -1 from the program itself is ENOSYS on Linux too
                 if nr != NO_SYSCALL {

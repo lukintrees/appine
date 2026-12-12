@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-26 (full mapping, 15 claims independently checked across node identity, snapshots, task and network views, pseudo devices and Linux 6.1 procfs contracts)
 >
-> Maintained: 2026-11-26 (targeted verification only since the full mapping; latest change: per-thread pagemap, zombie mem/pagemap/net semantics, single-record net EACCES writes, eventfd-id and FDSize table capacity)
+> Maintained: 2026-12-02 (targeted verification only since the full mapping; latest change: deleted cgroup paths for zombies)
 
 ## Responsibilities
 
@@ -112,7 +112,7 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   are 0400. Sysctls follow `kernel/sysctl`. Other writable files, including `comm`, are 0644 and
   other regular files are 0444. Devpts device nodes use the terminal's mode or `ptmxmode`.
 - Owners: `Pid`, `Entry`, `Fd`, `FdInfo` and `Ns` belong to the named thread's euid/egid, or
-  to root of those credentials' user namespace when the process is not dumpable; `net.*` sysctls
+  to root of those credentials' user namespace when the process is not dumpable; network and IPC sysctls
   follow `kernel/sysctl`; cgroup nodes have individual owners; terminals to their owner; the entries
   inside `net/`, nsfs files, reopened open files and everything else to root.
 - Stat reports `st_blksize` 1024 for procfs and devpts paths, PTY masters and devpts slave fds.
@@ -138,11 +138,11 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `mem`, `auxv`, `environ`, `maps`, `smaps`, `smaps_rollup` and `pagemap`, the named process/thread must exist
   (`pid_exists_in` matching the pinned `ProcId`, else `ESRCH` for reaped processes or exited non-leader threads) and the named thread pass one
   ptrace check with filesystem credentials and no read/attach distinction (`EACCES`, as Linux's
-  `proc_mem_open`); `mem`, `pagemap` and `environ` pin a weak reference
-  to the named thread's address space (`Mm`) when live, leaving `None` for an exited, unreaped
-  zombie leader so open succeeds and reads/writes return EOF (`pagemap` validates 8-byte count and
-  offset alignment first). Once the old address space is freed after exit or
-  `execve`, an open `environ` fd returns EOF at every offset. Writing `setgroups`
+  `proc_mem_open`). Before that ptrace check, `mem`, `pagemap`, `environ`, `auxv` and
+  `smaps_rollup` require a live named task (`ESRCH` on an exited leader, including under
+  `task/<pid>`). The first three retain a weak reference to its original `Mm`. Open fds can
+  still read it while a worker shares it and read EOF after it is freed. `pagemap` checks its
+  8-byte count and offset alignment first. Writing `setgroups`
   needs `CAP_SYS_ADMIN` in the process's user namespace (`EACCES`, `proc_setgroups_open`); devpts
   nodes on nodev mounts `EACCES`, then the cgroup device filter; `O_DIRECT` `EINVAL`; directories
   open read-only (`EISDIR` for a write mode); write modes on ro mounts `EROFS`.
@@ -154,6 +154,7 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `O_RDONLY|O_TRUNC` through that check. Proc sysctls reject write intent including `O_TRUNC`.
   DAC can admit a write open on a read-only cgroup file, whose write then returns `EINVAL`.
 - The content is generated at open with the opener's credentials and marked `fresh`, except
+  `vm.memfd_noexec` (generated in the reader's active PID namespace at offset zero, EOF elsewhere),
   write-only files (`kernel/sysctl`, empty), a `NetConf` file whose generation fails (empty, the
   error reported by the first read) and `/proc/<pid>/syscall` (empty: it shows the thread when
   read, so `/proc/self/syscall` shows the read). Only a read or pread at offset 0 can regenerate:
@@ -240,6 +241,12 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `size resident shared text 0 data 0` (matching Linux 6.1's `task_statm`: `resident` = `RssAnon +
   RssFile + RssShmem`, `shared` = `RssFile + RssShmem`, `text` = page-aligned code span, `data` =
   `VmData + VmStk` in pages).
+- On a maps fd, `PROCMAP_QUERY` resolves the live task (`ESRCH` after exit) and checks ptrace read
+  access with the opener's credentials. It filters joined VMAs by address, permissions and backing,
+  returns the maps inode and raw name, and can read a GNU build ID from an offset-zero ELF64 mapping.
+- `PAGEMAP_SCAN` on a pagemap fd filters pages in its open-time address space and coalesces adjacent results with equal returned categories. It skips gaps, including the entire range after the mm expires. Write-protection matching skips all VMAs and checking asynchronous write protection returns `EPERM` on the first mapping.
+- Maps, smaps and `PROCMAP_QUERY` share private anonymous and shmem names. Both smaps views report zero KSM usage. Meminfo includes zero-valued `Zswap`, `Zswapped` and `SecPageTables`.
+- smaps `VmFlags` reports mergeable anonymous memory (`mg`), the VMA's sticky charge (`ac`), no-reserve (`nr`), droppable (`dp`) and seal (`sl`).
 - `maps` and `smaps` escape a newline in a mapped file's path as `\012` (Linux's
   `seq_file_path`); file mappings show device `08:01`; smaps counts anonymous resident pages as
   dirty, file pages as clean, and copy-on-write-shared pages as shared with a divided Pss.
@@ -268,7 +275,9 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   `O_CLOEXEC`), `mnt_id`, `ino`, the `lock:` lines of the locks held through that open file
   (`kernel/locks`'s `fd_locks`; only for files or fd tables that have taken locks) and per-kind
   lines (eventfd `eventfd-count` and `eventfd-id`, inotify watches, epoll `tfd:` lines, timerfd clock and times, signalfd
-  mask, pidfd pids). Timerfd reports the upstream five fields in order: clock id, ticks,
+  mask, pidfd pids). Pidfd `Pid` and `NSpid` show the target TID relative to the proc mount,
+  retaining a leader's number until reap. A retired TID reports -1 in both fields.
+  Timerfd reports the upstream five fields in order: clock id, ticks,
   octal settime flags, remaining time and interval.
 - `exe` reads as the program's path recorded at execve, with ` (deleted)` once the file's last
   link is gone or, for a program found through an overlay, once that name is removed; following
@@ -281,29 +290,30 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
   optional fields are `shared:N`, `master:N` and `unbindable` (no `propagate_from`), and its
   superblock options start with the instance's `ro`/`rw` and `sync`, `dirsync`, `mand`,
   `lazytime` (`Vfs::sb_flags`), which `mounts` puts after its `ro` (the mount's or the instance's)
-  as `show_vfsmnt` does; `cgroup` is the path relative to the reader's cgroup-namespace root;
-  `net/` uses the target's network namespace.
+  as `show_vfsmnt` does. The `cgroup` path is relative to the reader's cgroup-namespace root
+  and ends in ` (deleted)` when a zombie retains an unlinked cgroup. `net/` uses the target's
+  network namespace.
 - Writable: `comm` (same thread group only, `EINVAL` otherwise, up to 15 bytes verbatim),
   `oom_score_adj` (-1000..1000; going below the minimum needs `CAP_SYS_RESOURCE`, and a
   privileged write sets the new minimum), `coredump_filter` (masked to 0x1ff), `mem`, the id maps,
   `setgroups`, `timens_offsets`.
-- Zombies keep their group without tasks: stat/status work (state Z), cmdline/environ/auxv are
-  empty, `fd/` and `net/` are empty (`net/*` child lookup returns `ENOENT`), `cwd`/`root`/`exe`/`ns` are `ENOENT`, `mounts`/`mountinfo` are `EINVAL`
-  to open and `mem`/`pagemap` open with no address space and return EOF (`pagemap` validates 8-byte
-  alignment first). A main thread that has exited while other threads run remains visible: `task/` still lists it (first), `task/<pid>` and
+- Zombies keep their group without tasks: stat/status work (state Z), `cmdline`, `maps` and `smaps`
+  open and read EOF, `fd/` and `net/` are empty (`net/*` child lookup returns `ENOENT`), `cwd`/`root`/`exe`/`ns` are `ENOENT`, `mounts`/`mountinfo` are `EINVAL`
+  to open. A main thread that has exited while other threads run remains visible: `task/` still lists it (first), `task/<pid>` and
   the process directory report Z with its name (kept in the group) and its own CPU time for
   `task/<pid>/stat`, and `Threads`/`num_threads` and `task/`'s link count include it; the process
   directory no longer falls back to another thread.
 
 ### System-wide files and `/proc/<pid>/net`
 
+- `/proc/version` reports `6.12.0-appine` and the `#1 SMP PREEMPT appine` build string.
 - `meminfo`: 16 fields copied from the host's `/proc/meminfo` (falling back to host `sysinfo`), not
   clamped to cgroup limits. `vmstat`: the host's file when the app may read it, else the page
   counts meminfo gives (free, slab, anon, mapped, file, dirty, shmem) and the event counters
   procps reads at 0. `sysinfo(2)` takes memory from the host but uptime (with the time
   namespace offset), loads and the process count from the guest.
-- `cpuinfo`: one block per guest CPU with the guest-visible hwcaps (HWCAP2 names up to 6.1's) and
-  MIDR, BogoMIPS 100. `stat`: guest threads' CPU time (plus exited threads') with idle derived
+- `cpuinfo`: one block per guest CPU with the guest-visible hwcaps and MIDR, BogoMIPS 100. The feature table spans
+  all 64 Linux 6.12 arm64 HWCAP2 bits through `poe`. `stat`: guest threads' CPU time (plus exited threads') with idle derived
   from uptime, split evenly over CPUs; `procs_running` counts threads in guest code (at least 1);
   `intr`, `ctxt`, `softirq` (the total and Linux's 10 types), `procs_blocked` are 0; `processes`
   counts every new task, threads included (Linux's `total_forks`); btime is recomputed per read.
@@ -404,6 +414,7 @@ IPC and message queues (`kernel/ipc`); locks (`kernel/locks`); the mount table (
 
 ## Confirmed bugs / technical debt
 
+- `PAGEMAP_SCAN` reports `PAGE_IS_WRITTEN` for every mapped page. On the reference kernel an untouched, PMD-aligned 2 MiB anonymous mapping can report zero categories.
 - Ordinary procfs entries lack filesystem activity notifications. Keyed cgroup nodes do support
   open, I/O, attribute and close hooks. Independently, four cgroup event files can report
   asynchronous changes through kernfs observation.

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/net"`
 >
-> Last distilled: 2026-11-26 (HEAD = e8ac8ebf). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-04 (HEAD = b0e174f1). D1–D8 were seeded by hand from the retired design doc
 > §10 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -56,7 +56,7 @@
 ### D14: MSG_WAITALL waits for the whole length on TCP
 - **What**: recv keeps reading and waiting between pieces until it has the length or meets nonblocking, a timeout, a signal, end of file or a host error, a peek re-reads from the head with the host's `SO_RCVLOWAT` raised for the wait, and recvfrom and recvmsg continue past 1 MiB piece by piece; MSG_TRUNC keeps the received length without copying payload, including continued MSG_WAITALL reads. After partial MSG_WAITALL progress, retain a consumed socket error for the next observation.
 - **Why**: Fixed-size readers using MSG_WAITALL got short reads, and `MSG_PEEK|MSG_WAITALL` returned corrupted data, once data arrived in more than one piece.
-- **Tradeoffs**: An error after a partial read is lost (the host already took it), a peek against a buffer that can never hold the length returns the part where Linux blocks, and AF_UNIX is not covered.
+- **Tradeoffs**: A peek that cannot fit in the receive buffer returns a prefix where Linux blocks, and AF_UNIX has its own receive path.
 - **Watch out**: Another thread polling the socket sees the raised `SO_RCVLOWAT` while a peek waits, and a fault on a later piece loses that piece's data.
 - **Source**: 58ce3df; 211a5867; 20137e4c; d053be24; 39e55b4b, a1fd0beb
 
@@ -70,7 +70,7 @@
 ### D18: Inet binds check their family before the host sees it
 - **What**: `inet_bind_addr` checks every inet bind first: a sockaddr shorter than the family's is `EINVAL`, IPv4 takes `AF_INET`, or `AF_UNSPEC` with `INADDR_ANY` rewritten to `AF_INET`, and otherwise `EAFNOSUPPORT`, raw IPv4 ignores the family, and IPv6 takes only `AF_INET6` (`EINVAL` for raw, `EAFNOSUPPORT` otherwise), so the host only ever sees `AF_INET` or `AF_INET6`. Validate sendto's guest destination before routing or forwarding to the host, and retain the selected bound address for wildcard connections.
 - **Why**: An `AF_UNSPEC` bind passed to the host oopsed the development VM's kernel and hung Appine, and other bogus families got the host's (AppArmor's) error instead of Linux 6.1's.
-- **Tradeoffs**: Rebinding a raw socket to another address, which `raw_bind` allows, is still refused by the host ping socket underneath (D22), and sendto's destination is still not checked by the layer.
+- **Tradeoffs**: Rebinding a raw socket to a different address requires a replacement host ping socket (D22), and sendto's destination checks must track Linux's family rules.
 - **Watch out**: Programs relying on the host accepting an odd bind family now get Linux's error, and differential cases that bind with `AF_UNSPEC` need an unconfined native side, since a confined one can still hit the AppArmor oops.
 - **Source**: 0b2c3c8, a1fd0beb
 
@@ -90,11 +90,11 @@
 - **Source**: dcacfb6, 515ecd7f, 11cb85a0
 
 ### D27: Socket filters retain Linux checks even when the host refuses TCP attachment
-- **What**: Filter attachment follows Linux 6.1 capability, optlen, lock and program checks; a host-refused TCP program is validated on a scratch UDP socket and retained for count-based SO_GET_FILTER, detach and accept inheritance, while normal host programs still use `hal::net::get_filter`. Validate guest BPF options and scratch-host filter installation, defer rejecting TCP listeners, and give DNAT its own accept queue until a pass filter or detach activates the listener.
-- **Why**: SO_GET_FILTER’s instruction count must not be treated as bytes, and newer hosts’ TCP attachment refusal otherwise breaks Docker’s published-port setup.
-- **Tradeoffs**: Only the supported fallback listener behavior is emulated, and validation can require a scratch host socket, and netlink/AF_UNIX filter behavior remains limited.
-- **Watch out**: SO_LOCK_FILTER relies on host state, count-based copies remain bounded to 4096 instructions, and test hook 14 is needed to force host refusal on accepting hosts.
-- **Source**: c65da9d (recorded in 0c1b416); 52dcc177; 20137e4c; d053be24; 39e55b4b, a1fd0beb, f7ddba97
+- **What**: Inet and Netlink share classic-filter import, validation and instruction-count readback, with inet using `hal::net::get_filter` for host-installed programs and passing retained filters to accepted sockets.
+- **Why**: `SO_GET_FILTER` counts instructions, while newer hosts can refuse TCP filter attachment and disrupt Docker's published ports.
+- **Tradeoffs**: Validation can require a scratch UDP socket, a retained TCP drop filter defers listening with a private DNAT queue until detach or a pass filter, and Unix returns `ENOPROTOOPT` for `SO_GET_FILTER`.
+- **Watch out**: Check capabilities, option length, the inet host filter lock and program validity in Linux order, read at most 4096 instructions before byte-capped dispatch, keep `SO_ATTACH_REUSEPORT_CBPF` on its direct host path, and use test hook 14 to force TCP refusal.
+- **Source**: c65da9d (recorded in 0c1b416); 52dcc177; 20137e4c; d053be24; 39e55b4b, a1fd0beb, f7ddba97, c8a9ac64
 
 ### D28: Legacy route ioctls translate into namespace route requests
 
@@ -120,9 +120,67 @@
 - **Watch out**: `tcp_state()` relies on host `IPPROTO_TCP` `TCP_INFO` support on MPTCP sockets, and hosts without `IPPROTO_MPTCP` skip the live guest test path.
 - **Source**: 0bc5207a
 
+### D31: Connected-UDP sends evaluate `world()` lazily and fast-path `update_udp_peer` via cached `peer_map`
+
+- **What**: Evaluate `cx.kr().world()` lazily in `syscall::net::send`, skip `implicit_bind`/`ensure_bound` when already bound, and update `vconn` in place in `update_udp_peer` without a host `getpeername` when `peer_map` matches, `!ttl_set`, and `unique_udp_host_ip` holds (clearing `peer_map` on DNS stub connect or reconnect failure).
+- **Why**: Address-less sends on connected UDP sockets targeting a non-initial network namespace allocated `Vec<Rc<NetNs>>` via `world()` and executed a host `getpeername` syscall on every datagram.
+- **Tradeoffs**: Mixed-IP shared UDP ports and `ttl_set` (traceroute) sockets still take the host `getpeername` fallback.
+- **Watch out**: Any path rebinding a UDP host socket outside `connect` or `update_udp_peer` must clear `peer_map` to avoid keeping a stale cached peer endpoint.
+- **Source**: b38371ff
+
+### D32: Socket I/O reuses per-thread `NetScratch` with `RecvSink::Scatter` and direct hot-page `SOCK_STREAM` iovecs
+
+- **What**: Reuse a per-thread 256 KiB-capped `NetScratch` RAII buffer across `recv`, `sendto`, `sendmsg`, and `rw`, scatter inet receives directly into guest iovecs via `RecvSink::Scatter`, and bypass scratch copies on hot-page `SOCK_STREAM` transfers via `translate_iovecs` and `hal::net::{sendmsg,recvmsg}_iov` with no `RefCell` borrows held across waits.
+- **Why**: `syscall/net.rs` previously allocated and zero-filled up to 1 MiB per socket I/O call (even on nonblocking `EAGAIN`) and allocated a second `Message::data` buffer on every receive.
+- **Tradeoffs**: Retains up to 256 KiB per thread doing socket I/O, requires callers to read only overwritten `[..got]` bytes, and falls back to `NetScratch` for cold, CoW, FUSE, or >64-span stream transfers.
+- **Watch out**: Never cache translated host page pointers across `wait_host` or omit `need_addr` for `vconn`, UDP `seen`, or `Traffic::account` paths.
+- **Source**: 4dd64f02
+
+### D33: Listen events capture the host bind address
+
+- **What**: At listen time, record the host bind IP, dual-stack wildcard status and bound interface index in `ListenEvent`.
+- **Why**: A port number alone cannot tell the notification which address another device can use to reach the listener.
+- **Tradeoffs**: Each queued event carries the socket's address and interface metadata.
+- **Watch out**: Deduplication by port pair can leave the first address visible after a rebind.
+- **Source**: 118e3d96
+
+### D34: The port-mapping list comes from live leases
+
+- **What**: List each live mapping once, including original-port binds and shared leases, sorted by protocol, host port and guest port.
+- **Why**: Listen notifications can outlive a binding or omit sockets that share it.
+- **Tradeoffs**: The registry covers low ports in the initial network namespace.
+- **Watch out**: Exclude released mappings during the 120-second reuse interval so closed services disappear immediately.
+- **Source**: 46f3f5e5
+
+### D35: The shared socket layer handles peer pidfd options
+
+- **What**: Inet and Netlink store `SO_PASSPIDFD` locally, and the shared `SO_PEERPIDFD` getter returns `ENODATA` for non-Unix or peerless sockets or reserves a Unix peer fd and installs it after successful copyout.
+- **Why**: Local handling gives older hosts Linux 6.12 option semantics and prevents a failed copyout from leaving an installed fd.
+- **Tradeoffs**: The guest owns the pass flag and rejects writes to the read-only peer option with `ENOPROTOOPT`.
+- **Watch out**: Linux 6.12 permits short peer-fd reads and accepts the pass flag on Inet and Netlink, both of which later kernels restrict.
+- **Source**: cbae4705
+
+### D36: Linux 6.12 socket options and TcpExt counters
+
+- **What**: Reject `MSG_SOCK_DEVMEM` on receive with `EOPNOTSUPP`, strip it on host sends, raise the option buffer to 512 bytes only for TCP-AO options 38–42, and append `TCPPLBRehash` and the five `TCPAO*` counters as zeros in `/proc/net/netstat`.
+- **Why**: Linux 6.12 TCP-AO records exceed the ordinary 256-byte buffer, and guests expect the Linux 6.12 TcpExt field order.
+- **Tradeoffs**: Guests get consistent device-memory errors across hosts, with `ENOPROTOOPT` for `SO_DEVMEM_DONTNEED` reads on all families and writes on Inet even where Linux accepts a no-op.
+- **Watch out**: Route `TCP_AO_GET_KEYS` through `hal::net::get_ao_keys` to preserve the caller's selectors and record stride.
+- **Source**: 390d1d60
+
+### D37: Local-address checks reuse `netdev`'s cached host interface snapshot
+
+- **What**: `is_local` queries `crate::netdev::host_interfaces()` instead of calling `appine_hal::net::interfaces()` directly, reusing the 100 ms host interface snapshot.
+- **Why**: Direct HAL calls in `is_local` bypassed `netdev`'s host interface cache and repeated host `getifaddrs` queries.
+- **Tradeoffs**: Inherits the 100 ms host interface freshness window on non-Android hosts.
+- **Watch out**: Newly assigned host IP addresses on Linux hosts without `set_routes` callbacks can take up to 100 ms to be recognized as local.
+- **Source**: b0e174f1
+
 ## Superseded
 
 - ~~DNS stub queries are resolved synchronously in the sending thread (rounds 06, 07)~~ → replaced by **D5** in fe4bb2b (2026-11-05)
 - ~~Internet and netlink sockets are one kernel/net module (D9, c3df5d3)~~ → replaced by **D9** and kernel/netlink **D1** in 0c1b416 (2026-11-11)
 - ~~D9 combined ownership of raw ICMP and routing tables in kernel/net (0c1b416)~~ → replaced by **D9**, kernel/rawicmp **D1** and kernel/route **D1** in e0719858 (2026-11-22)
+- ~~A socket error consumed after a partial MSG_WAITALL read is lost, and sendto destinations reach routing unchecked~~ → replaced by **D14** and **D18** in a1fd0beb (2026-11-23)
 - ~~Retaining a host-refused filter solely for readback~~ → replaced by **D27** in f7ddba97 (2026-11-24)
+- ~~A bound raw socket can rebind only to the same host address~~ → replaced by **D22** in 11cb85a0 (2026-11-26)
