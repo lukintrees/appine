@@ -194,7 +194,26 @@ internal object Rootfs {
     private const val KEY_DISTRO = "distro"
 
     /**
-     * The store's read-write lock. The kernel must be the only user of the store when it opens it;
+     * The registry of installed rootfses: `DISTRO:DIR` pairs separated by commas, where DIR is a
+     * store's directory under filesDir. One entry per distro and per directory. The store imported
+     * before the registry existed keeps its directory [LEGACY_DIR]; new ones are named after their
+     * distro.
+     */
+    private const val KEY_STORES = "stores"
+
+    /** The distro of the store the app runs and shows; null while no store is registered active. */
+    private const val KEY_ACTIVE = "active"
+
+    /** The store's directory before the registry existed, kept as the first registry entry's. */
+    private const val LEGACY_DIR = "rootfs"
+
+    /**
+     * One installed rootfs: [distro] is what its store holds, [dir] the store's directory under
+     * filesDir.
+     */
+    data class Installed(val distro: Distro, val dir: String)
+
+    /** The store's read-write lock. The kernel must be the only user of the store when it opens it;
      * only then does it do the boot cleanup (emptying `/dev/shm` and `/run`, deleting objects that
      * were not committed last time); the DocumentsProvider may open the store separately at any
      * time on binder threads, holding the read lock each time, and starting the kernel or deleting
@@ -205,7 +224,7 @@ internal object Rootfs {
     var generation = 0L
         private set
 
-    fun store(context: Context): File = File(context.filesDir, "rootfs")
+    fun store(context: Context): File = File(context.filesDir, active(context)?.dir ?: LEGACY_DIR)
 
     /** The store has been imported and configured. */
     fun isReady(context: Context): Boolean = isReady(store(context))
@@ -215,11 +234,89 @@ internal object Rootfs {
     private fun prefs(context: Context) = context.getSharedPreferences("rootfs", Context.MODE_PRIVATE)
 
     /**
+     * The installed rootfses in registry order. On first use the registry is migrated from the
+     * single-store record: a ready [LEGACY_DIR] becomes an entry for its recorded distro
+     * ([importing]) and is marked active; nothing is moved.
+     */
+    @Synchronized
+    fun stores(context: Context): List<Installed> {
+        val raw = prefs(context).getString(KEY_STORES, null) ?: return migrate(context)
+        val list = parseStores(raw)
+        // An empty registry with a ready legacy store means the migration never ran (or the
+        // registry was cleared): migrate again.
+        if (list.isEmpty() && isReady(File(context.filesDir, LEGACY_DIR))) return migrate(context)
+        return list
+    }
+
+    internal fun parseStores(raw: String): List<Installed> = raw.split(',').mapNotNull { entry ->
+        val parts = entry.split(':')
+        if (parts.size != 2) return@mapNotNull null
+        val distro = Distro.entries.firstOrNull { it.name == parts[0] } ?: return@mapNotNull null
+        if (parts[1].isEmpty()) return@mapNotNull null
+        Installed(distro, parts[1])
+    }
+
+    internal fun serializeStores(list: List<Installed>) =
+        list.joinToString(",") { "${it.distro.name}:${it.dir}" }
+
+    private fun migrate(context: Context): List<Installed> {
+        val distro = importing(context)
+        val list = if (isReady(File(context.filesDir, LEGACY_DIR))) {
+            listOf(Installed(distro, LEGACY_DIR))
+        } else {
+            emptyList()
+        }
+        persist(context, list, list.firstOrNull()?.distro?.name)
+        return list
+    }
+
+    @SuppressLint("ApplySharedPref") // The registry must be consistent before the next read
+    private fun persist(context: Context, list: List<Installed>, active: String?) {
+        prefs(context).edit(commit = true) {
+            putString(KEY_STORES, serializeStores(list))
+            if (active == null) remove(KEY_ACTIVE) else putString(KEY_ACTIVE, active)
+        }
+    }
+
+    /** The store the app runs and shows, null while no registered store is ready. */
+    fun active(context: Context): Installed? {
+        val name = prefs(context).getString(KEY_ACTIVE, null) ?: return null
+        return stores(context).firstOrNull { it.distro.name == name }
+    }
+
+    /** Whether [distro] has an installed, ready store (which need not be the active one). */
+    fun isInstalled(context: Context, distro: Distro): Boolean =
+        stores(context).any { it.distro == distro && isReady(File(context.filesDir, it.dir)) }
+
+    /**
+     * The store directory of [distro]: its registry entry's, or the one a new import of it would
+     * use.
+     */
+    fun dir(context: Context, distro: Distro): File = File(
+        context.filesDir,
+        stores(context).firstOrNull { it.distro == distro }?.dir ?: dirName(distro),
+    )
+
+    private fun dirName(distro: Distro) = "rootfs-" + distro.name.lowercase()
+
+    /**
+     * Makes [distro]'s store the app's active one, registering it under its directory if it is not
+     * registered yet. The store need not exist yet: [prepare] imports into [dir]. [dir] overrides
+     * the directory (a backup import swaps into a store whose directory the registry does not know
+     * yet).
+     */
+    @Synchronized
+    fun activate(context: Context, distro: Distro, dir: String? = null) {
+        val d = dir ?: stores(context).firstOrNull { it.distro == distro }?.dir ?: dirName(distro)
+        persist(context, stores(context).filter { it.dir != d } + Installed(distro, d), distro.name)
+    }
+
+    /**
      * The distro installed in the app's store, null while there is no store. Recorded at import
      * (the record [importing] reads); stores imported before round 190 have no record and count as
      * Alpine (the app had not been released yet, so only development installs have such stores).
      */
-    fun installed(context: Context): Distro? = if (isReady(context)) importing(context) else null
+    fun installed(context: Context): Distro? = if (isReady(context)) active(context)?.distro else null
 
     /**
      * The distro to import when the app's store is missing: the one an import was last started for
@@ -328,6 +425,7 @@ internal object Rootfs {
             val distro = when (distroName) {
                 "alpine" -> Distro.ALPINE
                 "debian" -> Distro.DEBIAN
+                "arch" -> Distro.ARCH
                 else -> throw BackupError(BackupFailure.INVALID_ARCHIVE, "unknown backup distro: $distroName")
             }
             if (isCancelled()) throw Cancelled()
@@ -337,7 +435,14 @@ internal object Rootfs {
                 tmp = tmp,
                 store = store,
                 old = old,
-                onSwapped = { if (store == store(context)) commitDistro(context, distro) },
+                onSwapped = {
+                    if (store == store(context)) {
+                        commitDistro(context, distro)
+                        // The backup may hold another distro than the store it replaced: point the
+                        // registry at what is now in the directory, under its real name.
+                        activate(context, distro, store.name)
+                    }
+                },
                 retireOld = { deleteInBackground(it, "old rootfs ${it.path}") },
             )
             return distro
@@ -442,31 +547,36 @@ internal object Rootfs {
     }
 
     /**
-     * Imports [distro] into store [store] (by default the one the app uses). It is first imported
-     * into a temporary directory and renamed when done, so a kill midway means starting over next
-     * time, with the same distro ([importing]). The tarball to download stays in the cache
-     * directory once verified ([download]) and is deleted only once the store is in place, so
-     * retrying a failed or killed import needs no new download. Blocks; call it on a background
-     * thread.
+     * Imports [distro] into store [store] (by default the app's store for it, [dir]) and registers
+     * it in the registry as the active store. It is first imported into a temporary directory and
+     * renamed when done, so a kill midway means starting over next time, with the same distro
+     * ([importing]). The tarball to download stays in the cache directory once verified ([download])
+     * and is deleted only once the store is in place, so retrying a failed or killed import needs no
+     * new download. Blocks; call it on a background thread.
      */
     @Throws(IOException::class)
     fun prepare(
         context: Context,
         distro: Distro,
         progress: (Long, Long) -> Unit = { _, _ -> },
-        store: File = store(context),
+        store: File = dir(context, distro),
         startMirrorProbes: (Distro) -> Map<String, Future<Double?>> = { emptyMap() },
     ) {
         recoverSwap(store)
-        if (isReady(store)) return
+        if (isReady(store)) {
+            // A ready store of the app re-registers itself, so a cleared registry heals on the
+            // next import or switch
+            if (store == dir(context, distro)) activate(context, distro)
+            return
+        }
         awaitCleanup()
         store.parentFile?.let { parent ->
             for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
         }
         // The next launch resumes this distro if the app is killed before the store is in place,
-        // and once the store is there, the record is its own. Only the app's own store has one (the
-        // instrumentation tests import into others)
-        if (store == store(context)) commitDistro(context, distro)
+        // and once the store is there, the record is its own. Only the app's own store for the
+        // distro has one (the instrumentation tests import into others)
+        if (store == dir(context, distro)) commitDistro(context, distro)
         val tmp = File(store.parentFile, "${store.name}.tmp")
         tmp.deleteRecursively()
         val tarball = tarball(context, distro)
@@ -495,6 +605,7 @@ internal object Rootfs {
         Native.syncRootfs(tmp.path)
         if (!tmp.renameTo(store)) throw IOException("cannot move the rootfs into place")
         syncDir(store.parentFile!!)
+        if (store == dir(context, distro)) activate(context, distro)
         tarball.delete()
     }
 
@@ -1791,8 +1902,28 @@ netns = "host"
      * store directory still exists afterward.
      */
     @Throws(IOException::class)
-    fun reset(context: Context) {
-        val dir = store(context)
+    fun reset(context: Context) = retire(context, store(context))
+
+    /**
+     * Removes [distro]'s store and its registry entry. The kernel must not be running it: the
+     * service only offers this for rootfses that are not the active one.
+     */
+    @Throws(IOException::class)
+    fun remove(context: Context, distro: Distro) {
+        val entry = stores(context).firstOrNull { it.distro == distro } ?: return
+        retire(context, File(context.filesDir, entry.dir))
+        unregister(context, distro)
+    }
+
+    @Synchronized
+    private fun unregister(context: Context, distro: Distro) {
+        val list = stores(context).filter { it.distro != distro }
+        val name = prefs(context).getString(KEY_ACTIVE, null)
+        persist(context, list, if (name == distro.name) list.firstOrNull()?.distro?.name else name)
+    }
+
+    @Throws(IOException::class)
+    private fun retire(context: Context, dir: File) {
         val parent = dir.parentFile ?: throw IOException("store has no parent directory")
         val toRetire = access.write {
             generation++

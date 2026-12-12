@@ -126,6 +126,7 @@
     <string name="settings_group_system">System</string>
 
     <string name="settings_distro">Distribution</string>
+    <string name="distro_installed">installed</string>
     <string name="switch_title">Switch to %1$s?</string>
     <string name="switch_message">All sessions end and every file in the rootfs, /root included, is deleted. Then %1$s is imported.</string>
     <string name="switch_message_download">%1$s (%2$d MB) is downloaded first, and you can keep using the current system meanwhile. Then all sessions end and every file in the rootfs, /root included, is deleted.</string>
@@ -136,6 +137,7 @@
     <string name="keep_downloading">Keep downloading</string>
     <string name="download_failed">Cannot download %1$s: %2$s</string>
     <string name="switch_failed">Cannot prepare %1$s: %2$s\n\nUsing %3$s instead.</string>
+    <string name="switch_message_installed">%1$s is already installed: all sessions end and it becomes the running system. The current rootfs and its files are kept.</string>
 
     <string name="settings_package_source">Package source</string>
     <string name="mirror_official">Official mirror</string>
@@ -152,6 +154,12 @@
     <string name="settings_reset">Reset rootfs</string>
     <string name="reset_summary">Delete all files and reinitialize the rootfs</string>
     <string name="reset_title">Reset the rootfs?</string>
+    <string name="settings_remove_rootfs">Remove rootfs</string>
+    <string name="remove_summary">Delete an installed rootfs that is not running</string>
+    <string name="remove_title">Remove %1$s?</string>
+    <string name="remove_message">All files of %1$s are deleted. The running system is not touched.</string>
+    <string name="remove_confirm">Remove</string>
+    <string name="remove_failed">Cannot remove %1$s: %2$s</string>
 
     <string name="settings_login">Login account</string>
     <string name="login_auto_choice">Automatic (prefer a regular user)</string>

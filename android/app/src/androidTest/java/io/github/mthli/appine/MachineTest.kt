@@ -1208,6 +1208,58 @@ class MachineTest {
     }
 
     /**
+     * The registry tracks every installed rootfs: [Rootfs.prepare] of the app's own store
+     * registers and activates it, [Rootfs.isInstalled] sees stores that are not the active one,
+     * and [Rootfs.remove] takes one out while the others stay installed and active.
+     */
+    @Test
+    fun registryTracksInstalledRootfses() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        // @Before prepared Alpine into the app's store
+        assertEquals(Rootfs.Distro.ALPINE, Rootfs.active(context)?.distro)
+        assertTrue(Rootfs.isInstalled(context, Rootfs.Distro.ALPINE))
+        assertFalse(Rootfs.isInstalled(context, Rootfs.Distro.DEBIAN))
+        // Debian installs into its own directory and becomes the active store
+        Rootfs.prepare(context, Rootfs.Distro.DEBIAN)
+        assertTrue(Rootfs.isInstalled(context, Rootfs.Distro.DEBIAN))
+        assertEquals(Rootfs.Distro.DEBIAN, Rootfs.active(context)?.distro)
+        val alpineDir = Rootfs.dir(context, Rootfs.Distro.ALPINE)
+        assertTrue(alpineDir.exists())
+        // Removing Debian leaves Alpine installed and active again
+        Rootfs.remove(context, Rootfs.Distro.DEBIAN)
+        assertFalse(Rootfs.isInstalled(context, Rootfs.Distro.DEBIAN))
+        assertFalse(Rootfs.dir(context, Rootfs.Distro.DEBIAN).exists())
+        assertEquals(Rootfs.Distro.ALPINE, Rootfs.active(context)?.distro)
+        assertTrue(Rootfs.isInstalled(context, Rootfs.Distro.ALPINE))
+        assertTrue(alpineDir.exists())
+    }
+
+    /**
+     * A store imported before the registry existed migrates into it on first use: the legacy
+     * `rootfs` directory becomes an entry for its recorded distro and is marked active, without
+     * being moved.
+     */
+    @Test
+    fun registryMigratesLegacyStore() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("network") == "true")
+        val prefs = context.getSharedPreferences("rootfs", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val legacy = File(context.filesDir, "rootfs")
+        legacy.deleteRecursively()
+        // A pre-registry import into the legacy directory: it does not touch the registry
+        Rootfs.prepare(context, Rootfs.Distro.DEBIAN, store = legacy)
+        prefs.edit().putString("distro", "DEBIAN").commit()
+        val list = Rootfs.stores(context)
+        assertEquals(listOf(Rootfs.Installed(Rootfs.Distro.DEBIAN, "rootfs")), list)
+        assertEquals(Rootfs.Distro.DEBIAN, Rootfs.active(context)?.distro)
+        assertTrue(legacy.exists())
+        // Removing the migrated store retires the legacy directory
+        Rootfs.remove(context, Rootfs.Distro.DEBIAN)
+        assertFalse(legacy.exists())
+        assertTrue(Rootfs.stores(context).isEmpty())
+    }
+
+    /**
      * In the login script's output: `id -un` is alice, `id -nG` contains [group],
      * `doas`/`sudo -n id -un` is root (compared by line, without the control sequences and CRs
      * terminal output has mixed in).

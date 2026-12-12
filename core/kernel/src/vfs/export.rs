@@ -61,6 +61,7 @@ pub struct ExportReport {
 pub enum BackupDistro {
     Alpine,
     Debian,
+    Arch,
 }
 
 impl BackupDistro {
@@ -69,6 +70,7 @@ impl BackupDistro {
         match self {
             BackupDistro::Alpine => "alpine",
             BackupDistro::Debian => "debian",
+            BackupDistro::Arch => "arch",
         }
     }
 }
@@ -76,7 +78,7 @@ impl BackupDistro {
 /// Why an imported backup store was rejected before activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupValidationError {
-    /// Neither `/etc/alpine-release` nor `/etc/debian_version` was found.
+    /// Neither `/etc/alpine-release`, `/etc/debian_version` nor `/etc/arch-release` was found.
     UnsupportedDistro,
     /// `/bin/sh` (or its `#!` interpreter) is an ELF for an unsupported architecture.
     WrongArchitecture,
@@ -183,6 +185,8 @@ fn validate_in_snapshot(store: &Store) -> Result<BackupDistro, BackupValidationE
         BackupDistro::Alpine
     } else if resolves_to_regular(store, b"/etc/debian_version")? {
         BackupDistro::Debian
+    } else if resolves_to_regular(store, b"/etc/arch-release")? {
+        BackupDistro::Arch
     } else {
         return Err(BackupValidationError::UnsupportedDistro);
     };
@@ -1251,6 +1255,28 @@ mod tests {
             Err(BackupValidationError::UnsupportedDistro)
         );
         let _ = std::fs::remove_dir_all(&d5);
+
+        // 6. Valid Arch Linux ARM with /bin/sh -> /usr/bin/bash
+        let d6 = temp_store_dir("val-arch-linux");
+        let s6 = Store::create(&d6).unwrap();
+        let etc = s6.mkdir(ROOT, b"etc", 0o755, 0, 0).unwrap();
+        let usr = s6.mkdir(ROOT, b"usr", 0o755, 0, 0).unwrap();
+        let usr_bin = s6.mkdir(usr, b"bin", 0o755, 0, 0).unwrap();
+        s6.symlink(ROOT, b"bin", b"usr/bin", 0, 0).unwrap();
+        write_reg(&s6, etc, b"arch-release", 0o644, 0, 0, b"rolling\n");
+        write_reg(
+            &s6,
+            etc,
+            b"passwd",
+            0o644,
+            0,
+            0,
+            b"root:x:0:0:root:/root:/bin/bash\n",
+        );
+        write_reg(&s6, usr_bin, b"bash", 0o755, 0, 0, &aarch64_elf);
+        write_reg(&s6, usr_bin, b"sh", 0o755, 0, 0, b"#!/usr/bin/bash\n");
+        assert_eq!(validate_imported_store(&s6), Ok(BackupDistro::Arch));
+        let _ = std::fs::remove_dir_all(&d6);
     }
 
     #[test]
