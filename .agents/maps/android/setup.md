@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-12 (full mapping, 16 claims independently verified across package fetching, verified downloads, store import/backup/swap, per-start setup, OpenRC, mirrors, login rules and shell integration)
 >
-> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: atomic Rootfs.reset staging with async cleanup and IOException, prepare awaiting cleanup, non-negative passwd IDs, and pre-sampled LoginRules.poll)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: multi-rootfs registry in the `rootfs` prefs with lazy legacy migration, registry-aware `prepare`/`installed`/`store`, `remove`/`retire`, and Arch backup validation)
 
 ## Responsibilities
 
@@ -35,7 +35,7 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
   - Exceptions (all `IOException`): `Cancelled`, `BackupError(failure: BackupFailure, message, cause)` with `BackupFailure` (`NO_SPACE`, `UNSUPPORTED_DISTRO`, `WRONG_ARCHITECTURE`, `INVALID_ARCHIVE`), private `Oversize`.
   - `StoreAccess` (`internal interface`: `readFile`, `writeFile`) — single-session store abstraction backed by `Native.withStore` (mocked in JVM tests).
   - `access: ReentrantReadWriteLock`, `generation: Long` (`private set`, advanced under `access.write`), and serial daemon executor `cleanup` (`appine-rootfs-cleanup`) + `trashSeq: AtomicLong` for async `storeName.trash-<nanoTime>-<seq>` deletion.
-- SharedPreferences file `rootfs` (`MODE_PRIVATE`), key `distro` — committed synchronously (`commit = true`); records the installed distro or, while no store is ready, the distro an import last started for.
+- SharedPreferences file `rootfs` (`MODE_PRIVATE`), keys `distro`, `stores` and `active` — committed synchronously (`commit = true`). `distro` records the installed distro or, while no store is ready, the distro an import last started for. `stores` is the registry of installed rootfses: `DISTRO:DIR` pairs separated by commas (DIR a store directory under filesDir, one entry per distro and per directory); `active` names the distro of the store the app runs. A pre-registry ready `filesDir/rootfs` migrates lazily into the registry as an entry for its recorded distro, kept in place; new stores are named `rootfs-<distro>`.
 - Assets and inline templates:
   - `login.sh` — `sh -c <script> appine-login <login> [<cwd>]` or `--refresh-rules`, run as root.
   - `install-openrc.sh` — staged to `/var/cache/appine/install-openrc.sh` for one-time Alpine OpenRC setup.
@@ -47,7 +47,8 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 
 ## Public entry points
 
-- Store & downloads: `Rootfs.store`, `isReady`, `installed`, `importing`, `prepare`, `download`, `fetch`, `tarball`, `deleteTarball`, `reset`, `access`, `generation`.
+- Store & downloads: `Rootfs.store`, `isReady`, `installed`, `importing`, `prepare`, `download`, `fetch`, `tarball`, `deleteTarball`, `reset`, `remove`, `access`, `generation`.
+- Registry: `stores`, `active`, `isInstalled`, `dir`, `activate` (with an optional directory override), internal `parseStores`, `serializeStores`, `migrate`, `persist`, `unregister`, `retire`.
 - Backups & recovery: `exportBackup`, `importBackup`, `recoverSwap`; internal `swapStore`, `mapBackupError`, `runSetupStep`.
 - Per-start & boot: `prepareStart`, `ensureNetworkConfig`, `ensureContainersConfig`, `ensureLoginTools`, `ensureBashStartup`, `ensureGpuCommand`, `ensureBrowser`, `updateProfile`, `ensureOpenRc`, `boot`, `PREFER_OSCLOCK`, `failedServices`.
 - Mirrors & accounts: `probeMirrors`, `packageSources`, `applyMirror`, `loginAccount`, `regularAccounts`, `LoginRules.poll`.
@@ -63,13 +64,13 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 
 ### Store import
 
-- `prepare` runs `recoverSwap(store)` (which acquires `access.write` briefly and uses synchronous default `retire`), returning immediately if `isReady(store)` (`meta.db` exists); `prepare` does not hold `access.write` across import/rename or increment `generation`. Otherwise it calls `awaitCleanup()` and deletes any stale `trashDirs(parent, store.name)`, then:
-  1. if `store == store(context)`, commits `KEY_DISTRO` (`commit = true`) so a kill mid-import resumes the same distro via `importing(context)`;
+- `prepare` runs `recoverSwap(store)` (which acquires `access.write` briefly and uses synchronous default `retire`), returning immediately if `isReady(store)` (`meta.db` exists) — re-activating the store when it is the app's own for `distro` so a cleared registry heals; `prepare` does not hold `access.write` across import/rename or increment `generation`. The default `store` is `dir(context, distro)` (the registry entry's directory or `rootfs-<distro>`). Otherwise it calls `awaitCleanup()` and deletes any stale `trashDirs(parent, store.name)`, then:
+  1. if `store == dir(context, distro)`, commits `KEY_DISTRO` (`commit = true`) so a kill mid-import resumes the same distro via `importing(context)`;
   2. deletes `<store>.tmp`;
   3. populates `cacheDir/<distro>.tar.gz` (copies APK `rootfs.tgz` unchecked for Alpine; calls `download` for Debian and Arch);
   4. starts `startMirrorProbes(distro)` (default empty; `TerminalService` passes `Rootfs::probeMirrors`), calls `Native.importRootfs(tmp, tarball)`, opens one `withStore(tmp)` session to run `configure` and write `distro.sources(selectMirror(distro, probes))`, and cancels probes in `finally`;
-  5. calls `Native.syncRootfs(tmp)`, renames `tmp` -> `store`, `fsync`s `store.parentFile` (`syncDir`, logging `ErrnoException` only), and only then deletes `tarball`.
-- `installed(context)` returns `importing(context)` if `isReady(context)` else `null`; `importing(context)` returns the stored `Distro` or `ALPINE`.
+  5. calls `Native.syncRootfs(tmp)`, renames `tmp` -> `store`, `fsync`s `store.parentFile` (`syncDir`, logging `ErrnoException` only), activates `distro` in the registry when `store == dir(context, distro)`, and only then deletes `tarball`.
+- `installed(context)` returns `active(context)?.distro` if `isReady(context)` else `null`; `importing(context)` returns the stored `Distro` or `ALPINE`. `store(context)` is `filesDir/<active dir>` (or the legacy `rootfs` while nothing is registered active).
 - `configure` writes new files as 0644 (existing regular files keep mode; non-regular entries fail import):
   - all distros: `/etc/hostname` (`localhost`), `/etc/motd` (distro label, `apk`/`apt`/`pacman` commands, Codex example, issues URL), and `writeProfile`;
   - Alpine: `/etc/hosts` only if missing (`overwrite = false`; minirootfs ships one); no `/etc/resolv.conf` (kernel writes DNS stub if missing); `useBash` stages `bash/` packages to `/var/cache/appine/bash/` and, if non-empty, updates root's `/etc/passwd` shell from `/bin/sh` to `/bin/bash` (preserving other shells) and runs `ensureBashStartup`; `cachePackages` stages `procps/` and `bubblewrap/` into `/var/cache/appine/{procps,bubblewrap}/`;
@@ -79,11 +80,11 @@ Outside the module: settings UI (`android/settings`); service lifecycle, switche
 ### Backups, atomic swap and recovery
 
 - `exportBackup`: under `access.write`, streams `Native.exportRootfs(store, pfd.fd, cancelFlag, onProgress)` via `mapBackupError`, calls `onFinalizing()`, and calls `pfd.fileDescriptor.sync()` (ignoring `SyncFailedException`).
-- `importBackup`: calls `awaitCleanup()`, removes stale `rootfs.tmp` and `rootfs.trash-*`, streams `Native.importRootfsFd` into `rootfs.tmp`, checks `isCancelled()`, calls `onFinalizing()`, validates via `Native.validateBackupStore` (`"alpine"` -> `ALPINE`, `"debian"` -> `DEBIAN`, else `BackupError(INVALID_ARCHIVE)`), rechecks cancellation, calls `Native.syncRootfs(tmp)`, rechecks cancellation, and runs `swapStore` (committing `distro` for default store and queuing `deleteInBackground`). Any error/cancel before swap stages `rootfs.tmp` to `rootfs.trash-*` for async deletion, leaving `rootfs` untouched.
+- `importBackup`: calls `awaitCleanup()`, removes stale `rootfs.tmp` and `rootfs.trash-*`, streams `Native.importRootfsFd` into `rootfs.tmp`, checks `isCancelled()`, calls `onFinalizing()`, validates via `Native.validateBackupStore` (`"alpine"` -> `ALPINE`, `"debian"` -> `DEBIAN`, `"arch"` -> `ARCH`, else `BackupError(INVALID_ARCHIVE)`), rechecks cancellation, calls `Native.syncRootfs(tmp)`, rechecks cancellation, and runs `swapStore` (for the app's own store committing `distro` and activating that distro under the store's real directory name, and queuing `deleteInBackground`). Any error/cancel before swap stages `rootfs.tmp` to `rootfs.trash-*` for async deletion, leaving the store untouched.
 - `mapBackupError` maps native messages `"backup:canceled"` -> `Cancelled`, `"backup:nospace"` -> `NO_SPACE`, `"backup:unsupported_distro"` -> `UNSUPPORTED_DISTRO`, `"backup:wrong_architecture"` -> `WRONG_ARCHITECTURE`, `"backup:invalid_archive"` -> `INVALID_ARCHIVE`; others pass through.
 - `swapStore`: under `access.write`, deletes stale `old`, moves `store` -> `old`, moves `tmp` -> `store` (restoring `old` -> `store` on failure), calls `syncParent`, `onSwapped`, `generation++`, and stages `old` to `storeName.trash-<nanoTime>-<seq>` via `stageForCleanup` (inline delete fallback if rename fails); outside `access.write`, invokes `retireOld`.
 - `recoverSwap`: run before `isReady` in `TerminalService.startOrImport` (`recoverSwap(context)`, async `cleanup`) and `prepare` (`recoverSwap(store)`, sync). Under `access.write`, restores `old` -> `store` (deleting partial `store`, syncing parent) if `!isReady(store) && isReady(old)`; once ready, stages leftover `tmp`/`old` and collects `trashDirs` to retire outside the lock.
-- `reset`: under `access.write`, increments `generation++`, stages `rootfs.tmp`, `rootfs.old` and `rootfs` aside via `stageForCleanup` (falling back to inline delete if rename fails), throws `IOException` if `dir.exists()`, calls `syncDir(parent)`, collects staged and leftover `trashDirs`, and outside `access.write` queues `deleteInBackground` for each (keeping prefs and cache tarballs).
+- `reset` retires the active store via `retire(context, store(context))`: under `access.write`, increments `generation++`, stages `<dir>.tmp`, `<dir>.old` and the store aside via `stageForCleanup` (falling back to inline delete if rename fails), throws `IOException` if the store still exists, calls `syncDir(parent)`, collects staged and leftover `trashDirs`, and outside `access.write` queues `deleteInBackground` for each (keeping prefs and cache tarballs). `remove(context, distro)` retires that distro's registered directory and then `unregister`s it (dropping its entry and, if it was active, re-activating the first remaining entry).
 
 ### Per-start preparation and boot
 

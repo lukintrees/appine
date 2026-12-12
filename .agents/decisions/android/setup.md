@@ -252,6 +252,16 @@
 - **Risks**: Guest programs cannot be exercised on x86_64 (Tier 0's SIMD stubs need an aarch64 host, so even Alpine's busybox dies with `SIGILL`), leaving on-device behaviour — pacman's sandboxing, sudo's setuid path, the PAM configuration after the systemd modules are removed — unverified; the rootfs is a rolling-release snapshot, so its pinned digest ages and a refresh means a new release asset and a new pin.
 - **Source**: e4e2da55
 
+### D52: Several rootfses are installed side by side and one is active through a prefs registry
+
+- **What**: `Rootfs` keeps a registry of installed stores in the `rootfs` prefs: `stores` holds `DISTRO:DIR` pairs separated by commas and `active` names the distro of the store the app runs; `store()`, `isReady()` and `installed()` resolve through it, so Documents, Diagnostics and the terminal keep working unchanged. A ready pre-registry `filesDir/rootfs` migrates lazily into an entry for its recorded distro, kept in place; new stores are named `rootfs-<distro>`. `prepare` registers and activates the app's own store (and re-activates a ready one so a cleared registry heals), `importBackup` re-points the registry at the distro a backup swapped in under its real directory, and `remove` retires a non-active store and drops its entry. `TerminalService.switchTo` switches an installed distro at once and downloads only a new one; `replace` keeps the previous rootfs (only `reset` retires the active store); the failed-start fallback re-activates Alpine. Settings marks installed distros, confirms an installed switch with a files-kept message and offers a Remove rootfs row. Kernel backup validation learns Arch (`/etc/arch-release`, `BackupDistro::Arch`).
+- **Why**: Users want Alpine, Debian and Arch installed side by side and to switch between them without re-downloading or losing files; the kernel already runs several machines per process, so the whole feature fits in the Android layer.
+- **Alternatives**: One store per distro chosen at first use with the others re-imported on every switch (re-downloads and loses files); a database or JSON registry (a comma-separated prefs string is enough for three distros and matches the existing `distro` key's style); moving the legacy store into `rootfs-alpine` on migration (an unnecessary rename of a multi-hundred-megabyte tree that a kill could interrupt).
+- **Chosen**: A lazy, in-place migration and a registry keyed by distro with the active distro's directory as the app's store, keeping every existing caller of `store()`/`isReady()` working untouched.
+- **Tradeoffs**: Disk holds every installed rootfs (removal is explicit); `store()` now reads prefs on each call (cached by SharedPreferences); the registry is a plain string, so a corrupt entry is skipped rather than repaired.
+- **Risks**: Migration and switching are unverified on device until an ARM64 run (the host has no JVM/SDK and guest binaries SIGILL on x86_64); a store deleted outside the app leaves a registry entry whose `isInstalled` is false until the next `prepare` re-registers or `remove` retires it.
+- **Source**: d3149d26
+
 ## Superseded
 
 - ~~The execution tier is chosen in Settings in every build (5c34951, round 190)~~ → replaced by **D10** in 62a8c07 (2026-11-04)
@@ -278,3 +288,4 @@
 - ~~Failing startup before boot on existing-store per-start configuration write errors (including a non-directory `/etc/skel` in D42)~~ → replaced by **D47** in 12ac97cf (2026-11-26, implicit refinement)
 - ~~D4 limited package-source writes to import, even for an explicit user selection (568b6a48)~~ → replaced by **D4** in b7f8f58f (2026-11-28)
 - ~~Deleting `rootfs.old` and aborted `rootfs.tmp` trees synchronously inside `swapStore`, `importBackup` and `recoverSwap` (7c8c57c9)~~ → replaced by **D50** in 0e8b2b24 (2026-12-09, implicit refinement)
+- ~~D8's one rootfs at a time with switching discarding old files~~ → replaced by **D52** in d3149d26 (2026-12-12): several rootfses stay installed and switching keeps them.

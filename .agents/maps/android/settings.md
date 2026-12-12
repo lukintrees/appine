@@ -5,7 +5,7 @@
 >
 > Verified: 2026-11-21 (split out of the android/setup full mapping of 2026-11-15; the boundary was checked against the source at the split)
 >
-> Maintained: 2026-12-09 (targeted verification only since the full mapping; latest change: `SettingsFragment.onNotice` shows toast-flagged service notices as long Toasts while keeping dialog notices)
+> Maintained: 2026-12-12 (targeted verification only since the full mapping; latest change: installed-distro marker in the distribution dialog, files-kept switch confirmation, and a Remove rootfs row)
 
 ## Responsibilities
 
@@ -39,7 +39,7 @@ app-wide authentication and window protection (`android/privacy`).
 - `SettingsFragment` — a `PreferenceFragmentCompat` and `TerminalService.Listener`.
   `PreferenceCategory` groups standard `Preference` actions, `SwitchPreferenceCompat` toggles
   (a `MaterialSwitch` widget) and `ListPreference` choices (login account, screen-off running,
-  terminal theme and cursor shape). Groups: System (distro, package source, login account, export backup, import backup, reset), Android (conditional notification,
+  terminal theme and cursor shape). Groups: System (distro, package source, login account, export backup, import backup, reset, remove rootfs), Android (conditional notification,
   battery usage and local-network actions, running policy, privacy mode, file access), Terminal (terminal theme, CJK characters
   filling two cells, the cursor's shape, whether it blinks, tab-list button visibility, the volume
   keys switching tabs, default English keyboard), Debugging (execution mode, Vulkan GPU toggle and diagnostic export, in all
@@ -115,7 +115,10 @@ app-wide authentication and window protection (`android/privacy`).
   prompt a retry. Callbacks check the current request, service and machine before updating the page.
 - Service-owned rows read the service's state and call it:
   - distro: usable during a switch (it then cancels the download, after a confirmation) or when a
-    switch is possible, a start failure included; choosing another distro or Reset asks first;
+    switch is possible, a start failure included; the dialog marks installed distros and choosing
+    another distro or Reset asks first (an installed distro keeps its files, a new one downloads);
+  - remove rootfs: visible with more than one registered rootfs and enabled by `service.canRemove`;
+    picks a non-active distro, confirms, and calls `service.removeRootfs`;
   - login account: whenever a store is installed and no switch runs, with a toast naming the
     account new tabs log in as;
   - export backup: enabled when `service.canExport` and no export picker is pending; confirms via
