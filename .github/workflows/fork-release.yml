@@ -138,5 +138,6 @@ jobs:
             -Pfork.keyPassword="$FORK_KEY_PASSWORD"
 
       - uses: actions/upload-artifact@v7
-        name: appine-fork-release
-        path: android/app/build/outputs/apk/release/app-release.apk
+        with:
+          name: appine-fork-release
+          path: android/app/build/outputs/apk/release/app-release.apk
