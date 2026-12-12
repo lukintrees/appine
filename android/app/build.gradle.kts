@@ -50,6 +50,33 @@ android {
         buildConfig = true
     }
 
+    /**
+     * The fork release build: with `-Pfork.keystore` (and the password properties) it is signed
+     * with the private fork key and installed under its own package ID next to the original and
+     * the debug build; without them the release keeps the debug signature as before.
+     */
+    val forkKeystore = providers.gradleProperty("fork.keystore").orNull
+
+    signingConfigs {
+        // A committed debug key so every debug build, local and CI alike, shares one signature
+        getByName("debug") {
+            storeFile = file("appine-debug.p12")
+            storeType = "PKCS12"
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+        if (forkKeystore != null) {
+            create("fork") {
+                storeFile = file(forkKeystore)
+                storeType = "PKCS12"
+                storePassword = providers.gradleProperty("fork.storePassword").get()
+                keyAlias = providers.gradleProperty("fork.keyAlias").get()
+                keyPassword = providers.gradleProperty("fork.keyPassword").get()
+            }
+        }
+    }
+
     buildTypes {
         debug {
             // Separate package ID so debug and release can be installed side by side
@@ -59,8 +86,11 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Installed locally only: signed with the debug key
-            signingConfig = signingConfigs.getByName("debug")
+            // The fork workflow signs with the private key under its own package ID; local
+            // releases stay on the debug key
+            signingConfig =
+                if (forkKeystore != null) signingConfigs.getByName("fork") else signingConfigs.getByName("debug")
+            if (forkKeystore != null) applicationIdSuffix = ".fork"
         }
     }
 

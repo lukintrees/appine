@@ -1,0 +1,139 @@
+name: Fork release
+
+# The release APK of the fork: signed with the private fork key (a repository secret, never
+# committed) and installed under its own package ID (`io.github.mthli.appine.fork`) next to the
+# original release and the debug build. Runs on the same pushes as the Android workflow.
+on:
+  push:
+    paths:
+      - "core/**"
+      - "hosts/android/**"
+      - "android/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/fetch-rootfs"
+      - "scripts/fetch-ghostty"
+      - "scripts/fetch-virglrenderer"
+      - ".github/workflows/fork-release.yml"
+  pull_request:
+    paths:
+      - "core/**"
+      - "hosts/android/**"
+      - "android/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "scripts/fetch-rootfs"
+      - "scripts/fetch-ghostty"
+      - "scripts/fetch-virglrenderer"
+      - ".github/workflows/fork-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch replaces the run in progress
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fork-release:
+    name: Fork release APK
+    # Google provides aapt2 for Linux only on x86_64, so the native library is cross-compiled on
+    # x86_64
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain from rust-toolchain.toml and the Android target
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Install the NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        path: target/rootfs
+        key: rootfs-${{ hashFiles('scripts/fetch-rootfs') }}
+
+      - name: Fetch rootfs
+        run: scripts/fetch-rootfs
+
+      - name: Install Zig
+        env:
+          ZIG_VERSION: 0.17.0
+          ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" \
+            "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v6
+        path: target/ghostty
+        key: libghostty-vt-${{ hashFiles('scripts/fetch-ghostty') }}
+
+      - name: Fetch libghostty-vt
+        run: scripts/fetch-ghostty
+
+      - uses: actions/cache@v6
+        path: target/virglrenderer
+        key: virglrenderer-${{ hashFiles('scripts/fetch-virglrenderer') }}
+
+      - name: Fetch Venus decoder
+        run: scripts/fetch-virglrenderer
+
+      - name: Restore the fork key
+        env:
+          FORK_KEYSTORE_BASE64: ${{ secrets.FORK_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$FORK_KEYSTORE_BASE64" ]; then
+            echo "::error::FORK_KEYSTORE_BASE64 is not set; add the base64 of the fork keystore as a repository secret"
+            exit 1
+          fi
+          echo "$FORK_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/appine-fork.p12"
+
+      - name: Build and sign the fork release
+        working-directory: android
+        env:
+          FORK_STORE_PASSWORD: ${{ secrets.FORK_STORE_PASSWORD }}
+          FORK_KEY_ALIAS: ${{ secrets.FORK_KEY_ALIAS }}
+          FORK_KEY_PASSWORD: ${{ secrets.FORK_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease --console=plain \
+            -Pfork.keystore="$RUNNER_TEMP/appine-fork.p12" \
+            -Pfork.storePassword="$FORK_STORE_PASSWORD" \
+            -Pfork.keyAlias="$FORK_KEY_ALIAS" \
+            -Pfork.keyPassword="$FORK_KEY_PASSWORD"
+
+      - uses: actions/upload-artifact@v7
+        name: appine-fork-release
+        path: android/app/build/outputs/apk/release/app-release.apk
