@@ -79,8 +79,9 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       - uses: actions/cache@v6
-        path: target/rootfs
-        key: rootfs-${{ hashFiles('scripts/fetch-rootfs') }}
+        with:
+          path: target/rootfs
+          key: rootfs-${{ hashFiles('scripts/fetch-rootfs') }}
 
       - name: Fetch rootfs
         run: scripts/fetch-rootfs
@@ -98,15 +99,17 @@ jobs:
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
 
       - uses: actions/cache@v6
-        path: target/ghostty
-        key: libghostty-vt-${{ hashFiles('scripts/fetch-ghostty') }}
+        with:
+          path: target/ghostty
+          key: libghostty-vt-${{ hashFiles('scripts/fetch-ghostty') }}
 
       - name: Fetch libghostty-vt
         run: scripts/fetch-ghostty
 
       - uses: actions/cache@v6
-        path: target/virglrenderer
-        key: virglrenderer-${{ hashFiles('scripts/fetch-virglrenderer') }}
+        with:
+          path: target/virglrenderer
+          key: virglrenderer-${{ hashFiles('scripts/fetch-virglrenderer') }}
 
       - name: Fetch Venus decoder
         run: scripts/fetch-virglrenderer
