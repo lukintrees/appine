@@ -705,7 +705,7 @@ internal object Rootfs {
         // and `$repo` are pacman's own variables, expanded by it. Every mirror is written, the
         // selected one first: pacman tries them in order
         Distro.ARCH ->
-            (listOf(mirror) + mirrors.filter { it != mirror })
+            (listOf(address) + mirrors.filter { it != address })
                 .joinToString("") { "Server = $it/${'$'}arch/${'$'}repo\n" }
         }
     }

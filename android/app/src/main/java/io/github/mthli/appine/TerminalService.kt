@@ -2002,7 +2002,7 @@ class TerminalService : Service() {
      * Removes an installed rootfs that is not the running one (Settings): its store directory and
      * its registry entry go; the running system is untouched.
      */
-    fun removeRootfs(distro: Rootfs.Distro) {
+    internal fun removeRootfs(distro: Rootfs.Distro) {
         if (!canRemove || Rootfs.active(this)?.distro == distro) return
         thread(name = "appine-remove") {
             val result = runCatching { Rootfs.remove(this, distro) }
