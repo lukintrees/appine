@@ -23,6 +23,11 @@
 
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Appine queries the termux-x11 package to find its APK path for the X11 integration. -->
+    <queries>
+        <package android:name="com.termux.x11" />
+    </queries>
+
     <!-- localeConfig enables the system language picker on Android 13+; older versions ignore it. -->
     <application
             android:name=".MainApplication"
@@ -74,6 +79,12 @@
 
         <activity
                 android:name=".NotificationActivity"
+                android:theme="@style/Theme.Appine.Terminal"
+                android:exported="false"
+                />
+
+        <activity
+                android:name=".X11Activity"
                 android:theme="@style/Theme.Appine.Terminal"
                 android:exported="false"
                 />

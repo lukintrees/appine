@@ -25,6 +25,7 @@
     <string name="tab_list">Tab list</string>
     <string name="more_options">More options</string>
     <string name="menu_settings">Settings</string>
+    <string name="menu_x11">X11 Desktop</string>
 
     <string name="close_other_tabs">Close other tabs</string>
     <string name="close_all_tabs">Close all tabs</string>

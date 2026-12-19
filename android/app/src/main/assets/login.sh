@@ -344,6 +344,12 @@ if [ "$user" = root ]; then
     ensure_shell "$shell"
     [ -x "$shell" ] || shell=/bin/sh
     export SHELL="$shell" HOME="$home"
+    # X11 integration: if the host's X11 proxy is listening on 127.0.0.1:6001, export DISPLAY=:1.
+    # The guest's 127.0.0.1 reaches the host's loopback, where Appine's TCP proxy bridges to
+    # lorie's X server unix socket.
+    if timeout 1 bash -c 'echo > /dev/tcp/127.0.0.1/6001' 2>/dev/null; then
+        export DISPLAY=:1
+    fi
     case ${shell##*/} in
     zsh) [ -z "${ZDOTDIR+x}" ] && [ -r /etc/appine/zsh/.zshenv ] && export ZDOTDIR=/etc/appine/zsh ;;
     esac

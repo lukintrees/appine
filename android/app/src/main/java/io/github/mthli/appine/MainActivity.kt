@@ -680,6 +680,10 @@ class MainActivity : FragmentActivity(), TerminalService.Listener, Privacy.Liste
                 showPortMappings()
                 true
             }
+            menu.add(R.string.menu_x11).setOnMenuItemClickListener {
+                startActivity(Intent(this@MainActivity, X11Activity::class.java))
+                true
+            }
             menu.add(R.string.menu_settings).setOnMenuItemClickListener {
                 startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
                 true
