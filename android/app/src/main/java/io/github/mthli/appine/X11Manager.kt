@@ -196,7 +196,7 @@ internal class X11Manager(private val context: Context) {
     }
 
     fun sendTouchEvent(action: Int, id: Int, x: Int, y: Int) {
-        val fd = connFd?.fd ?: return
+        val fd = connFd?.fileDescriptor ?: return
         try {
             val event = ByteArray(LORIE_EVENT_SIZE)
             event[0] = EVENT_TOUCH.toByte()
@@ -214,7 +214,7 @@ internal class X11Manager(private val context: Context) {
     }
 
     fun sendMouseEvent(x: Float, y: Float, button: Int, down: Boolean, relative: Boolean) {
-        val fd = connFd?.fd ?: return
+        val fd = connFd?.fileDescriptor ?: return
         try {
             val event = ByteArray(LORIE_EVENT_SIZE)
             event[0] = EVENT_MOUSE.toByte()
@@ -233,7 +233,7 @@ internal class X11Manager(private val context: Context) {
     }
 
     fun sendKeyEvent(scanCode: Int, keyCode: Int, down: Boolean) {
-        val fd = connFd?.fd ?: return
+        val fd = connFd?.fileDescriptor ?: return
         try {
             val event = ByteArray(LORIE_EVENT_SIZE)
             event[0] = EVENT_KEY.toByte()
@@ -249,7 +249,7 @@ internal class X11Manager(private val context: Context) {
     }
 
     fun sendUnicode(codePoint: Int) {
-        val fd = connFd?.fd ?: return
+        val fd = connFd?.fileDescriptor ?: return
         try {
             val event = ByteArray(LORIE_EVENT_SIZE)
             event[0] = EVENT_UNICODE.toByte()
