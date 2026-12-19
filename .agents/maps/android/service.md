@@ -205,6 +205,20 @@ The last listener leaving saves at once and arms a separate 60-second `trimWhenH
 - `android/vt` owns sessions, PTYs and clipboard queues. `android/vtcore` supplies VT version, snapshots, compression and image trimming. Tab controls, extra keys, file import, view, gestures and rendering belong to their respective UI modules.
 - `android/reports` supplies channels, event notifications, legacy report copying and diagnostics. Android supplies exit records, foreground notifications, wake locks, network routes, clipboard and preferences.
 
+### X11 integration (Termux X11)
+
+The X11 integration launches termux-x11's X server (lorie, an Xorg-based server) in a separate process via `app_process`. The flow:
+
+1. **APK discovery**: `X11Manager` queries the termux-x11 package via `pm path com.termux.x11` to locate its APK.
+2. **Shadow class**: Appine bundles a compiled shadow `CmdEntryPoint` class (in `assets/x11-shadow-classes.dex`) that overrides the original's `createIntent` to target Appine's package (`io.github.mthli.appine`) instead of `com.termux.x11`. This redirects the ACTION_START broadcast (carrying the ICmdEntryInterface binder) to Appine.
+3. **Server launch**: `app_process` is spawned with `CLASSPATH=<shadow-dex>:<termux-x11-apk>`, main class `com.termux.x11.CmdEntryPoint`, args `-display :1 -nolisten tcp -tag appine-x11`. The `-nolisten tcp` prevents lorie from binding TCP 6001, leaving it free for Appine's proxy. Environment sets `TMPDIR=/tmp` and `XKB_CONFIG_ROOT` (trying `/usr/share/X11/xkb`, then `/usr/share/xkeyboard-config-2`, then Termux's path).
+4. **Binder reception**: Appine's `BroadcastReceiver` receives the ACTION_START broadcast, extracts the binder via `AppineX11Interface.Stub.asInterface`, calls `getXConnection()` to obtain the connection fd (a Unix socketpair), and `windowChanged(surface)` to pass the SurfaceView's Surface to lorie for rendering.
+5. **TCP proxy**: `X11Manager` runs a proxy on host `0.0.0.0:6001` that bridges each TCP connection to lorie's unix socket at `/tmp/.X11-unix/X1`. Guest X clients using `DISPLAY=:1` resolve `localhost` to 127.0.0.1, which the netns maps to the host's loopback where the proxy listens.
+6. **Input forwarding**: Touch, mouse, key and unicode events are serialized to `lorieEvent` structs (24 bytes, little-endian) and written to the connection fd. The struct layout matches lorie.h's union: event type at byte 0, followed by type-specific fields (touch: type/id/x/y as uint16; mouse: x/y as float, detail/down/relative as uint8; key: key as uint16, state as uint8; unicode: code as uint32).
+7. **DISPLAY injection**: `login.sh` checks if the host's X11 proxy is listening on 127.0.0.1:6001 (via `/dev/tcp` probe with 1s timeout). If so, it exports `DISPLAY=:1` for the user's shell.
+
+The integration requires the termux-x11 app to be installed. If absent, `X11Manager.start()` reports an error and the X11Activity finishes. The shadow class compilation is done offline (JDK 17 + Android SDK 34's `d8`) and bundled in Appine's assets.
+
 ## Invariants and gotchas
 
 - `pollInFlight` prevents duplicate poll closures from accumulating on `worker` behind a held BKL while `bklStall` keeps running on main every two seconds. Console epochs distinguish reused numbers within a kernel. Handle checks distinguish different kernels.
