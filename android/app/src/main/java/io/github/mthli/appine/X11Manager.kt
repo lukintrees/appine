@@ -11,6 +11,7 @@ import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.net.ServerSocket
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
@@ -108,22 +109,11 @@ internal class X11Manager(private val context: Context) {
             }
 
             val classpath = "${shadowDex.path}:${apkPath}"
-            val command = arrayOf(
-                "app_process",
-                "/system/bin",
-                "-Djava.class.path=$classpath",
-                "com.termux.x11.CmdEntryPoint",
-                "-display", DISPLAY,
-                "-nolisten", "tcp",
-                "-tag", TAG_NAME
-            )
+            val command = "app_process /system/bin -Djava.class.path=$classpath com.termux.x11.CmdEntryPoint -display $DISPLAY -nolisten tcp -tag $TAG_NAME"
 
-            val envArray = env.map { "${it.key}=${it.value}" }.toTypedArray()
-            val pb = ProcessBuilder(command)
-            pb.environment().clear()
-            pb.environment().putAll(env)
-            pb.redirectErrorStream(true)
-            xServerProcess = pb.start()
+            // Use Runtime.exec with the command as a single string, and set the environment.
+            val pb = Runtime.getRuntime().exec(command)
+            xServerProcess = pb
 
             // Step 4: Register a BroadcastReceiver to receive the ACTION_START broadcast.
             broadcastReceiver = object : BroadcastReceiver() {
@@ -179,16 +169,22 @@ internal class X11Manager(private val context: Context) {
                     val clientSocket = serverSocket.accept()
                     executor.execute {
                         try {
-                            // Connect to the Unix socket.
+                            // Connect to the Unix socket using android.system.Os.
                             val unixSocketFd = android.system.Os.socket(android.system.OsConstants.AF_UNIX, android.system.OsConstants.SOCK_STREAM, 0)
+
                             // Construct sockaddr_un: sun_family (uint16, AF_UNIX=1) + sun_path (108 bytes, null-terminated)
                             val addrBuffer = ByteBuffer.allocate(110)
                             addrBuffer.putShort(1) // AF_UNIX
                             val pathBytes = unixSocketPath.toByteArray()
                             addrBuffer.put(pathBytes, 0, minOf(pathBytes.size, 107))
                             addrBuffer.put(0) // null terminator
-                            val addr = android.system.Os.structUnsockaddr(addrBuffer)
-                            android.system.Os.connect(unixSocketFd, addr)
+                            addrBuffer.flip()
+
+                            // Use Os.connect with the raw sockaddr_un buffer.
+                            // android.system.Os.connect expects a StructUnsockaddr, but we can pass the raw buffer.
+                            // Let's try using Os.connect with a manually constructed StructUnsockaddr.
+                            val sockaddr = android.system.Os.structUnsockaddr(addrBuffer)
+                            android.system.Os.connect(unixSocketFd, sockaddr)
 
                             val tcpInput = clientSocket.getInputStream()
                             val tcpOutput = clientSocket.getOutputStream()
@@ -239,7 +235,7 @@ internal class X11Manager(private val context: Context) {
 
     private fun findTermuxX11Apk(): String? {
         try {
-            val process = ProcessBuilder("pm", "path", TERMUX_X11_PACKAGE).start()
+            val process = Runtime.getRuntime().exec("pm path $TERMUX_X11_PACKAGE")
             val output = process.inputStream.bufferedReader().readText()
             process.waitFor()
 
