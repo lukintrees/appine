@@ -5,7 +5,6 @@ import android.util.AttributeSet
 import android.util.Log
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import io.github.mthli.appine.X11Manager
 
 /**
  * A SurfaceView that hosts the Termux X11 server's rendering. The X server draws directly into
@@ -30,7 +29,7 @@ class X11SurfaceView @JvmOverloads constructor(
         isFocusableInTouchMode = true
     }
 
-    fun setX11Manager(manager: X11Manager) {
+    internal fun setX11Manager(manager: X11Manager) {
         x11Manager = manager
     }
 
@@ -64,7 +63,7 @@ class X11SurfaceView @JvmOverloads constructor(
     override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
         // Forward touch events to the X11Manager.
         val manager = x11Manager ?: return super.onTouchEvent(event)
-        
+
         when (event.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 manager.sendTouchEvent(1, 0, event.x.toInt(), event.y.toInt()) // XI_TouchBegin
@@ -76,14 +75,14 @@ class X11SurfaceView @JvmOverloads constructor(
                 manager.sendTouchEvent(3, 0, event.x.toInt(), event.y.toInt()) // XI_TouchEnd
             }
         }
-        
+
         return true
     }
 
     override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
         // Forward mouse events to the X11Manager.
         val manager = x11Manager ?: return super.onGenericMotionEvent(event)
-        
+
         if (event.source and android.view.InputDevice.SOURCE_MOUSE != 0) {
             val button = when {
                 event.isButtonPressed(android.view.MotionEvent.BUTTON_PRIMARY) -> 1
@@ -91,11 +90,11 @@ class X11SurfaceView @JvmOverloads constructor(
                 event.isButtonPressed(android.view.MotionEvent.BUTTON_TERTIARY) -> 2
                 else -> 0
             }
-            val down = event.action == android.view.MotionEvent.ACTION_DOWN || 
+            val down = event.action == android.view.MotionEvent.ACTION_DOWN ||
                        event.action == android.view.MotionEvent.ACTION_MOVE
             manager.sendMouseEvent(event.x, event.y, button, down, false)
         }
-        
+
         return true
     }
 

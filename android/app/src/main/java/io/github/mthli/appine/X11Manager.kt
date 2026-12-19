@@ -17,7 +17,7 @@ import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 /**
- * Manages the Termux X11 integration: launches the X server via app_process with a patched APK
+ * Manages the Termux X11 integration: launches the X server via app_process with a shadow dex
  * (broadcast package changed to Appine's), receives the binder broadcast, hosts the SurfaceView,
  * runs the TCP proxy, and forwards input events via the connection fd.
  */
@@ -29,16 +29,16 @@ internal class X11Manager(private val context: Context) {
         private const val DISPLAY = ":1"
         private const val TAG_NAME = "apppine-x11"
         private const val X_PROXY_PORT = 6001
-        
+
         // lorieEvent struct size (from lorie.h, on 64-bit)
         private const val LORIE_EVENT_SIZE = 24
-        
+
         // Event types from lorie.h
         private const val EVENT_TOUCH = 5
         private const val EVENT_MOUSE = 6
         private const val EVENT_KEY = 7
         private const val EVENT_UNICODE = 10
-        
+
         // X11 touch types from XIproto.h
         private const val XI_TOUCH_BEGIN = 1
         private const val XI_TOUCH_UPDATE = 2
@@ -67,6 +67,10 @@ internal class X11Manager(private val context: Context) {
 
     fun setSurfaceView(view: X11SurfaceView) {
         surfaceView = view
+    }
+
+    fun onSurfaceDimensionsChanged(width: Int, height: Int) {
+        Log.d(TAG, "Surface dimensions changed: ${width}x${height}")
     }
 
     /**
@@ -114,10 +118,12 @@ internal class X11Manager(private val context: Context) {
                 "-tag", TAG_NAME
             )
 
-            val processBuilder = ProcessBuilder(command)
-            processBuilder.environment().putAll(env)
-            processBuilder.redirectErrorStream(true)
-            xServerProcess = processBuilder.start()
+            val envArray = env.map { "${it.key}=${it.value}" }.toTypedArray()
+            val pb = ProcessBuilder(command)
+            pb.environment().clear()
+            pb.environment().putAll(env)
+            pb.redirectErrorStream(true)
+            xServerProcess = pb.start()
 
             // Step 4: Register a BroadcastReceiver to receive the ACTION_START broadcast.
             broadcastReceiver = object : BroadcastReceiver() {
@@ -165,7 +171,7 @@ internal class X11Manager(private val context: Context) {
 
     private fun startTcpProxy() {
         val unixSocketPath = "/tmp/.X11-unix/X1"
-        
+
         tcpProxy = thread(name = "X11-TCP-Proxy") {
             try {
                 val serverSocket = ServerSocket(X_PROXY_PORT, 50)
@@ -175,8 +181,14 @@ internal class X11Manager(private val context: Context) {
                         try {
                             // Connect to the Unix socket.
                             val unixSocketFd = android.system.Os.socket(android.system.OsConstants.AF_UNIX, android.system.OsConstants.SOCK_STREAM, 0)
-                            val unixAddr = android.system.Os.unixSocketAddress(unixSocketPath)
-                            android.system.Os.connect(unixSocketFd, unixAddr)
+                            // Construct sockaddr_un: sun_family (uint16, AF_UNIX=1) + sun_path (108 bytes, null-terminated)
+                            val addrBuffer = ByteBuffer.allocate(110)
+                            addrBuffer.putShort(1) // AF_UNIX
+                            val pathBytes = unixSocketPath.toByteArray()
+                            addrBuffer.put(pathBytes, 0, minOf(pathBytes.size, 107))
+                            addrBuffer.put(0) // null terminator
+                            val addr = android.system.Os.structUnsockaddr(addrBuffer)
+                            android.system.Os.connect(unixSocketFd, addr)
 
                             val tcpInput = clientSocket.getInputStream()
                             val tcpOutput = clientSocket.getOutputStream()
@@ -187,7 +199,8 @@ internal class X11Manager(private val context: Context) {
                                     val buffer = ByteArray(8192)
                                     var n: Int
                                     while (tcpInput.read(buffer).also { n = it } != -1) {
-                                        android.system.Os.write(unixSocketFd, buffer, 0, n)
+                                        val bb = ByteBuffer.wrap(buffer, 0, n)
+                                        android.system.Os.write(unixSocketFd, bb, 0, n)
                                     }
                                 } catch (e: Exception) {} finally {
                                     try { clientSocket.close() } catch (e: Exception) {}
@@ -199,9 +212,10 @@ internal class X11Manager(private val context: Context) {
                             thread {
                                 try {
                                     val buffer = ByteArray(8192)
+                                    val bb = ByteBuffer.wrap(buffer)
                                     var n: Int
                                     while (true) {
-                                        n = android.system.Os.read(unixSocketFd, buffer)
+                                        n = android.system.Os.read(unixSocketFd, bb)
                                         if (n <= 0) break
                                         tcpOutput.write(buffer, 0, n)
                                         tcpOutput.flush()
@@ -228,7 +242,7 @@ internal class X11Manager(private val context: Context) {
             val process = ProcessBuilder("pm", "path", TERMUX_X11_PACKAGE).start()
             val output = process.inputStream.bufferedReader().readText()
             process.waitFor()
-            
+
             val match = Regex("package:(.+)").find(output)
             return match?.groupValues?.get(1)?.trim()
         } catch (e: Exception) {
@@ -252,7 +266,8 @@ internal class X11Manager(private val context: Context) {
                 putShort(5, x.toShort())
                 putShort(7, y.toShort())
             }
-            android.system.Os.write(fd, event)
+            val bb = ByteBuffer.wrap(event)
+            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send touch event", e)
         }
@@ -274,7 +289,8 @@ internal class X11Manager(private val context: Context) {
                 put(10, if (down) 1 else 0)
                 put(11, if (relative) 1 else 0)
             }
-            android.system.Os.write(fd, event)
+            val bb = ByteBuffer.wrap(event)
+            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send mouse event", e)
         }
@@ -293,7 +309,8 @@ internal class X11Manager(private val context: Context) {
                 putShort(1, (scanCode + 8).toShort())
                 put(3, if (down) 1 else 0)
             }
-            android.system.Os.write(fd, event)
+            val bb = ByteBuffer.wrap(event)
+            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send key event", e)
         }
@@ -311,7 +328,8 @@ internal class X11Manager(private val context: Context) {
             ByteBuffer.wrap(event).order(ByteOrder.LITTLE_ENDIAN).apply {
                 putInt(1, codePoint)
             }
-            android.system.Os.write(fd, event)
+            val bb = ByteBuffer.wrap(event)
+            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send unicode event", e)
         }

@@ -24,7 +24,7 @@ interface AppineX11Interface : IInterface {
     abstract class Stub : Binder(), AppineX11Interface {
         companion object {
             const val DESCRIPTOR = "com.termux.x11.ICmdEntryInterface"
-            
+
             fun asInterface(obj: IBinder?): AppineX11Interface? {
                 if (obj == null) return null
                 val iin = obj.queryLocalInterface(DESCRIPTOR)
@@ -34,47 +34,47 @@ interface AppineX11Interface : IInterface {
 
         override fun asBinder(): IBinder = this
 
-        override fun onTransact(code: Int, data: Parcel, reply: Parcel, flags: Int): Boolean {
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             when (code) {
                 1 -> { // TRANSACTION_getXConnection
                     data.enforceInterface(DESCRIPTOR)
                     val result = getXConnection()
-                    reply.writeNoException()
+                    reply!!.writeNoException()
                     reply.writeTypedObject(result, 0)
                     return true
                 }
                 2 -> { // TRANSACTION_getLogcatOutput
                     data.enforceInterface(DESCRIPTOR)
                     val result = getLogcatOutput()
-                    reply.writeNoException()
+                    reply!!.writeNoException()
                     reply.writeTypedObject(result, 0)
                     return true
                 }
                 3 -> { // TRANSACTION_reportFatalError
                     data.enforceInterface(DESCRIPTOR)
-                    val message = data.readString()
+                    val message = data.readString() ?: ""
                     reportFatalError(message)
-                    reply.writeNoException()
+                    reply!!.writeNoException()
                     return true
                 }
                 4 -> { // TRANSACTION_windowChanged
                     data.enforceInterface(DESCRIPTOR)
                     val surface = data.readTypedObject(Surface.CREATOR)
                     windowChanged(surface)
-                    reply.writeNoException()
+                    reply!!.writeNoException()
                     return true
                 }
                 5 -> { // TRANSACTION_cursorWindowChanged
                     data.enforceInterface(DESCRIPTOR)
                     val surface = data.readTypedObject(Surface.CREATOR)
                     cursorWindowChanged(surface)
-                    reply.writeNoException()
+                    reply!!.writeNoException()
                     return true
                 }
                 6 -> { // TRANSACTION_isProbing
                     data.enforceInterface(DESCRIPTOR)
                     val result = isProbing()
-                    reply.writeNoException()
+                    reply!!.writeNoException()
                     reply.writeInt(if (result) 1 else 0)
                     return true
                 }
@@ -82,7 +82,7 @@ interface AppineX11Interface : IInterface {
                     data.enforceInterface(DESCRIPTOR)
                     val pixel = data.readInt()
                     probeDrawn(pixel)
-                    reply.writeNoException()
+                    reply!!.writeNoException()
                     return true
                 }
             }
