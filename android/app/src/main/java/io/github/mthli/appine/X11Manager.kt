@@ -207,8 +207,7 @@ internal class X11Manager(private val context: Context) {
                 putShort(5, x.toShort())
                 putShort(7, y.toShort())
             }
-            val bb = ByteBuffer.wrap(event)
-            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
+            android.system.Os.write(fd, event)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send touch event", e)
         }
@@ -227,8 +226,7 @@ internal class X11Manager(private val context: Context) {
                 put(10, if (down) 1 else 0)
                 put(11, if (relative) 1 else 0)
             }
-            val bb = ByteBuffer.wrap(event)
-            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
+            android.system.Os.write(fd, event)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send mouse event", e)
         }
@@ -244,8 +242,7 @@ internal class X11Manager(private val context: Context) {
                 putShort(1, (scanCode + 8).toShort())
                 put(3, if (down) 1 else 0)
             }
-            val bb = ByteBuffer.wrap(event)
-            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
+            android.system.Os.write(fd, event)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send key event", e)
         }
@@ -260,8 +257,7 @@ internal class X11Manager(private val context: Context) {
             ByteBuffer.wrap(event).order(ByteOrder.LITTLE_ENDIAN).apply {
                 putInt(1, codePoint)
             }
-            val bb = ByteBuffer.wrap(event)
-            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
+            android.system.Os.write(fd, event)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send unicode event", e)
         }
