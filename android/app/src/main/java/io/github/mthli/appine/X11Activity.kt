@@ -52,6 +52,10 @@ class X11Activity : AppCompatActivity(), X11Manager.Listener {
         finish()
     }
 
+    override fun onSurfaceReady(surface: android.view.Surface) {
+        // Already handled in onX11Ready.
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         x11Manager.stop()

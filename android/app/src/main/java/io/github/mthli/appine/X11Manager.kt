@@ -5,15 +5,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Bundle
-import android.os.FileDescriptor
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.UnixDomainSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.SocketChannel
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -128,29 +130,9 @@ internal class X11Manager(private val context: Context) {
                     val clientSocket = serverSocket.accept()
                     executor.execute {
                         try {
-                            // Connect to the Unix socket using android.system.Os.
-                            val unixSocketFd = android.system.Os.socket(android.system.OsConstants.AF_UNIX, android.system.OsConstants.SOCK_STREAM, 0)
-
-                            // Construct sockaddr_un manually: sun_family (uint16, AF_UNIX=1) + sun_path (108 bytes, null-terminated).
-                            val sockaddrBuffer = ByteBuffer.allocate(110)
-                            sockaddrBuffer.putShort(1) // AF_UNIX
-                            val pathBytes = unixSocketPath.toByteArray()
-                            sockaddrBuffer.put(pathBytes, 0, minOf(pathBytes.size, 107))
-                            sockaddrBuffer.put(0) // null terminator
-                            sockaddrBuffer.flip()
-
-                            // Use Os.connect with the raw sockaddr_un buffer.
-                            // android.system.Os.connect expects a StructUnsockaddr, but we can pass the raw buffer as a ByteArray.
-                            val sockaddrBytes = ByteArray(110)
-                            sockaddrBuffer.rewind()
-                            sockaddrBuffer.get(sockaddrBytes)
-                            
-                            // Use reflection to construct StructUnsockaddr.
-                            val structUnsockaddrClass = Class.forName("android.system.StructUnsockaddr")
-                            val constructor = structUnsockaddrClass.getConstructor(Int::class.java, String::class.java)
-                            val sockaddr = constructor.newInstance(1, unixSocketPath)
-                            
-                            android.system.Os.connect(unixSocketFd, sockaddr)
+                            // Connect to the Unix socket using SocketChannel and UnixDomainSocketAddress.
+                            val unixAddr = UnixDomainSocketAddress.of(unixSocketPath)
+                            val unixChannel = SocketChannel.open(unixAddr)
 
                             val tcpInput = clientSocket.getInputStream()
                             val tcpOutput = clientSocket.getOutputStream()
@@ -161,11 +143,12 @@ internal class X11Manager(private val context: Context) {
                                     val buffer = ByteArray(8192)
                                     var n: Int
                                     while (tcpInput.read(buffer).also { n = it } != -1) {
-                                        android.system.Os.write(unixSocketFd, buffer.copyOf(n))
+                                        val bb = ByteBuffer.wrap(buffer, 0, n)
+                                        unixChannel.write(bb)
                                     }
                                 } catch (e: Exception) {} finally {
                                     try { clientSocket.close() } catch (e: Exception) {}
-                                    try { android.system.Os.close(unixSocketFd) } catch (e: Exception) {}
+                                    try { unixChannel.close() } catch (e: Exception) {}
                                 }
                             }
 
@@ -173,16 +156,17 @@ internal class X11Manager(private val context: Context) {
                             thread {
                                 try {
                                     val buffer = ByteArray(8192)
+                                    val bb = ByteBuffer.wrap(buffer)
                                     var n: Int
                                     while (true) {
-                                        n = android.system.Os.read(unixSocketFd, buffer)
+                                        n = unixChannel.read(bb)
                                         if (n <= 0) break
                                         tcpOutput.write(buffer, 0, n)
                                         tcpOutput.flush()
                                     }
                                 } catch (e: Exception) {} finally {
                                     try { clientSocket.close() } catch (e: Exception) {}
-                                    try { android.system.Os.close(unixSocketFd) } catch (e: Exception) {}
+                                    try { unixChannel.close() } catch (e: Exception) {}
                                 }
                             }
                         } catch (e: Exception) {
@@ -223,7 +207,8 @@ internal class X11Manager(private val context: Context) {
                 putShort(5, x.toShort())
                 putShort(7, y.toShort())
             }
-            android.system.Os.write(fd, event)
+            val bb = ByteBuffer.wrap(event)
+            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send touch event", e)
         }
@@ -242,7 +227,8 @@ internal class X11Manager(private val context: Context) {
                 put(10, if (down) 1 else 0)
                 put(11, if (relative) 1 else 0)
             }
-            android.system.Os.write(fd, event)
+            val bb = ByteBuffer.wrap(event)
+            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send mouse event", e)
         }
@@ -258,7 +244,8 @@ internal class X11Manager(private val context: Context) {
                 putShort(1, (scanCode + 8).toShort())
                 put(3, if (down) 1 else 0)
             }
-            android.system.Os.write(fd, event)
+            val bb = ByteBuffer.wrap(event)
+            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send key event", e)
         }
@@ -273,7 +260,8 @@ internal class X11Manager(private val context: Context) {
             ByteBuffer.wrap(event).order(ByteOrder.LITTLE_ENDIAN).apply {
                 putInt(1, codePoint)
             }
-            android.system.Os.write(fd, event)
+            val bb = ByteBuffer.wrap(event)
+            android.system.Os.write(fd, bb, 0, LORIE_EVENT_SIZE)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send unicode event", e)
         }
