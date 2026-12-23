@@ -7,6 +7,7 @@
 #define APPINE_ENGINE_EMIT_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 
@@ -29,6 +30,11 @@ static inline uint32_t enc_str_x(unsigned rt, unsigned rn, size_t off)
 static inline uint32_t enc_ldr_w(unsigned rt, unsigned rn, size_t off)
 {
     return 0xb9400000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
+}
+
+static inline uint32_t enc_ldrsw_x(unsigned rt, unsigned rn, size_t off)
+{
+    return 0xb9800000u | (uint32_t)(off / 4) << 10 | rn << 5 | rt;
 }
 
 static inline uint32_t enc_str_w(unsigned rt, unsigned rn, size_t off)
@@ -231,6 +237,13 @@ static inline uint32_t enc_ldst_regoff(unsigned size, unsigned opc, unsigned rt,
     return size << 30 | 0x38206800u | opc << 22 | rm << 16 | rn << 5 | rt;
 }
 
+/* LDR (literal): GPR (opc 0=Wt, 1=Xt, 2=SWt) or SIMD&FP (opc 0=St, 1=Dt, 2=Qt). */
+static inline uint32_t enc_ldr_lit(unsigned opc, bool simd, unsigned rt, intptr_t off)
+{
+    return (simd ? 0x1c000000u : 0x18000000u) | (opc << 30) |
+           (((uint32_t)(off >> 2) & 0x7ffffu) << 5) | rt;
+}
+
 static inline uint32_t enc_b(intptr_t off)
 {
     return 0x14000000u | ((uint32_t)(off >> 2) & 0x3ffffff);
@@ -281,6 +294,14 @@ static inline uint32_t enc_tbnz(unsigned rt, unsigned bit)
 static inline uint32_t enc_adr(unsigned rd, intptr_t off)
 {
     return 0x10000000u | ((uint32_t)off & 3) << 29 | ((uint32_t)(off >> 2) & 0x7ffff) << 5 | rd;
+}
+
+/* ADRP Xd, label: PC-relative 4 KiB page address (±4 GiB). `imm_pages` is the signed difference
+ * ((target & ~0xfff) - (pc & ~0xfff)) >> 12. */
+static inline uint32_t enc_adrp(unsigned rd, intptr_t imm_pages)
+{
+    return 0x90000000u | ((uint32_t)imm_pages & 3) << 29 |
+           ((uint32_t)(imm_pages >> 2) & 0x7ffff) << 5 | rd;
 }
 
 static inline uint32_t enc_adr_self(unsigned rd)

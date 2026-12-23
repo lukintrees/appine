@@ -1,5 +1,5 @@
 /*
- * The Appine engine's public interface (design doc §13.1, the engine and kernel/mmu maps).
+ * The Appine engine's public interface (design doc §13.1, the engine and engine/mmu maps).
  *
  * The engine only executes guest instructions and the soft-MMU fast path. On svc, a memory access
  * failure, an undefined instruction or brk, appine_cpu_run() returns an exit reason; the kernel
@@ -228,13 +228,13 @@ uint64_t appine_guest_hwcap(void);
 /* The AT_HWCAP2 advertised to the guest, by the same rule */
 uint64_t appine_guest_hwcap2(void);
 
-/* The MIDR_EL1 the guest reads (0 when the host does not allow reading ID registers) */
+/* The synthetic generic ARMv8 MIDR_EL1 the guest reads (never the host's microarchitecture ID) */
 uint64_t appine_guest_midr(void);
 
 /* FPCR bits writable by the guest (AHP, DN, FZ, RMode and, with FP16, FZ16) */
 uint64_t appine_fpcr_write_mask(void);
 
-/* ---- soft-MMU page table (the kernel/mmu map) ---- */
+/* ---- soft-MMU page table (the engine/mmu map) ---- */
 
 enum {
     APPINE_OK = 0,
@@ -336,7 +336,7 @@ int appine_cpu_layout_check(size_t size, size_t off_x, size_t off_pc, size_t off
                             size_t off_pending, size_t off_mmu, size_t off_jump_cache,
                             size_t off_tlb, size_t off_v, size_t off_stlb);
 
-/* ---- Tier 1: a same-ISA pass-through DBT (the engine/dbt map) ---- */
+/* ---- Tier 1: a same-ISA pass-through DBT (the engine/dbt and engine/dbt-cache maps) ---- */
 
 struct appine_dbt;
 
@@ -389,6 +389,13 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs);
 void appine_dbt_free(struct appine_dbt *dbt, uint64_t key);
 /* Releases pooled instances, spare thread workspaces and resident translation-template pages */
 void appine_dbt_trim(void);
+/* Releases only the anonymous translation-template arena and bucket/tag index via MADV_DONTNEED,
+ * keeping zero-copy mapped `.dbt` images and `appine_dbt_template_generation()` intact. */
+void appine_dbt_trim_anon_templates(void);
+/* Reports current anonymous template arena bytes (`*out_anon_bytes`) and the monotonic count of
+ * newly published anonymous templates (`*out_stores`, either pointer may be NULL). */
+void appine_dbt_template_stats(size_t *out_anon_bytes, uint64_t *out_stores);
+uint64_t appine_dbt_template_generation(void);
 /*
  * Unmaps the pages of every instance's code cache written through the writable view (the one used
  * for writing in the W^X double mapping), keeping the content: the host counts RSS per mapping,
@@ -413,21 +420,52 @@ struct appine_dbt_source {
 /* Version 1 disk images contain executable host instructions. Import, prewarm, merge, and any
  * non-NULL `base` passed to export require immutable images from a trusted engine cache. Format
  * validation checks integrity and compatibility. */
-#define APPINE_DBT_DISK_MAX_BYTES (32u << 20)
+#define APPINE_DBT_DISK_MAX_BYTES (512u << 20)
 void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4]);
+size_t appine_dbt_image_entries(const uint8_t *buf, size_t len);
 size_t appine_dbt_block_count(const struct appine_dbt *dbt);
+bool appine_dbt_has_blocks(const struct appine_dbt *dbt);
 size_t appine_dbt_source_block_count(struct appine_dbt *dbt, const struct appine_dbt_source *source);
 void appine_dbt_source_block_counts(struct appine_dbt *dbt, const struct appine_dbt_source *sources,
                                     size_t *counts, size_t count);
+void appine_dbt_source_persist_counts(struct appine_dbt *dbt,
+                                      const struct appine_dbt_source *sources,
+                                      size_t *total_counts, size_t *new_counts, size_t count);
+/* Marks live and capacity-flushed tag-0 blocks in `source` whose exact `(pc, guest words)` appear
+ * in the currently mapped `.dbt` template image as `from_disk = 1`. Returns the number marked. */
+size_t appine_dbt_mark_source_from_disk(struct appine_dbt *dbt,
+                                        const struct appine_dbt_source *source);
 bool appine_dbt_source_has_blocks(struct appine_dbt *dbt, const struct appine_dbt_source *source);
 int appine_dbt_export_source(struct appine_dbt *dbt, const struct appine_dbt_source *source,
                              const uint8_t *base, size_t base_len, size_t min_blocks,
                              size_t min_host_bytes, uint8_t **out_buf, size_t *out_len);
+int appine_dbt_export_new_source(struct appine_dbt *dbt, const struct appine_dbt_source *source,
+                                 size_t min_blocks, size_t min_host_bytes, uint8_t **out_buf,
+                                 size_t *out_len);
 int appine_dbt_merge_images(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len,
                             const struct appine_dbt_source *source, enum appine_dbt_regs regs,
                             uint8_t **out_buf, size_t *out_len);
 int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct appine_dbt_source *source,
                                 enum appine_dbt_regs regs, size_t *out_loaded);
+/*
+ * Validates an immutable `.dbt` image in a single pass (streaming XXH64 + record validation +
+ * open-addressed PC offset index) outside all template locks, then publishes it zero-copy into the
+ * process-global mapped template store.
+ *
+ * Returns 0 (APPINE_OK) on success, 1 when `expected_gen != UINT64_MAX` and the template
+ * generation changed during validation (e.g. concurrent OOM trim), APPINE_EINVAL (-1) on
+ * validation failure, or APPINE_ENOMEM (-2) on index allocation failure.
+ *
+ * On APPINE_OK with `*out_loaded > 0` and `owns_mmap == true`, ownership of `(buf, map_len)`
+ * transfers to the engine (released via munmap on replacement, fault clear, or trim). On any
+ * non-OK return or `*out_loaded == 0`, the caller retains ownership.
+ */
+int appine_dbt_import_mapped_templates(const uint8_t *buf, size_t len, size_t map_len,
+                                       bool owns_mmap, const struct appine_dbt_source *source,
+                                       enum appine_dbt_regs regs, uint64_t expected_gen,
+                                       size_t *out_loaded, uint64_t *out_gen);
+int appine_dbt_mmap_ro(int fd, size_t len, uint8_t **out_buf, size_t *out_map_len);
+void appine_dbt_munmap_ro(void *buf, size_t map_len);
 int appine_dbt_validate_image(const uint8_t *buf, size_t len,
                               const struct appine_dbt_source *source, enum appine_dbt_regs regs);
 int appine_dbt_prewarm_source(struct appine_dbt *dbt, const struct appine_mmu *mmu,
@@ -436,11 +474,29 @@ int appine_dbt_prewarm_source(struct appine_dbt *dbt, const struct appine_mmu *m
 int appine_dbt_prewarm_validated(struct appine_dbt *dbt, const struct appine_mmu *mmu,
                                  const uint8_t *buf, size_t len,
                                  const struct appine_dbt_source *source, size_t *out_installed);
-void appine_dbt_buf_free(void *buf);
+/*
+ * Background-prewarms startup-tagged blocks from an already-imported mapped `.dbt` template image
+ * matching `source` into `dbt`, up to a cumulative per-`dbt` ceiling of `max_host_bytes` of host
+ * code since the last flush. Requires `source` to be registered and untainted in `dbt`'s immutable
+ * sources (no `mmu` pointer or BKL needed). Stages, intra-links, and icache-syncs outside
+ * `dbt->lock` while pinning against `flush_world`.
+ */
+int appine_dbt_prewarm_mapped(struct appine_dbt *dbt, const struct appine_dbt_source *source,
+                              size_t max_host_bytes, size_t *out_installed);
+/* Requests any in-flight appine_dbt_prewarm_mapped() on `dbt` to abort promptly. */
+void appine_dbt_cancel_bg_prewarm(struct appine_dbt *dbt);
+/* Closes the startup-tagging window on `dbt` so newly translated blocks are not tagged
+ * RECORD_FLAG_STARTUP (reset on pool reuse in appine_dbt_new). */
+void appine_dbt_seal_startup(struct appine_dbt *dbt);
+void appine_dbt_buf_free(void *buf, size_t len);
 
 /* Before the address space goes out of use (the translations go back to the pool): records the
  * mappings the translations come from, at most APPINE_DBT_SOURCES ranges */
-#define APPINE_DBT_SOURCES 64
+#define APPINE_DBT_SOURCES 256
+#define APPINE_DBT_RO_SOURCES 512
+/* Bit 0 of DbtSource::id[2] marks a relocated read-only (GNU_RELRO) mapping in set_ro_sources():
+ * id = [dev, ino, 1, content_hash, len]. File-immutable mappings have page-aligned id[2] (bit 0 == 0). */
+#define APPINE_DBT_RO_RELRO_FLAG UINT64_C(1)
 void appine_dbt_set_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
 
 /*
@@ -475,6 +531,32 @@ struct appine_dbt_memop {
  * any existing translation at a PC whose registration changed. Other threads may be running. */
 void appine_dbt_set_memops(struct appine_dbt *dbt, const struct appine_dbt_memop *ops, size_t n);
 /*
+ * Replaces the verified immutable read-only file mappings (at most APPINE_DBT_RO_SOURCES) currently
+ * live in this instance's address space(s). Mapped `.dbt` template images whose `source` matches
+ * an active entry identically can skip per-block guest-word `memcmp` on fetch/validation while
+ * preserving soft-MMU exec checks and `ic ivau` invalidation revocation.
+ */
+void appine_dbt_set_immutable_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s,
+                                      size_t n);
+/*
+ * Replaces the verified immutable read-only (non-writable, never-written private file) mappings
+ * (at most APPINE_DBT_RO_SOURCES) eligible for compile-time `.rodata` constant folding. When a
+ * previously used range is removed or altered, affected folded blocks are retired in place and 0
+ * is returned; returns 1 only when a full flush was requested (pooled stale state, cross-file
+ * folding, or retirement stub exhaustion — the caller must shoot down running threads), or -1 on
+ * host allocation failure.
+ */
+int appine_dbt_set_ro_sources(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
+/* Retires all live blocks belonging to private member `tag` (nonzero) without touching shared
+ * tag-0 blocks or other members' private blocks. */
+void appine_dbt_retire_tag(struct appine_dbt *dbt, unsigned tag);
+/* Copies up to `cap` active GNU_RELRO `(start, len)` spans from `dbt->ro_immutable`, returning
+ * the number copied. */
+size_t appine_dbt_relro_spans(struct appine_dbt *dbt, uint64_t *starts, uint64_t *lens, size_t cap);
+/* Pre-sizes the translation table to hold at least `min_blocks` live blocks without intermediate
+ * doublings (clamped to TABLE_LIMIT, no-op if already large enough). */
+void appine_dbt_reserve_table(struct appine_dbt *dbt, size_t min_blocks);
+/*
  * Before an instance taken from the pool first runs in a new address space: blocks in mappings of
  * the new address space that are exactly the same as the recorded ones need not be checked block
  * by block (on execve, the code segments of the program and the dynamic linker; checking them
@@ -496,6 +578,15 @@ void appine_dbt_retire_outside(struct appine_dbt *dbt, const struct appine_dbt_s
  * when attaching (appine_dbt_attach)
  */
 void appine_dbt_share(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
+/*
+ * Replaces the shared mappings (shrinking when a conflicting range is demoted to per-member
+ * private translations) and atomically retires every tag-0 block and trace outside the new ranges
+ * under d->lock. Returns 0 when all outside tag-0 blocks were retired, 1 when new ranges were
+ * published but stub space ran out and a full flush was requested (the caller must shoot down its
+ * threads before they can execute conflicting code), or -1 on host allocation failure (leaving
+ * the previous shared ranges unchanged).
+ */
+int appine_dbt_unshare(struct appine_dbt *dbt, const struct appine_dbt_source *s, size_t n);
 /* Allocates a tag for one address space sharing this instance (1–65535, not repeated until the
  * instance goes back to the pool); returns 0 when they run out */
 unsigned appine_dbt_new_tag(struct appine_dbt *dbt);
@@ -503,6 +594,9 @@ unsigned appine_dbt_new_tag(struct appine_dbt *dbt);
 struct appine_dbt_thread;
 /* `tag` is the tag of the thread's address space (appine_dbt_new_tag), 0 when not shared */
 struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *dbt, unsigned tag);
+/* Like appine_dbt_attach(), but isolates this thread to private `(pc, tag)` blocks (skipping
+ * tag-0 shared blocks and rodata/RELRO folding) while `tag != 0` is relocating GNU_RELRO. */
+struct appine_dbt_thread *appine_dbt_attach_private(struct appine_dbt *dbt, unsigned tag);
 void appine_dbt_detach(struct appine_dbt_thread *t);
 
 /* Discards all translations: this has to wait until every thread has left translated code, so it

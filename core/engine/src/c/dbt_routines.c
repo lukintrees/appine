@@ -360,8 +360,11 @@ static uint32_t *emit_lookup(struct xlate *x, struct appine_dbt *d)
     uint32_t *zero = here(x);
     emit(x, enc_cbz_x(T0));
     /* x1 = this member's tag << TAG_SHIFT: an entry whose key XOR pc is 0 is a shared block, and
-     * one where it equals x1 is this member's private block */
+     * one where it equals x1 is this member's private block. Private-only threads (bit 16 set)
+     * exit to the dispatcher so they never hit or cache shared tag-0 blocks. */
     emit(x, enc_ldr_w(1, CTX, offsetof(struct appine_cpu, dbt_tag)));
+    uint32_t *priv = here(x);
+    emit(x, enc_tbnz(1, 16));
     emit(x, enc_orr_lsl(1, 31, 1, TAG_SHIFT));
     emit_mov_const(x, 0, (uint64_t)(uintptr_t)&d->table);
     emit(x, enc_ldar(3, 0, 0));
@@ -411,6 +414,7 @@ static uint32_t *emit_lookup(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_br(T1));
 
     patch_branch(x->wdelta, miss, here(x));
+    patch_branch(x->wdelta, priv, here(x));
     patch_branch(x->wdelta, invalid, here(x));
     patch_branch(x->wdelta, zero, here(x));
     emit_seq_step(x);
@@ -1380,7 +1384,9 @@ static uint32_t *emit_memop_strcmp_common(struct xlate *x, struct appine_dbt *d,
  * every block and exit stub can reach them with one b */
 void dbt_emit_routines(struct appine_dbt *d)
 {
-    struct xlate routines = {.d = d, .buf = d->cache, .wdelta = d->rw_delta, .st = d->st}, *x = &routines;
+    struct xlate routines = {
+        .d = d, .buf = d->cache + ROUTINE_BASE_WORDS, .wdelta = d->rw_delta, .st = d->st};
+    struct xlate *x = &routines;
     size_t x0 = offsetof(struct appine_cpu, x), v0 = offsetof(struct appine_cpu, v);
 
     /* uint64_t enter(struct appine_cpu *cpu, uint32_t *code): save host callee-saved GPRs and
@@ -1425,6 +1431,17 @@ void dbt_emit_routines(struct appine_dbt *d)
     emit(x, enc_str_w(T1, CTX, offsetof(struct appine_cpu, dbt_fp_loaded)));
     emit(x, enc_br(T0));
 
+    /* Cold R_CHAIN stub entry (TO_EXIT_COLD): T1 points to cold_stub[0] (`adr T1, .`), followed by
+     * `b exit_cold`, `.word (int32_t)(patch_site - cold_stub)`, `.quad (code << 48) | stub_pc`. */
+    d->exit_cold = here(x);
+    emit(x, enc_ldrsw_x(T2, T1, 8));
+    emit(x, enc_ldur_x(T0, T1, 12));
+    emit(x, enc_add_lsl(T1, T1, T2, 0));
+    emit(x, enc_ubfx(T2, T0, PACKED_PC_BITS, 64 - PACKED_PC_BITS));
+    emit(x, enc_and_low(T0, T0, PACKED_PC_BITS));
+    uint32_t *cold_join = here(x);
+    emit(x, enc_b(0));
+
     /* The two entries used by stubs: T1 points to the adr in the stub, and the pc is in the data
      * words at the end of the stub (emit_link_stub) */
     d->exit_full = here(x);
@@ -1439,6 +1456,7 @@ void dbt_emit_routines(struct appine_dbt *d)
     emit(x, enc_sub_imm(T1, T1, 4, 0));
     /* Exit: T0 = guest pc, T1 = patch site (meaningful only for link stubs), T2 = reason */
     d->exit = here(x);
+    patch_branch(x->wdelta, cold_join, d->exit);
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, pc)));
     emit(x, enc_str_x(T1, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_mrs_nzcv(T0));
@@ -1491,10 +1509,34 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->memop_strcmp = emit_memop_strcmp_common(x, d, false);
     d->memop_strncmp = emit_memop_strcmp_common(x, d, true);
 
-    if (x->n >= MAX_BLOCK_WORDS)
+    memset(d->routines, 0, sizeof(d->routines));
+    d->routines[TO_EXIT] = d->exit_stub;
+    d->routines[TO_REFILL_READ] = d->refill[0];
+    d->routines[TO_REFILL_WRITE] = d->refill[1];
+    d->routines[TO_LOOKUP] = d->lookup;
+    d->routines[TO_EXIT_FULL] = d->exit_full;
+    d->routines[TO_MEMOP_MEMSET] = d->memop_memset;
+    d->routines[TO_MEMOP_MEMMOVE] = d->memop_memmove;
+    d->routines[TO_MEMOP_MEMCMP] = d->memop_memcmp;
+    d->routines[TO_MEMOP_MEMCHR] = d->memop_memchr;
+    d->routines[TO_LOAD_FP] = d->load_fp;
+    d->routines[TO_RET_MISS] = d->ret_miss;
+    d->routines[TO_MEMOP_STRLEN] = d->memop_strlen;
+    d->routines[TO_MEMOP_STRCMP] = d->memop_strcmp;
+    d->routines[TO_MEMOP_STRNCMP] = d->memop_strncmp;
+    d->routines[TO_EXIT_COLD] = d->exit_cold;
+
+    if (x->n >= ROUTINE_MAX_WORDS)
         appine_guard_fail();
-    d->routine_words = d->used_words = x->n;
-    dbt_sync_range(d, d->cache, d->cache + x->n);
+    d->routine_words = x->n;
+    d->used_words = ARENA_A_START_WORDS;
+    d->arena_a_used = 0;
+    d->cold_a_words = ARENA_A_END_WORDS;
+    d->cold_b_words = ARENA_B_END_WORDS;
+    d->low_cold_a_words = ARENA_A_END_WORDS;
+    d->low_cold_b_words = ARENA_B_END_WORDS;
+    d->cold_reserve = 0;
+    dbt_sync_range(d, d->cache + ROUTINE_BASE_WORDS, d->cache + ROUTINE_BASE_WORDS + x->n);
 }
 
 #endif /* DBT_SUPPORTED */

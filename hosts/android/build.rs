@@ -254,7 +254,17 @@ fn build_venus(manifest: &Path) {
         );
     }
     println!("cargo:rustc-link-search=native={}", build.display());
-    for lib in ["static=appine_venus", "vulkan", "android", "log", "dl", "m"] {
+    for lib in [
+        "static=appine_venus",
+        "vulkan",
+        "EGL",
+        "GLESv3",
+        "android",
+        "aaudio",
+        "log",
+        "dl",
+        "m",
+    ] {
         println!("cargo:rustc-link-lib={lib}");
     }
 }

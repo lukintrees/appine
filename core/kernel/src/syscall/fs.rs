@@ -255,6 +255,23 @@ const MAX_HANDLE_SZ: u32 = 128;
 const AT_HANDLE_MNT_ID_UNIQUE: u32 = 1;
 const AT_HANDLE_FID: u32 = 0x200;
 
+fn install_opened_fd(cx: &Cx<'_>, file: FileRef, cloexec: bool) -> Result<u64, Errno> {
+    let ro_regular_ino = {
+        let f = file.borrow();
+        (!f.pseudo && f.readable() && !f.writable())
+            .then_some(&f.kind)
+            .and_then(|kind| match kind {
+                FileKind::Regular { ino, .. } => Some(*ino),
+                _ => None,
+            })
+    };
+    let fd = cx.install_fd(file, cloexec)?;
+    if let Some(ino) = ro_regular_ino {
+        cx.task.last_ro_regular_fd.set(Some((fd, ino)));
+    }
+    Ok(fd as u64)
+}
+
 pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u32) -> SysResult {
     // Legacy open ignores creation flags when O_PATH is set.
     if flags & oflags::O_PATH == 0 {
@@ -262,8 +279,7 @@ pub(super) fn openat(cx: &mut Cx<'_>, dirfd: i32, path: u64, flags: u32, perm: u
     }
     let path = read_path(cx, path)?;
     let file = open_path(cx, dirfd, &path, flags, perm)?;
-    cx.install_fd(file, flags & oflags::O_CLOEXEC != 0)
-        .map(|fd| fd as u64)
+    install_opened_fd(cx, file, flags & oflags::O_CLOEXEC != 0)
 }
 
 fn validate_create_flags(flags: u32) -> Result<(), Errno> {
@@ -357,8 +373,7 @@ pub(super) fn openat2(cx: &mut Cx<'_>, dirfd: i32, path: u64, how: u64, size: us
     let path = read_path(cx, path)?;
     let flags = flags as u32;
     let file = open_path_with(cx, dirfd, &path, flags, mode as u32, res)?;
-    cx.install_fd(file, flags & oflags::O_CLOEXEC != 0)
-        .map(|fd| fd as u64)
+    install_opened_fd(cx, file, flags & oflags::O_CLOEXEC != 0)
 }
 
 /// The kernel creates a file itself (core dump): relative to the current directory, EEXIST when
@@ -925,7 +940,7 @@ fn open_tmpfile(
     })?;
     if let Some((dev, tracked)) = tracked {
         vfs.tmpfs_charge(dev, 0, 1);
-        vfs.tmpfs_unlinked(dev, ino, 0, tracked);
+        vfs.tmpfs_unlinked_live(dev, ino, 0, tracked);
     }
     // The unnamed dentry is displayed as <dir>/#<ino>, including at the root.
     let root = cx.root();
@@ -1331,6 +1346,9 @@ fn reopen(
             open_fuse_snapshot(cx, cred, vfs, mnt, snap, flags)
         }
         FileKind::Host(fd) => Ok(FileKind::Host(*fd)),
+        FileKind::HostOwned(fd) => Ok(FileKind::HostOwned(
+            appine_hal::dup_owned(std::os::fd::AsRawFd::as_raw_fd(fd)).map_err(Errno)?,
+        )),
         _ => Err(Errno::ENXIO),
     }
 }
@@ -1840,6 +1858,18 @@ pub(super) fn open_char_device(
             ino,
             file: super::gpu::open(cx)?,
         },
+        dev::ALSA_CONTROL_RDEV => FileKind::AlsaControl {
+            ino,
+            file: super::audio::open_control(cx)?,
+        },
+        dev::ALSA_PCM_PLAYBACK_RDEV => FileKind::AlsaPcm {
+            ino,
+            file: super::audio::open_pcm_playback(cx, flags & oflags::O_NONBLOCK != 0)?,
+        },
+        dev::ALSA_TIMER_RDEV => FileKind::AlsaTimer {
+            ino,
+            file: super::audio::open_timer(cx)?,
+        },
         crate::vfs::fuse::DEV_RDEV => FileKind::FuseDev(crate::vfs::fuse::DevFile::new(cred, ino)),
         // Terminal device nodes outside devpts: those in the boot instance
         r => match pts_index(r) {
@@ -2264,7 +2294,7 @@ pub(super) fn memfd_create(cx: &mut Cx<'_>, name: u64, flags: u32) -> SysResult 
     })?;
     // As shmem_get_inode with no directory: owned by the creator's filesystem ids
     let cred = cx.cred();
-    let (ino, file) = cx.vfs()?.store().create_anonymous(
+    let (ino, file) = cx.vfs()?.store().create_memfd(
         if noexec { 0o666 } else { 0o777 },
         cred.fsuid,
         cred.fsgid,
@@ -2350,6 +2380,7 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
                     }
                 }
                 f.flags = (f.flags & !oflags::SETFL_MASK) | (arg as u32 & oflags::SETFL_MASK);
+                f.sync_fast_flags();
                 f.flags & oflags::O_ASYNC != 0
             };
             if async_on {
@@ -2416,7 +2447,7 @@ pub(super) fn fcntl(cx: &mut Cx<'_>, fd: i32, cmd: u32, arg: u64) -> SysResult {
             if size / PIPE_BUF < p.used_slots() {
                 return Err(Errno::EBUSY);
             }
-            p.capacity = size;
+            p.set_capacity(size);
             p.room += 1;
             request_wake_object(crate::pipe::object(&end.pipe));
             Ok(size as u64)
@@ -2854,6 +2885,7 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
             let on = u32::from_le_bytes(get(cx, arg)?) != 0;
             let mut f = file.borrow_mut();
             f.flags = (f.flags & !oflags::O_NONBLOCK) | if on { oflags::O_NONBLOCK } else { 0 };
+            f.sync_fast_flags();
             return Ok(0);
         }
         FIOASYNC => {
@@ -2862,6 +2894,7 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
                 let mut f = file.borrow_mut();
                 let was = f.flags & oflags::O_ASYNC != 0;
                 f.flags = (f.flags & !oflags::O_ASYNC) | if on { oflags::O_ASYNC } else { 0 };
+                f.sync_fast_flags();
                 was
             };
             if on && !was {
@@ -2958,6 +2991,24 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
     if let Some((mnt, kind, r)) = ns {
         return super::ns::ioctl(cx, mnt, kind, &r, request, arg);
     }
+    let alsa = match &file.borrow().kind {
+        FileKind::AlsaControl { file, .. } => Some((Some(file.clone()), None, None)),
+        FileKind::AlsaPcm { file, .. } => Some((None, Some(file.clone()), None)),
+        FileKind::AlsaTimer { file, .. } => Some((None, None, Some(file.clone()))),
+        _ => None,
+    };
+    if let Some((ctl, pcm, timer)) = alsa {
+        if let Some(ctl) = ctl {
+            return super::audio::control_ioctl(cx, &ctl, request, arg);
+        }
+        if let Some(pcm) = pcm {
+            let nonblock = file.borrow().nonblocking();
+            return super::audio::pcm_ioctl(cx, &pcm, nonblock, request, arg);
+        }
+        if let Some(timer) = timer {
+            return super::audio::timer_ioctl(cx, &timer, request, arg);
+        }
+    }
     if matches!(file.borrow().kind, FileKind::FuseDev(_)) {
         return super::fuse::dev_ioctl(cx, &file, request, arg);
     }
@@ -2998,10 +3049,17 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
         _ => {}
     }
     let host_fd = match &file.borrow().kind {
-        FileKind::Host(fd) => *fd,
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => k.host_raw_fd().unwrap(),
         FileKind::Pipe(end) if request == FIONREAD => {
-            let n = end.pipe.borrow().bytes().len() as i32;
-            return put(cx, arg, n.to_le_bytes()).map(|()| 0);
+            let p = end.pipe.borrow();
+            let mut n = p.bytes().len();
+            for fd in p.external_source_raw_fds() {
+                let mut b = [0u8; 4];
+                if appine_hal::ioctl(fd, FIONREAD as u64, &mut b).is_ok() {
+                    n = n.saturating_add(i32::from_le_bytes(b).max(0) as usize);
+                }
+            }
+            return put(cx, arg, (n as i32).to_le_bytes()).map(|()| 0);
         }
         FileKind::Inotify(i) if request == FIONREAD => {
             let n = i.borrow().pending() as i32;
@@ -3209,6 +3267,12 @@ enum IoPath {
     Fuse(super::fuse::Io),
     /// `/dev/fuse`: a daemon reading requests and writing replies.
     FuseDev,
+    /// Virtual ALSA control device (`/dev/snd/controlC0`): reads queued `snd_ctl_event` records.
+    AlsaControl(Rc<super::AlsaControlFile>),
+    /// Virtual ALSA playback PCM (`/dev/snd/pcmC0D0p`): writes interleaved PCM frames.
+    AlsaPcm(Rc<super::AlsaPcmFile>),
+    /// Virtual ALSA global system timer (`/dev/snd/timer`): reads timer ticks.
+    AlsaTimer(Rc<super::AlsaTimerFile>),
     /// Everything else (files in the store, devices, other synthetic files, and files with no
     /// read or write operation): never waits for data. Regular files are read and written with
     /// the BKL released ([`unlocked_io`]), except `O_APPEND` writes; the rest is done directly
@@ -3317,16 +3381,14 @@ pub(super) fn append_offset(
     append: bool,
 ) -> Result<Option<u64>, Errno> {
     let f = file.borrow();
-    match &f.kind {
-        FileKind::Host(fd)
-            if offset.is_some()
-                && host_regular(*fd)
-                && (append || f.flags & oflags::O_APPEND != 0) =>
-        {
-            Ok(Some(appine_hal::fstat(*fd).map_err(Errno)?.st_size as u64))
-        }
-        _ => Ok(offset),
+    if let Some(fd) = f.kind.host_raw_fd()
+        && offset.is_some()
+        && host_regular(fd)
+        && (append || f.flags & oflags::O_APPEND != 0)
+    {
+        return Ok(Some(appine_hal::fstat(fd).map_err(Errno)?.st_size as u64));
     }
+    Ok(offset)
 }
 
 fn regular_append_offset(
@@ -3547,6 +3609,7 @@ fn splice_kind(kind: &FileKind) -> bool {
             | FileKind::Socket(_)
             | FileKind::Pty(_)
             | FileKind::Host(_)
+            | FileKind::HostOwned(_)
             | FileKind::Fuse(_)
             | FileKind::FuseSnapshot(_)
             | FileKind::FuseDev(_)
@@ -3862,30 +3925,62 @@ fn pipe_of(file: &FileRef) -> Option<(Rc<RefCell<Pipe>>, bool)> {
     }
 }
 
+/// Waits until `pipe` has buffered bytes ready to read (pulling up to `pull_limit` from any
+/// attached host external sources when empty) or reaches EOF (`Ok(false)`). When `wait_splice` is
+/// true, also waits for any active pipe-out splice to finish before checking readiness.
+fn pipe_wait_readable(
+    cx: &mut Cx<'_>,
+    pipe: &Rc<RefCell<Pipe>>,
+    nonblock: bool,
+    pull_limit: usize,
+    wait_splice: bool,
+) -> Result<bool, Errno> {
+    loop {
+        if wait_splice && wait_splice_done(cx, pipe)? {
+            continue;
+        }
+        let ext_wait = {
+            let mut p = pipe.borrow_mut();
+            if !p.bytes().is_empty() {
+                return Ok(true);
+            }
+            if p.has_external_sources() && p.pull_external(pull_limit) > 0 {
+                return Ok(true);
+            }
+            if p.writers == 0 && !p.has_external_sources() {
+                return Ok(false);
+            }
+            if nonblock {
+                return Err(Errno::EAGAIN);
+            }
+            if cx.interrupted() {
+                return Err(Errno::ERESTARTSYS);
+            }
+            if p.has_external_sources() {
+                let (pfds, ready_now) = p.external_wait_fds();
+                if ready_now {
+                    continue;
+                }
+                Some(pfds)
+            } else {
+                None
+            }
+        };
+        if let Some(mut pfds) = ext_wait {
+            cx.wait_objects(None, &mut pfds, wake::FILE, &[crate::pipe::object(pipe)])?;
+        } else {
+            cx.wait_object(crate::pipe::object(pipe))?;
+        }
+    }
+}
+
 /// Waits for data in the pipe: returns false when all write ends are closed (EOF).
 fn pipe_wait_data(
     cx: &mut Cx<'_>,
     pipe: &Rc<RefCell<Pipe>>,
     nonblock: bool,
 ) -> Result<bool, Errno> {
-    loop {
-        {
-            let p = pipe.borrow();
-            if !p.bytes().is_empty() {
-                return Ok(true);
-            }
-            if p.writers == 0 {
-                return Ok(false);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
-    }
+    pipe_wait_readable(cx, pipe, nonblock, IO_CHUNK, false)
 }
 
 /// Waits while another task splices data out of the pipe ([`Pipe::splicing`]), whatever
@@ -4914,9 +5009,13 @@ fn copy_regular(
         }
     }
     match r.map_err(Errno) {
-        // The host does not support this pair of files: the caller reads and writes block by
-        // block
-        Err(Errno::EINVAL | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EXDEV) => None,
+        // The host does not support this pair of files, or host sendfile rejected a high
+        // source offset against the destination filesystem's s_maxbytes (e.g. a sparse host
+        // memfd copied into an ext4/f2fs store file): the caller reads and writes block by
+        // block.
+        Err(
+            Errno::EINVAL | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::EXDEV | Errno::EOVERFLOW,
+        ) => None,
         Err(e) => Some(Err(e)),
         Ok(n) => {
             if n > 0 {
@@ -5059,7 +5158,7 @@ fn read_file_inner(
                 dev: Device::Zero | Device::Full | Device::Random | Device::Loop,
                 ..
             }
-    ) || matches!(file.borrow().kind, FileKind::Host(fd) if host_regular(fd));
+    ) || file.borrow().kind.host_raw_fd().is_some_and(host_regular);
     let step = io_chunk(&file.borrow());
     let mut chunk = IoScratch::take((len - done).min(step));
     while done < len {
@@ -5796,10 +5895,16 @@ fn read_bytes_inner(
                 .unlocked(|| appine_hal::pread(fd, buf, off))
                 .map_err(Errno),
             None => {
-                if !host_regular(fd) {
-                    wait_host(cx, fd, POLLIN, nonblock)?;
+                if host_regular(fd) {
+                    return cx.unlocked(|| appine_hal::read(fd, buf)).map_err(Errno);
                 }
-                cx.unlocked(|| appine_hal::read(fd, buf)).map_err(Errno)
+                loop {
+                    wait_host(cx, fd, POLLIN, nonblock)?;
+                    match cx.unlocked(|| appine_hal::read(fd, buf)) {
+                        Err(e) if e == Errno::EAGAIN.0 && !nonblock => continue,
+                        r => return r.map_err(Errno),
+                    }
+                }
             }
         },
         IoPath::Pipe(pipe) => {
@@ -5842,6 +5947,9 @@ fn read_bytes_inner(
             buf[..message.len()].copy_from_slice(&message);
             Ok(message.len())
         }
+        IoPath::AlsaControl(ctl) => super::audio::control_read(cx, &ctl, nonblock, buf),
+        IoPath::AlsaPcm(_) => Err(Errno::EINVAL),
+        IoPath::AlsaTimer(timer) => super::audio::timer_read(cx, &timer, nonblock, buf),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;
             let pos = offset.unwrap_or(file.borrow().pos);
@@ -5940,26 +6048,8 @@ fn pipe_read_user(
     if total == 0 {
         return Ok(0);
     }
-    loop {
-        if wait_splice_done(cx, pipe)? {
-            continue;
-        }
-        {
-            let p = pipe.borrow();
-            if !p.bytes().is_empty() {
-                break;
-            }
-            if p.writers == 0 {
-                return Ok(0);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
+    if !pipe_wait_readable(cx, pipe, nonblock, total, true)? {
+        return Ok(0);
     }
     let done = copy_pipe_to_user(cx, pipe, vecs, total);
     if done == 0 {
@@ -6017,29 +6107,16 @@ fn pipe_read(
     nonblock: bool,
     buf: &mut [u8],
 ) -> Result<usize, Errno> {
-    loop {
-        if !buf.is_empty() && wait_splice_done(cx, pipe)? {
-            continue;
-        }
-        {
-            let mut p = pipe.borrow_mut();
-            if !p.bytes().is_empty() || buf.is_empty() {
-                let n = p.copy_out(buf);
-                pipe_consume(cx, &mut p, n, false);
-                return Ok(n);
-            }
-            if p.writers == 0 {
-                return Ok(0);
-            }
-        }
-        if nonblock {
-            return Err(Errno::EAGAIN);
-        }
-        if cx.interrupted() {
-            return Err(Errno::ERESTARTSYS);
-        }
-        cx.wait_object(crate::pipe::object(pipe))?;
+    if buf.is_empty() {
+        return Ok(0);
     }
+    if !pipe_wait_readable(cx, pipe, nonblock, buf.len(), true)? {
+        return Ok(0);
+    }
+    let mut p = pipe.borrow_mut();
+    let n = p.copy_out(buf);
+    pipe_consume(cx, &mut p, n, false);
+    Ok(n)
 }
 
 /// Read of `/dev/kmsg` (`devkmsg_read`): reads one record at a time
@@ -6318,6 +6395,8 @@ fn write_bytes_with_flags(
             let vfs = cx.vfs()?;
             crate::vfs::fuse::dev_write(cx, &vfs, file, data)
         }
+        IoPath::AlsaControl(_) | IoPath::AlsaTimer(_) => Err(Errno::EINVAL),
+        IoPath::AlsaPcm(pcm) => super::audio::pcm_write_slice(cx, &pcm, nonblock, data),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;
             let pos = offset.unwrap_or(file.borrow().pos);
@@ -6450,7 +6529,7 @@ fn write_proc(
         }
     }
     // The cgroup memory limit changed: wake the timer thread to measure once right away
-    if let PseudoNode::Cgroup(_, b"memory.max", _) = node {
+    if let PseudoNode::Cgroup(_, b"memory.max" | b"memory.high", _) = node {
         cx.k().oom.recheck();
         crate::kernel::signal_later(&cx.shared.timers);
     }
@@ -6504,6 +6583,7 @@ fn write_host(
                     break;
                 }
             }
+            Err(e) if e == Errno::EAGAIN.0 && !nonblock => continue,
             Err(e) => {
                 let e = map_err(cx, e);
                 return if done > 0 { Ok(done) } else { Err(e) };
@@ -6850,12 +6930,12 @@ pub(super) fn seekable(f: &OpenFile) -> bool {
         io_path(f),
         IoPath::Local | IoPath::Pagemap(_) | IoPath::Mem(_) | IoPath::Loop(_)
     ) || matches!(&f.kind, FileKind::Fuse(h) if super::fuse::seekable(h))
-        || matches!(&f.kind, FileKind::Host(fd) if host_regular(*fd))
+        || f.kind.host_raw_fd().is_some_and(host_regular)
 }
 
 fn io_path(f: &OpenFile) -> IoPath {
     match &f.kind {
-        FileKind::Host(fd) => IoPath::Host(*fd),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => IoPath::Host(k.host_raw_fd().unwrap()),
         FileKind::Pipe(end) => IoPath::Pipe(end.pipe.clone()),
         FileKind::Pty(end) => IoPath::Pty(end.tty.clone(), (end.master, end.born)),
         FileKind::Socket(s) => IoPath::Socket(s.clone()),
@@ -6882,6 +6962,9 @@ fn io_path(f: &OpenFile) -> IoPath {
         } => IoPath::ProcKmsg(log.clone()),
         FileKind::Fuse(h) => IoPath::Fuse(super::fuse::Io::of(h)),
         FileKind::FuseDev(_) => IoPath::FuseDev,
+        FileKind::AlsaControl { file, .. } => IoPath::AlsaControl(file.clone()),
+        FileKind::AlsaPcm { file, .. } => IoPath::AlsaPcm(file.clone()),
+        FileKind::AlsaTimer { file, .. } => IoPath::AlsaTimer(file.clone()),
         _ => IoPath::Local,
     }
 }
@@ -7099,6 +7182,7 @@ fn make_private_checked(
         cx.k().unsharing.insert(ino);
         let copied = cx.unlocked(|| crate::vfs::store::copy_object(&job.from, &job.to, job.len));
         cx.k().unsharing.remove(&ino);
+        crate::syscall::tl_sweep::note_inode_released(ino);
         request_wake_locks();
         if let Err(e) = copied.and_then(|()| check(cx)) {
             vfs.store().abandon_unshare(job);
@@ -7639,7 +7723,10 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         ..
     } = &mut *f;
     let base = match kind {
-        FileKind::Host(fd) => return appine_hal::lseek(*fd, offset, whence as i32).map_err(Errno),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => {
+            return appine_hal::lseek(k.host_raw_fd().unwrap(), offset, whence as i32)
+                .map_err(Errno);
+        }
         FileKind::Path(_) => return Err(Errno::EBADF),
         FileKind::Pipe(_)
         | FileKind::Pty(_)
@@ -7689,7 +7776,11 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
             block: Some(open), ..
         } => return super::loopdev::seek(&open.dev, pos, offset, whence),
         // As with Linux's /dev/null and the like, seek always succeeds and stays at 0
-        FileKind::Render { .. } | FileKind::GpuFence(_) => return Err(Errno::ESPIPE),
+        FileKind::Render { .. }
+        | FileKind::GpuFence(_)
+        | FileKind::AlsaControl { .. }
+        | FileKind::AlsaPcm { .. }
+        | FileKind::AlsaTimer { .. } => return Err(Errno::ESPIPE),
         FileKind::Device { .. } => return Ok(0),
         FileKind::Directory { entries, node, .. } => {
             // Where SEEK_END and SEEK_DATA/SEEK_HOLE count from: store directories stand in for
@@ -7942,7 +8033,7 @@ pub(super) fn fsync(cx: &mut Cx<'_>, fd: i32, data_only: bool) -> SysResult {
                 node: Node::Store(_, ino),
                 ..
             } if cx.vfs().is_ok_and(|vfs| vfs.store().is_ephemeral(*ino)) => return Ok(0),
-            FileKind::Host(_) => return Ok(0),
+            FileKind::Host(_) | FileKind::HostOwned(_) => return Ok(0),
             _ => None,
         }
     };
@@ -7970,6 +8061,7 @@ pub(super) fn has_fsync(f: &OpenFile) -> bool {
         FileKind::Regular { .. }
             | FileKind::Directory { .. }
             | FileKind::Host(_)
+            | FileKind::HostOwned(_)
             | FileKind::Fuse(_)
             | FileKind::Device { block: Some(_), .. }
     )
@@ -8501,7 +8593,7 @@ fn statfs_of(cx: &mut Cx<'_>, node: &Node) -> Result<[u8; 120], Errno> {
     // tmpfs reports by pages and inodes (Linux's shmem_statfs): an unlimited item is all 0s;
     // usage is counted afresh
     if let Some(dev) = vfs.tmpfs_dev(node) {
-        evict_unlinked_tmpfs(cx.kr(), &vfs);
+        evict_unlinked_tmpfs_refresh(cx.k(), &vfs);
         let (p, pages, inodes) = vfs.tmpfs_usage(dev, true)?;
         let free = p.blocks.saturating_sub(pages);
         let s = appine_hal::FsStats {
@@ -8720,7 +8812,7 @@ fn file_stat_attrs(
         encode_stat(&st, dev)
     };
     match &f.kind {
-        FileKind::Host(fd) => host_stat(*fd),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => host_stat(k.host_raw_fd().unwrap()),
         FileKind::Pipe(end) if end.pipe.borrow().fifo.is_some() => {
             let node = f.node().ok_or(Errno::EBADF)?;
             node_stat(cx, &node, extra).map(|(st, _)| st)
@@ -11089,7 +11181,8 @@ fn truncate_regular(
     tmpfs: Option<TmpfsFile>,
 ) -> Result<(), Errno> {
     truncating(cx, host, len);
-    match host.set_len(len).map_err(host_errno) {
+    match crate::display::with_shm_shrink_lock(host, len, || host.set_len(len)).map_err(host_errno)
+    {
         Ok(()) => vfs.clear_memfd_size(ino),
         Err(Errno::EFBIG) if len <= i64::MAX as u64 && cx.kr().seals.contains_key(&ino) => {
             vfs.set_memfd_size(ino, len);
@@ -12105,7 +12198,7 @@ fn tmpfs_removed(cx: &Cx<'_>, vfs: &Vfs, victim: Option<TmpfsVictim>) {
     if let Some(v) = victim {
         if let Some(object) = v.object {
             if file_in_use(cx.kr(), vfs, v.ino) {
-                vfs.tmpfs_unlinked(v.dev, v.ino, v.pages, object);
+                vfs.tmpfs_unlinked_live(v.dev, v.ino, v.pages, object);
                 return;
             }
             vfs.tmpfs_forget_pages(v.ino, 0, u64::MAX);
@@ -12125,68 +12218,178 @@ fn tmpfs_open_inode(vfs: &Vfs, file: &OpenFile) -> Option<Ino> {
     }
 }
 
-/// Collects all store regular-file inodes currently held open (fd tables, AF_UNIX inflight, loop
-/// backing), mapped, or running as an executable. Returns `None` if a task resource is borrowed.
-fn live_store_inodes(
-    k: &crate::kernel::Kernel,
-    vfs: &Vfs,
-) -> Option<std::collections::HashSet<Ino>> {
-    let mut live = std::collections::HashSet::new();
-    let record = |live: &mut std::collections::HashSet<Ino>, file: &FileRef| -> Option<()> {
+/// Candidate set for [`dead_store_inodes`]: stores sorted unique inodes in a contiguous `Vec`
+/// with a `[min_ino, max_ino]` range guard so `Mm::visit_mapped_inos` rejects persistent `.so`
+/// VMAs in two integer comparisons without ever hashing.
+struct CandidateInos {
+    inos: Vec<Ino>,
+    min_ino: Ino,
+    max_ino: Ino,
+}
+
+impl CandidateInos {
+    fn from_slices(slices: &[&[Ino]]) -> Self {
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        let mut inos = Vec::with_capacity(total);
+        for s in slices {
+            inos.extend_from_slice(s);
+        }
+        inos.sort_unstable();
+        inos.dedup();
+        let (min_ino, max_ino) = match (inos.first(), inos.last()) {
+            (Some(&lo), Some(&hi)) => (lo, hi),
+            _ => (u64::MAX, 0),
+        };
+        Self {
+            inos,
+            min_ino,
+            max_ino,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inos.is_empty()
+    }
+
+    #[inline]
+    fn index_of(&self, ino: Ino) -> Option<usize> {
+        if ino < self.min_ino || ino > self.max_ino {
+            return None;
+        }
+        if self.inos.len() <= 16 {
+            self.inos.iter().position(|&x| x == ino)
+        } else {
+            self.inos.binary_search(&ino).ok()
+        }
+    }
+
+    #[inline]
+    fn contains(&self, ino: Ino) -> bool {
+        self.index_of(ino).is_some()
+    }
+
+    /// Marks `ino` as live (removing it from the remaining-dead set) and returns whether no
+    /// candidates remain (signaling callers to stop scanning immediately).
+    #[inline]
+    fn mark_live(&mut self, ino: Ino) -> bool {
+        if let Some(i) = self.index_of(ino) {
+            self.inos.remove(i);
+            if self.inos.is_empty() {
+                self.min_ino = u64::MAX;
+                self.max_ino = 0;
+                return true;
+            }
+            if i == 0 {
+                self.min_ino = self.inos[0];
+            }
+            if i == self.inos.len() {
+                self.max_ino = *self.inos.last().unwrap();
+            }
+        }
+        false
+    }
+}
+
+/// Removes every still-live store regular-file inode (open in fd tables, AF_UNIX inflight, loop
+/// backing, mapped in any `Mm`, or running as an executable) from `remaining`, stopping early as
+/// soon as `remaining` becomes empty. Returns `false` if a task resource is currently borrowed.
+fn dead_store_inodes(k: &crate::kernel::Kernel, vfs: &Vfs, remaining: &mut CandidateInos) -> bool {
+    if remaining.is_empty() {
+        return true;
+    }
+    let check_file = |remaining: &mut CandidateInos, file: &FileRef| -> Option<bool> {
         let f = file.try_borrow().ok()?;
-        if let Some(ino) = tmpfs_open_inode(vfs, &f) {
-            live.insert(ino);
+        if let Some(ino) = tmpfs_open_inode(vfs, &f)
+            && remaining.mark_live(ino)
+        {
+            return Some(true);
         }
-        Some(())
+        Some(false)
     };
-    let mut seen_mm = std::collections::HashSet::new();
-    let mut seen_fds = std::collections::HashSet::new();
+    let mut seen_mm: Vec<usize> = Vec::new();
+    let mut seen_fds: Vec<usize> = Vec::new();
     for task in k.tasks.values() {
-        let res = task.res.try_borrow().ok()?;
-        if seen_mm.insert(Rc::as_ptr(&res.mm) as usize) {
-            let mm = res.mm.try_borrow().ok()?;
-            mm.mapped_inos(&mut live);
-        }
-        if seen_fds.insert(Rc::as_ptr(&res.fds) as usize) {
-            let fds = res.fds.try_borrow().ok()?;
+        let Ok(res) = task.res.try_borrow() else {
+            return false;
+        };
+        let fds_ptr = Rc::as_ptr(&res.fds) as usize;
+        if !seen_fds.contains(&fds_ptr) {
+            seen_fds.push(fds_ptr);
+            let Ok(fds) = res.fds.try_borrow() else {
+                return false;
+            };
             for file in fds.files() {
-                record(&mut live, file)?;
+                let Some(done) = check_file(remaining, file) else {
+                    return false;
+                };
+                if done {
+                    return true;
+                }
+            }
+        }
+        let mm_ptr = Rc::as_ptr(&res.mm) as usize;
+        if !seen_mm.contains(&mm_ptr) {
+            seen_mm.push(mm_ptr);
+            let Ok(mm) = res.mm.try_borrow() else {
+                return false;
+            };
+            if mm.visit_mapped_inos(remaining.min_ino, remaining.max_ino, |ino| {
+                remaining.mark_live(ino)
+            }) {
+                return true;
             }
         }
     }
-    for file in crate::unix::try_inflight_files(k)?
-        .into_iter()
-        .chain(k.loops.try_backing_files()?)
-    {
-        record(&mut live, &file)?;
+    let Some(inflight) = crate::unix::try_inflight_files(k) else {
+        return false;
+    };
+    let Some(loops) = k.loops.try_backing_files() else {
+        return false;
+    };
+    for file in inflight.into_iter().chain(loops) {
+        let Some(done) = check_file(remaining, &file) else {
+            return false;
+        };
+        if done {
+            return true;
+        }
     }
     for group in k.groups.values() {
-        let g = group.try_borrow().ok()?;
+        let Ok(g) = group.try_borrow() else {
+            return false;
+        };
         if !g.threads.is_empty()
             && let Some(exe) = &g.exe
             && let Some((_, ino)) = exe.node
+            && remaining.mark_live(ino)
         {
-            live.insert(ino);
+            return true;
         }
     }
-    Some(live)
+    true
 }
 
-/// Releases candidates with no remaining file, mapping, executable, unshare or inotify reference.
-fn release_unused_inodes(
+/// Releases candidates confirmed dead with no remaining unshare or inotify reference. Returns
+/// `false` if `k.inotify` was borrowed and the caller should schedule a retry.
+fn release_dead_inodes(
     k: &Kernel,
-    live: &std::collections::HashSet<Ino>,
+    dead: &CandidateInos,
     candidates: Vec<Ino>,
-    release: impl Fn(Ino) -> Result<(), Errno>,
-) {
+    mut release: impl FnMut(Ino) -> Result<(), Errno>,
+) -> bool {
+    if candidates.is_empty() || dead.is_empty() {
+        return true;
+    }
     let Ok(inotify) = k.inotify.try_borrow() else {
-        return;
+        return false;
     };
     for ino in candidates {
-        if !live.contains(&ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
+        if dead.contains(ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
             let _ = release(ino);
         }
     }
+    true
 }
 
 /// Sweeps deleted held files awaiting release when any exist.
@@ -12195,8 +12398,10 @@ fn release_deleted_shared(k: &crate::kernel::Kernel, vfs: &Vfs) {
     if !store.has_pending_release() {
         return;
     }
-    if let Some(live) = live_store_inodes(k, vfs) {
-        release_unused_inodes(k, &live, store.pending_releases(), |ino| store.release(ino));
+    let candidates = store.pending_releases();
+    let mut dead = CandidateInos::from_slices(&[&candidates]);
+    if dead_store_inodes(k, vfs, &mut dead) {
+        let _ = release_dead_inodes(k, &dead, candidates, |ino| store.release(ino));
     }
 }
 
@@ -12230,41 +12435,207 @@ fn file_in_use(k: &crate::kernel::Kernel, vfs: &Vfs, ino: Ino) -> bool {
 }
 
 /// Releases tmpfs page and inode charges for unlinked regular files, shared-object holds for
-/// deleted held files, and unlinked linkable `O_TMPFILE` objects whose last descriptor, mapping
-/// or executable reference has gone away.
-pub(crate) fn evict_unlinked_tmpfs(k: &crate::kernel::Kernel, vfs: &Vfs) {
-    let has_tmpfs = vfs.has_unlinked_tmpfs();
+/// deleted held files, closed unlinked ephemeral inodes (such as `memfd`s, along with their
+/// `Kernel::seals` entries), and unlinked linkable `O_TMPFILE` objects whose last descriptor,
+/// mapping or executable reference has gone away.
+pub(crate) fn evict_unlinked_tmpfs(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+) {
+    evict_unlinked_tmpfs_inner(
+        k,
+        vfs,
+        check_ephemeral,
+        crate::syscall::tl_sweep::ReleasedInos::Any,
+        false,
+    );
+}
+
+/// Like [`evict_unlinked_tmpfs`], narrowed to specific released inodes from `post_syscall_sweeps`
+/// when no full inode sweep is pending.
+pub(crate) fn evict_unlinked_tmpfs_for_released(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+    released_inos: crate::syscall::tl_sweep::ReleasedInos,
+) {
+    evict_unlinked_tmpfs_inner(k, vfs, check_ephemeral, released_inos, false);
+}
+
+/// Like [`evict_unlinked_tmpfs`], and also refreshes host block charges for still-live unlinked
+/// tmpfs files (`statfs` and tmpfs remount).
+pub(crate) fn evict_unlinked_tmpfs_refresh(k: &mut crate::kernel::Kernel, vfs: &Vfs) {
+    evict_unlinked_tmpfs_inner(
+        k,
+        vfs,
+        false,
+        crate::syscall::tl_sweep::ReleasedInos::Any,
+        true,
+    );
+}
+
+fn evict_unlinked_tmpfs_inner(
+    k: &mut crate::kernel::Kernel,
+    vfs: &Vfs,
+    check_ephemeral: bool,
+    released_inos: crate::syscall::tl_sweep::ReleasedInos,
+    refresh_live_tmpfs: bool,
+) {
+    use crate::syscall::tl_sweep::ReleasedInos;
     let store = vfs.store();
-    let has_shared = store.has_pending_release();
-    let has_tmpfiles = store.has_linkable_tmpfiles();
-    // An open record also pins descriptions held by a syscall after a concurrent close.
-    // Scan mappings and executables only after the last such description is gone.
-    let closed_memfds = vfs.closed_memfd_sizes(|ino| {
-        k.inotify
-            .try_borrow()
-            .is_ok_and(|registry| !registry.has_open(*ino))
-    });
-    if !has_tmpfs && !has_shared && !has_tmpfiles && closed_memfds.is_empty() {
+    let vfs_dirty = vfs.take_inode_sweep();
+    let store_dirty = store.take_inode_sweep();
+    let full_scan = vfs_dirty
+        || store_dirty
+        || refresh_live_tmpfs
+        || matches!(released_inos, ReleasedInos::Any);
+
+    let (tmpfs_candidates, shared_candidates, tmpfile_candidates, closed_memfds) = if full_scan {
+        let tmpfs = vfs.unlinked_tmpfs_inos();
+        let shared = if store.has_pending_release() {
+            store.pending_releases()
+        } else {
+            Vec::new()
+        };
+        let tmpfiles = if store.has_linkable_tmpfiles() {
+            store.linkable_tmpfiles()
+        } else {
+            Vec::new()
+        };
+        // An open record also pins descriptions held by a syscall after a concurrent close.
+        // Scan mappings and executables only after the last such description is gone.
+        let memfds = vfs.closed_memfd_sizes(|ino| {
+            k.inotify
+                .try_borrow()
+                .is_ok_and(|registry| !registry.has_open(*ino))
+        });
+        (tmpfs, shared, tmpfiles, memfds)
+    } else if let ReleasedInos::Some { inos, len } = released_inos {
+        let mut tmpfs = Vec::new();
+        let mut shared = Vec::new();
+        let mut tmpfiles = Vec::new();
+        let mut memfds = Vec::new();
+        let inotify = k.inotify.try_borrow().ok();
+        for &ino in &inos[..len] {
+            if vfs.has_unlinked_tmpfs_ino(ino) {
+                tmpfs.push(ino);
+            }
+            if store.has_pending_release_ino(ino) {
+                shared.push(ino);
+            }
+            if store.is_linkable_tmpfile(ino) {
+                tmpfiles.push(ino);
+            }
+            if vfs.has_memfd_size(ino)
+                && inotify
+                    .as_ref()
+                    .is_some_and(|registry| !registry.has_open(ino))
+            {
+                memfds.push(ino);
+            }
+        }
+        (tmpfs, shared, tmpfiles, memfds)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
+    let mut ephemeral_candidates: Vec<Ino> = if check_ephemeral {
+        let mut c: Vec<Ino> = k
+            .inotify
+            .try_borrow_mut()
+            .map(|mut r| r.take_closed_ephemeral())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&ino| store.attrs(ino).is_ok_and(|st| st.nlink == 0))
+            .collect();
+        c.extend(store.mapped_ephemeral_releases());
+        if c.len() > 1 {
+            c.sort_unstable();
+            c.dedup();
+        }
+        c
+    } else {
+        Vec::new()
+    };
+    if tmpfs_candidates.is_empty()
+        && shared_candidates.is_empty()
+        && tmpfile_candidates.is_empty()
+        && closed_memfds.is_empty()
+        && ephemeral_candidates.is_empty()
+    {
         return;
     }
-    let Some(live) = live_store_inodes(k, vfs) else {
-        return;
+    let defer_all = |candidates: Vec<Ino>| {
+        if !candidates.is_empty() {
+            for ino in candidates {
+                store.defer_ephemeral_release(ino);
+            }
+            crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
+        }
     };
+    let mut dead = CandidateInos::from_slices(&[
+        &tmpfs_candidates,
+        &shared_candidates,
+        &tmpfile_candidates,
+        &closed_memfds,
+        &ephemeral_candidates,
+    ]);
+    if !dead_store_inodes(k, vfs, &mut dead) {
+        defer_all(ephemeral_candidates);
+        vfs.mark_inode_sweep();
+        store.mark_inode_sweep();
+        return;
+    }
     for ino in closed_memfds {
-        if !live.contains(&ino) {
+        if dead.contains(ino) {
             vfs.clear_memfd_size(ino);
         }
     }
-    if has_tmpfs {
-        vfs.evict_tmpfs(&live);
+    let mut released_ephemeral = Vec::new();
+    let mut retry_sweep = false;
+    if !ephemeral_candidates.is_empty() {
+        if let Ok(inotify) = k.inotify.try_borrow() {
+            for ino in ephemeral_candidates.drain(..) {
+                if dead.contains(ino) && !k.unsharing.contains(&ino) && !inotify.has_open(ino) {
+                    if store.release(ino).is_ok() {
+                        released_ephemeral.push(ino);
+                    }
+                } else {
+                    store.defer_ephemeral_release(ino);
+                }
+            }
+        } else {
+            defer_all(ephemeral_candidates);
+            retry_sweep = true;
+        }
     }
-    if has_shared {
-        release_unused_inodes(k, &live, store.pending_releases(), |ino| store.release(ino));
+    if !tmpfs_candidates.is_empty() && (refresh_live_tmpfs || !dead.is_empty()) {
+        vfs.evict_tmpfs(|ino| dead.contains(ino), refresh_live_tmpfs);
     }
-    if has_tmpfiles {
-        release_unused_inodes(k, &live, store.linkable_tmpfiles(), |ino| {
+    if !shared_candidates.is_empty()
+        && !release_dead_inodes(k, &dead, shared_candidates, |ino| {
+            let res = store.release(ino);
+            if res.is_ok() && store.is_ephemeral(ino) {
+                released_ephemeral.push(ino);
+            }
+            res
+        })
+    {
+        retry_sweep = true;
+    }
+    if !tmpfile_candidates.is_empty()
+        && !release_dead_inodes(k, &dead, tmpfile_candidates, |ino| {
             store.release_tmpfile(ino)
-        });
+        })
+    {
+        retry_sweep = true;
+    }
+    if retry_sweep {
+        vfs.mark_inode_sweep();
+        store.mark_inode_sweep();
+    }
+    for ino in released_ephemeral {
+        k.seals.remove(&ino);
     }
 }
 
@@ -12966,8 +13337,12 @@ pub(super) mod tests {
             assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), 12);
             put(cx, offset, (end - 3).to_le_bytes()).unwrap();
             assert_eq!(copy_file_range(cx, fd, offset, dst, 0, 8, 0), Ok(3));
-            assert_eq!(pread(cx, dst, buf, 11, 0), Ok(11));
-            assert_eq!(&get::<11>(cx, buf).unwrap(), b"data\0\0\0\0\0\0\0");
+            assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), end);
+            put(cx, offset, (end - 3).to_le_bytes()).unwrap();
+            assert_eq!(sendfile(cx, dst, fd, offset, 8), Ok(3));
+            assert_eq!(i64::from_le_bytes(get(cx, offset).unwrap()), end);
+            assert_eq!(pread(cx, dst, buf, 14, 0), Ok(14));
+            assert_eq!(&get::<14>(cx, buf).unwrap(), b"data\0\0\0\0\0\0\0\0\0\0");
 
             // Check the complete iovec length before returning any of the first iovec.
             put(cx, offset, buf.to_le_bytes()).unwrap();
@@ -13262,10 +13637,10 @@ pub(super) mod tests {
                 (physical < i64::MAX as u64).then_some(i64::MAX as u64)
             );
             close(cx, mem).unwrap();
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert_eq!(vfs.memfd_size(ino), before);
             drop(held);
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert_eq!(vfs.memfd_size(ino), None);
         });
     }
@@ -14946,6 +15321,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn memfd_reclaims_ephemeral_inode_and_seals_after_close_and_munmap() {
+        use crate::syscall::{mem, tl_sweep};
+        use appine_engine::{PAGE_SIZE, prot};
+        with_guest(0, |cx, addr, _| {
+            let vfs = cx.vfs().unwrap();
+            let store = vfs.store();
+            write_cstr(cx, addr, b"ipc");
+
+            // 1. Immediate close reclaims the ephemeral inode and removes its seals entry.
+            let fd1 = memfd_create(cx, addr, 2).unwrap() as i32; // MFD_ALLOW_SEALING
+            let ino1 = cx.fds().get(fd1).unwrap().borrow().data_ino().unwrap();
+            assert!(crate::vfs::store::is_ephemeral_ino(ino1));
+            assert!(cx.kr().seals.contains_key(&ino1));
+            assert!(store.attrs(ino1).is_ok());
+
+            close(cx, fd1).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert_eq!(store.attrs(ino1), Err(Errno::ENOENT));
+            assert!(!cx.kr().seals.contains_key(&ino1));
+
+            // 2. Closing while mapped keeps the inode alive without setting store sweep_bits;
+            // unmapping notes EPHEMERAL_CLOSED and reclaims the inode and its seals.
+            let fd2 = memfd_create(cx, addr, 2).unwrap() as i32;
+            let ino2 = cx.fds().get(fd2).unwrap().borrow().data_ino().unwrap();
+            ftruncate(cx, fd2, PAGE_SIZE as i64).unwrap();
+            let mapped = mem::mmap(
+                cx,
+                0,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                crate::mm::flags::MAP_SHARED,
+                fd2,
+                0,
+            )
+            .unwrap();
+            close(cx, fd2).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert!(store.attrs(ino2).is_ok());
+            assert!(cx.kr().seals.contains_key(&ino2));
+            assert!(!store.has_sweep_work());
+            assert!(store.mapped_ephemeral_releases().contains(&ino2));
+
+            cx.mm_mut().munmap(mapped, PAGE_SIZE).unwrap();
+            assert!(tl_sweep::take(tl_sweep::EPHEMERAL_CLOSED));
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
+            assert_eq!(store.attrs(ino2), Err(Errno::ENOENT));
+            assert!(store.mapped_ephemeral_releases().is_empty());
+            assert!(!cx.kr().seals.contains_key(&ino2));
+        });
+    }
+
+    #[test]
     fn memfd_sysctl_uses_current_pid_namespace_and_writer_credentials() {
         use crate::cred::UserNs;
         use crate::pidns::PidNs;
@@ -15693,7 +16122,7 @@ pub(super) mod tests {
             drop(tf2);
             check_usage(2, 3);
             close(cx, tfd2).unwrap();
-            evict_unlinked_tmpfs(cx.kr(), &vfs);
+            evict_unlinked_tmpfs(cx.k(), &vfs, true);
             assert!(!vfs.store().is_linkable_tmpfile(tino2));
             check_usage(1, 2);
         });
@@ -15713,7 +16142,7 @@ pub(super) mod tests {
                 );
                 assert_eq!(link_fd(cx, addr, fd, b"/mnt/file", AT_EMPTY_PATH), expected);
                 close(cx, fd).unwrap();
-                evict_unlinked_tmpfs(cx.kr(), &vfs);
+                evict_unlinked_tmpfs(cx.k(), &vfs, true);
             }
         });
     }
@@ -16941,6 +17370,51 @@ pub(super) mod tests {
                 ]
             );
             close(cx, dfd).unwrap();
+        });
+    }
+
+    #[test]
+    fn memory_high_write_wakes_timers() {
+        with_guest(0, |cx, _, _| {
+            let cred = Rc::new(cx.cred());
+            let cg = cx
+                .k()
+                .cgroups
+                .mkdir(crate::cgroup::ROOT, b"mh", &cred, 0o755)
+                .unwrap();
+            let cg_file = |cx: &Cx<'_>, id, name| {
+                let generation = cx
+                    .kr()
+                    .cgroups
+                    .files(id)
+                    .find(|(n, _)| *n == name)
+                    .unwrap()
+                    .1;
+                OpenFile::new(
+                    FileKind::Proc {
+                        mnt: 0,
+                        node: PseudoNode::Cgroup(id, name, generation),
+                        data: Vec::new(),
+                        fresh: false,
+                        mm: None,
+                        ns: None,
+                        klog: None,
+                        event: None,
+                        opener: cred.clone(),
+                    },
+                    oflags::O_WRONLY,
+                )
+            };
+            let subtree = cg_file(cx, crate::cgroup::ROOT, b"cgroup.subtree_control");
+            write_proc(cx, &subtree, b"+memory", 7, None).unwrap();
+
+            let file = cg_file(cx, cg, b"memory.high");
+            cx.shared.timers.clear();
+            let n = write_proc(cx, &file, b"65536\n", 6, None).unwrap();
+            assert_eq!(n, 6);
+            // Release and reacquire the BKL so deferred `signal_later` wakes flush to `timers`.
+            cx.unlocked(|| {});
+            assert!(cx.shared.timers.is_signaled());
         });
     }
 }

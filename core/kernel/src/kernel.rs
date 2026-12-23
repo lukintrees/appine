@@ -228,6 +228,13 @@ pub(crate) struct Kernel {
     pub watched: BTreeMap<Tid, Option<ExitStatus>>,
     /// Root filesystem; without it the guest sees no filesystem at all.
     pub gpu: Option<Arc<dyn crate::gpu::Renderer>>,
+    /// Virtual ALSA audio card when the host supplied an audio backend.
+    pub audio: Option<Arc<crate::audio::AudioCard>>,
+    /// Host Wayland display backend when enabled.
+    pub display: Option<Arc<dyn crate::display::DisplayBackend>>,
+    /// Pinned listening AF_UNIX socket for `/run/appine/wayland-0` so [`crate::unix::Names`]'s
+    /// weak entry stays live until kernel teardown.
+    pub display_listener: Option<crate::syscall::SocketRef>,
     pub vfs: Option<Rc<crate::vfs::Vfs>>,
     /// The Machine is shutting down: the timer thread exits.
     pub shutting_down: bool,
@@ -338,6 +345,7 @@ pub(crate) struct Kernel {
     /// Groups in which address spaces of the same program share Tier 1 translations
     /// ([`crate::mm::CodeGroup`]).
     pub dbt_cache: Option<Arc<crate::dbt_cache::DbtDiskCache>>,
+    pub dbt_quiescent: crate::dbt_cache::QuiescentTracker,
     pub code_groups: crate::mm::CodeGroups,
     /// Load average ([`crate::loadavg`]).
     pub load: crate::loadavg::LoadAvg,
@@ -454,6 +462,9 @@ impl Kernel {
             tier,
             watched: BTreeMap::new(),
             gpu: None,
+            audio: None,
+            display: None,
+            display_listener: None,
             vfs: None,
             shutting_down: false,
             dbt_stats: None,
@@ -512,6 +523,7 @@ impl Kernel {
             pid_max: PID_MAX,
             oom: Default::default(),
             dbt_cache: None,
+            dbt_quiescent: crate::dbt_cache::QuiescentTracker::new(),
             code_groups: Default::default(),
             load: crate::loadavg::LoadAvg::new(Instant::now()),
             trace_exits: Vec::new(),
@@ -2429,6 +2441,7 @@ pub(crate) mod tests {
                 cred: Ucred::of(1, 0, 0),
                 from: Vec::new(),
                 outq: None,
+                time: None,
             });
             drop((a_file, b_file, to_b));
 

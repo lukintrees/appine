@@ -20,6 +20,27 @@ fn lock_pool() -> MutexGuard<'static, ()> {
     POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Re-runs `test_name` in an isolated subprocess when `APPINE_TEST_WRITTEN_CODE_CHILD` is unset,
+/// returning `true` in the parent after the child succeeds. Tests that assert on process-wide
+/// `written_code_bytes()` cannot rely on `lock_pool()` alone because unlocked sibling tests in the
+/// same binary write to their own `DbtSpace` caches concurrently.
+fn run_isolated_in_subprocess(test_name: &str) -> bool {
+    const ENV: &str = "APPINE_TEST_WRITTEN_CODE_CHILD";
+    if std::env::var_os(ENV).is_some() {
+        return false;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name])
+        .env(ENV, "1")
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "isolated subprocess for {test_name} failed"
+    );
+    true
+}
+
 fn keyed_dbt(key: u64) -> Option<Dbt> {
     Dbt::attach(&DbtSpace::new(key, DbtRegs::Default)?, 0)
 }
@@ -828,6 +849,64 @@ fn members_share_file_code_and_keep_jit_code_apart() {
     assert!(
         matches!(dbt.run(&mut g.cpu), Exit::Fault { addr, access: Access::Exec, .. } if addr == forged)
     );
+}
+
+#[test]
+fn unshare_demotes_conflicting_range_while_keeping_other_ranges_shared() {
+    use appine_engine::UnshareResult;
+
+    let Some(space) = DbtSpace::new(0, DbtRegs::Default) else {
+        return;
+    };
+    let page0 = DbtSource {
+        start: CODE,
+        len: PAGE_SIZE,
+        id: [1, 10, 0, 3, 4],
+    };
+    let page1_addr = CODE + PAGE_SIZE;
+    let page1 = DbtSource {
+        start: page1_addr,
+        len: PAGE_SIZE,
+        id: [1, 11, 0, 3, 4],
+    };
+    space.share(&[page0, page1]);
+    let tags = [space.new_tag().unwrap(), space.new_tag().unwrap()];
+    let mut g1 = Guest::new();
+    let mut g2 = Guest::new();
+    for g in [&mut g1, &mut g2] {
+        g.code(CODE, &[bl(CODE, page1_addr), SVC]);
+        g.code(page1_addr, &[movz_x0(11), RET]);
+    }
+    let mut d1 = Dbt::attach(&space, tags[0]).unwrap();
+    let mut d2 = Dbt::attach(&space, tags[1]).unwrap();
+
+    // Both members share page0 and page1, and page0 directly chains to page1.
+    assert_eq!(g1.run(&mut d1), 11);
+    assert_eq!(g1.run(&mut d1), 11);
+    assert_eq!(g2.run(&mut d2), 11);
+    assert_eq!(d2.stats().blocks, 0);
+
+    // Member 2 maps different code at page1; demote page1 while keeping page0 shared.
+    g2.code(page1_addr, &[movz_x0(22), RET]);
+    assert_eq!(space.unshare(&[page0]), UnshareResult::Ok);
+
+    let d1_blocks_before = d1.stats().blocks;
+    for round in 0..3 {
+        assert_eq!(g1.run(&mut d1), 11, "member 1 round {round}");
+        assert_eq!(g2.run(&mut d2), 22, "member 2 round {round}");
+    }
+    // Each member translated only its private page1 block; page0 stayed shared.
+    assert_eq!(d1.stats().blocks - d1_blocks_before, 1);
+    assert_eq!(d2.stats().blocks, 1);
+
+    // Demoting every remaining range (empty slice) isolates page0 too.
+    g1.code(CODE, &[movz_x0(33), SVC]);
+    g2.code(CODE, &[movz_x0(44), SVC]);
+    assert_eq!(space.unshare(&[]), UnshareResult::Ok);
+    for round in 0..2 {
+        assert_eq!(g1.run(&mut d1), 33, "empty unshare m1 round {round}");
+        assert_eq!(g2.run(&mut d2), 44, "empty unshare m2 round {round}");
+    }
 }
 
 #[test]
@@ -3315,13 +3394,14 @@ fn fast_loop_rejects_unsafe_patterns() {
         };
         let mut g = Guest::with_data();
 
-        // 1. Pointer opacity violation: storing an induction pointer's numeric value to memory.
+        // 1a. Pointer value stored to memory with `[x2]` (imm == 0): unshifted `[R_add, x2]` keeps
+        //     `x2` as a genuine guest VA, so this safely fast-loops without leaking a host address.
         let f1 = CODE + 0xa80;
         g.code(
             f1,
             &[
                 0xf940_004a,            // ldr x10, [x2]  (x2 is an induction pointer)
-                0xf900_0082,            // str x2, [x4]   (stores x2's address value!)
+                0xf900_0082,            // str x2, [x4]   (stores x2's guest address value!)
                 0x9100_2042,            // add x2, x2, #8
                 0x9100_2084,            // add x4, x4, #8
                 0xf100_0463,            // subs x3, x3, #1
@@ -3337,10 +3417,40 @@ fn fast_loop_rejects_unsafe_patterns() {
         }
         let before = dbt.stats().fast_loops;
         g.run_at(&mut dbt, f1);
+        assert!(
+            dbt.stats().fast_loops > before,
+            "zero-offset pointer store fast-loops safely via unshifted root ({regs:?})"
+        );
+        assert_eq!(g.data(0, 0x200), DATA + 0x100, "{regs:?}");
+        assert_eq!(g.data(0, 0x208), DATA + 0x108, "{regs:?}");
+
+        // 1b. Pointer opacity violation with non-zero offset `[x2, #8]` (cannot use unshifted
+        //     `[R_add, x2]`): must still be rejected by fast_loop.
+        let f1b = CODE + 0xaa0;
+        g.code(
+            f1b,
+            &[
+                0xf940_044a,              // ldr x10, [x2, #8]
+                0xf900_0082,              // str x2, [x4]
+                0x9100_2042,              // add x2, x2, #8
+                0x9100_2084,              // add x4, x4, #8
+                0xf100_0463,              // subs x3, x3, #1
+                b_cond(f1b + 20, f1b, 1), // b.ne f1b
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = DATA + 0x100;
+            s.x[4] = DATA + 0x200;
+            s.x[3] = 8;
+        }
+        let before = dbt.stats().fast_loops;
+        g.run_at(&mut dbt, f1b);
         assert_eq!(
             dbt.stats().fast_loops,
             before,
-            "pointer store must not fast-loop ({regs:?})"
+            "non-zero-offset pointer store must not fast-loop ({regs:?})"
         );
         assert_eq!(g.data(0, 0x200), DATA + 0x100, "{regs:?}");
         assert_eq!(g.data(0, 0x208), DATA + 0x108, "{regs:?}");
@@ -3847,7 +3957,8 @@ fn fast_loop_flash_attn_mreg_regstride_and_nzcv() {
         //     page 6 — verify exact guest x1, x2, x6 AND exact NZCV from `cmp w10, w6` of iter 7!
         for k in 0..8usize {
             let off = 4096 - 16 + k * 2;
-            g.pages[8].0[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes()); // +1.0 in page 5
+            g.pages[8].0[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            // +1.0 in page 5
         }
         {
             let s = g.cpu.state_mut();
@@ -4965,8 +5076,12 @@ fn bl(from: u64, to: u64) -> u32 {
     0x9400_0000 | branch_offset(from, to, 0x3ff_ffff)
 }
 
+fn cbz_x(from: u64, to: u64, rt: u32) -> u32 {
+    imm19(0xb400_0000, from, to, rt & 31)
+}
+
 fn cbz_x0(from: u64, to: u64) -> u32 {
-    imm19(0xb400_0000, from, to, 0)
+    cbz_x(from, to, 0)
 }
 
 fn movz_x0(imm: u16) -> u32 {
@@ -10241,6 +10356,3254 @@ fn tier0_base_defined_matches_interp() {
         }
         check(insn, Mode::Sound);
     }
+}
+
+#[test]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn nogroup_bloom_covers_cross_page_span_without_blocking_unrelated_pages() {
+    // Place a failing grouped leader within 32 bytes of the end of page 0 so NOGROUP_SPAN (256 B)
+    // extends into page 1. Both page 0 and page 1 must hit the nogroup Bloom filter while a
+    // far PC on page 1 and an unrelated mapped page continue grouping normally.
+    let _pool = lock_pool();
+    let mut g = Guest::with_data();
+    let mut dbt = Dbt::new().unwrap();
+
+    let leader_pc = CODE + PAGE_SIZE - 32;
+    let next_page_pc = CODE + PAGE_SIZE;
+    let far_page1_pc = CODE + PAGE_SIZE + 0x400;
+
+    // Crosses from DATA page 2 to non-adjacent host DATA page 3, triggering R_UNGROUP.
+    g.code(leader_pc, &[LDR_X0_X2, LDR_X1_X2_8, SVC]);
+    g.code(next_page_pc, &[LDR_X0_X2, LDR_X1_X2_8, SVC]);
+    g.code(far_page1_pc, &[LDR_X0_X2, LDR_X1_X2_8, SVC]);
+
+    // Map an unrelated 3rd code page at CODE + 2 * PAGE_SIZE (absent from nogroup_bloom).
+    let mut page2 = Box::new(Page([0; 4096]));
+    let insns = [LDR_X0_X2, LDR_X1_X2_8, SVC];
+    for (i, w) in insns.iter().enumerate() {
+        page2.0[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let unrelated_page_pc = CODE + 2 * PAGE_SIZE;
+    unsafe {
+        g.mmu
+            .map(
+                unrelated_page_pc,
+                NonNull::new(page2.0.as_mut_ptr()).unwrap(),
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+    }
+
+    // Two R_UNGROUP strikes record leader_pc in nogroup[] and set both page 0 and page 1 bloom bits.
+    g.cpu.state_mut().x[2] = before_page(3, 8);
+    let _ = g.run_at(&mut dbt, leader_pc);
+    g.cpu.state_mut().x[2] = before_page(3, 8);
+    let _ = g.run_at(&mut dbt, leader_pc);
+    assert_eq!(dbt.stats().ungrouped, 1);
+
+    // Page 1 start (within NOGROUP_SPAN of leader_pc) must NOT group.
+    g.cpu.state_mut().x[2] = DATA;
+    let grouped_before = dbt.stats().insns_grouped;
+    let _ = g.run_at(&mut dbt, next_page_pc);
+    assert_eq!(
+        dbt.stats().insns_grouped,
+        grouped_before,
+        "next_page_pc within NOGROUP_SPAN of cross-page leader must not group"
+    );
+
+    // Later on page 1 (outside NOGROUP_SPAN) must still group.
+    let _ = g.run_at(&mut dbt, far_page1_pc);
+    assert!(
+        dbt.stats().insns_grouped > grouped_before,
+        "far_page1_pc outside NOGROUP_SPAN must still group"
+    );
+
+    // Unrelated page 2 (not in nogroup_bloom) must still group.
+    let grouped_mid = dbt.stats().insns_grouped;
+    let _ = g.run_at(&mut dbt, unrelated_page_pc);
+    assert!(
+        dbt.stats().insns_grouped > grouped_mid,
+        "unrelated page must still group"
+    );
+}
+
+#[test]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn forward_cond_folding_groups_and_join_meets() {
+    let _pool = lock_pool();
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut g = Guest::with_data();
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // 1. Dominating group on x2 spanning a folded CBZ (on stolen x27/x26) + non-dominating
+        //    group on x3 inside the skipped arm (must not leak past join into x8 load).
+        let stolen = match regs {
+            DbtRegs::Default => 27u32,
+            DbtRegs::Go => 26u32,
+        };
+        let p1 = CODE;
+        g.code(
+            p1,
+            &[
+                0xf940_0040, // ldr x0, [x2]
+                cbz_x(p1 + 4, p1 + 20, stolen),
+                0xf940_0064, // ldr x4, [x3]
+                0xf940_0465, // ldr x5, [x3, #8]
+                0xf940_0446, // ldr x6, [x2, #8]
+                0xf940_0847, // ldr x7, [x2, #16]
+                0xf940_0868, // ldr x8, [x3, #16]
+                SVC,
+            ],
+        );
+        // Taken path (xStolen == 0): x3 points to DATA+0x100, never accessed at +0/+8, only +16.
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = DATA;
+            s.x[3] = DATA + 0x100;
+            s.x[stolen as usize] = 0;
+            s.x[4] = 0xdead;
+            s.x[6] = 0xbeef;
+        }
+        let b0 = dbt.stats();
+        let _ = g.run_at(&mut dbt, p1);
+        assert_eq!(
+            dbt.stats().blocks - b0.blocks,
+            1,
+            "folded into 1 block ({regs:?})"
+        );
+        assert!(dbt.stats().insns_grouped > b0.insns_grouped, "{regs:?}");
+        {
+            let s = g.cpu.state();
+            assert_eq!(s.x[0], g.data(0, 0), "{regs:?}");
+            assert_eq!(s.x[4], 0xdead, "skipped arm must not run ({regs:?})");
+            assert_eq!(s.x[6], 0xbeef, "skipped arm must not run ({regs:?})");
+            assert_eq!(s.x[7], g.data(0, 16), "{regs:?}");
+            assert_eq!(s.x[8], g.data(0, 0x110), "{regs:?}");
+        }
+        // Not-taken path (xStolen == 1): runs skipped arm and join point in the same block.
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = DATA;
+            s.x[3] = DATA + 0x100;
+            s.x[stolen as usize] = 1;
+        }
+        let b1 = dbt.stats();
+        let _ = g.run_at(&mut dbt, p1);
+        assert_eq!(
+            dbt.stats().blocks,
+            b1.blocks,
+            "reused single block ({regs:?})"
+        );
+        {
+            let s = g.cpu.state();
+            assert_eq!(s.x[4], g.data(0, 0x100), "{regs:?}");
+            assert_eq!(s.x[5], g.data(0, 0x108), "{regs:?}");
+            assert_eq!(s.x[6], g.data(0, 8), "{regs:?}");
+            assert_eq!(s.x[7], g.data(0, 16), "{regs:?}");
+            assert_eq!(s.x[8], g.data(0, 0x110), "{regs:?}");
+        }
+
+        // 2. Alias-offset divergence meet: `add x2, x2, #16` inside skipped arm must kill x2
+        //    from the group at the join point so taken and fallthrough read different offsets.
+        let p2 = CODE + 0x100;
+        let tbnz_x1_0 = |from: u64, to: u64| -> u32 {
+            let off = ((to as i64 - from as i64) >> 2) as u32 & 0x3fff;
+            0x3700_0001 | (off << 5)
+        };
+        g.code(
+            p2,
+            &[
+                0xf940_0040,                // ldr x0, [x2]
+                tbnz_x1_0(p2 + 4, p2 + 12), // tbnz w1, #0, p2+12
+                0x9100_4042,                // add x2, x2, #16
+                0xf940_0043,                // ldr x3, [x2] (DATA if taken, DATA+16 if not)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().x[2] = DATA;
+        g.cpu.state_mut().x[1] = 1; // taken -> x2 stays DATA
+        let _ = g.run_at(&mut dbt, p2);
+        assert_eq!(g.cpu.state().x[3], g.data(0, 0), "taken offset ({regs:?})");
+        g.cpu.state_mut().x[2] = DATA;
+        g.cpu.state_mut().x[1] = 0; // not taken -> x2 becomes DATA+16
+        let _ = g.run_at(&mut dbt, p2);
+        assert_eq!(
+            g.cpu.state().x[3],
+            g.data(0, 16),
+            "fallthrough offset ({regs:?})"
+        );
+
+        // 3. SP alignment meet: checking SP inside a skipped arm must NOT elide SP alignment
+        //    checking at the join point when the branch skips the check.
+        let p3 = CODE + 0x200;
+        g.code(
+            p3,
+            &[
+                cbz_x(p3, p3 + 8, 1), // cbz x1, p3+8
+                0xf940_03e0,          // ldr x0, [sp]  (checks SP only on not-taken path!)
+                0xf940_03e2,          // ldr x2, [sp]  (join: MUST still check SP on taken path!)
+                SVC,
+            ],
+        );
+        // First run aligned not-taken path to translate, then misaligned taken path must fault.
+        g.cpu.state_mut().sp = DATA;
+        g.cpu.state_mut().x[1] = 1;
+        let _ = g.run_at(&mut dbt, p3);
+        g.cpu.state_mut().sp = DATA + 8; // misaligned SP!
+        g.cpu.state_mut().x[1] = 0; // skips first SP check
+        g.cpu.state_mut().pc = p3;
+        assert!(
+            matches!(
+                dbt.run(&mut g.cpu),
+                Exit::Fault {
+                    kind: FaultKind::StackAlignment,
+                    ..
+                }
+            ),
+            "misaligned SP on taken path must fault ({regs:?})"
+        );
+    }
+}
+
+#[test]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn forward_ifelse_b_and_dead_terminator_continuation() {
+    let _pool = lock_pool();
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut g = Guest::with_data();
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // 1. Classic if/else diamond with unconditional forward B + dominating group on x2.
+        let p1 = CODE;
+        g.code(
+            p1,
+            &[
+                0xf940_0040, // ldr x0, [x2]
+                cbz_x(p1 + 4, p1 + 20, 1),
+                0xf940_0443,         // ldr x3, [x2, #8]
+                0xd280_0164,         // mov x4, #11
+                b(p1 + 16, p1 + 28), // b merge
+                0xf940_0843,         // ldr x3, [x2, #16]
+                0xd280_02c4,         // mov x4, #22
+                0xf940_0c45,         // ldr x5, [x2, #24]
+                SVC,
+            ],
+        );
+        let b0 = dbt.stats();
+        g.cpu.state_mut().x[2] = DATA;
+        g.cpu.state_mut().x[1] = 1; // then arm
+        let _ = g.run_at(&mut dbt, p1);
+        assert_eq!(
+            dbt.stats().blocks - b0.blocks,
+            1,
+            "if/else folded into 1 block ({regs:?})"
+        );
+        assert_eq!(g.cpu.state().x[3], g.data(0, 8), "{regs:?}");
+        assert_eq!(g.cpu.state().x[4], 11, "{regs:?}");
+        assert_eq!(g.cpu.state().x[5], g.data(0, 24), "{regs:?}");
+
+        g.cpu.state_mut().x[2] = DATA;
+        g.cpu.state_mut().x[1] = 0; // else arm
+        let b1 = dbt.stats();
+        let _ = g.run_at(&mut dbt, p1);
+        assert_eq!(
+            dbt.stats().blocks,
+            b1.blocks,
+            "else arm reused same block ({regs:?})"
+        );
+        assert_eq!(g.cpu.state().x[3], g.data(0, 16), "{regs:?}");
+        assert_eq!(g.cpu.state().x[4], 22, "{regs:?}");
+        assert_eq!(g.cpu.state().x[5], g.data(0, 24), "{regs:?}");
+
+        // 2. Dead-fallthrough RET guard: fast path skips over `ret` in the SAME block with x2
+        //    group surviving across dead RET; early-return path executes `ret` to `ret_pad`.
+        let p2 = CODE + 0x100;
+        let ret_pad = CODE + 0x180;
+        g.code(ret_pad, &[SVC]);
+        g.code(
+            p2,
+            &[
+                0xf940_0040,                // ldr x0, [x2]
+                cbnz_x(p2 + 4, p2 + 16, 1), // cbnz x1, p2+16 (fast path)
+                0xd280_0c60,                // mov x0, #99
+                0xd65f_03c0,                // ret (dead-fallthrough terminator!)
+                0xf940_0443,                // ldr x3, [x2, #8] (fast path, grouped with p2+0!)
+                SVC,
+            ],
+        );
+        let b2 = dbt.stats();
+        g.cpu.state_mut().x[2] = DATA;
+        g.cpu.state_mut().x[1] = 1; // fast path skips ret
+        g.cpu.state_mut().x[30] = ret_pad;
+        let _ = g.run_at(&mut dbt, p2);
+        assert_eq!(
+            dbt.stats().blocks - b2.blocks,
+            1,
+            "dead RET continued in 1 block ({regs:?})"
+        );
+        assert!(dbt.stats().insns_grouped > b2.insns_grouped, "{regs:?}");
+        assert_eq!(g.cpu.state().x[0], g.data(0, 0), "{regs:?}");
+        assert_eq!(g.cpu.state().x[3], g.data(0, 8), "{regs:?}");
+
+        // Early-return path takes `ret` to `ret_pad`.
+        g.cpu.state_mut().x[2] = DATA;
+        g.cpu.state_mut().x[1] = 0;
+        g.cpu.state_mut().x[30] = ret_pad;
+        let _ = g.run_at(&mut dbt, p2);
+        assert_eq!(g.cpu.state().x[0], 99, "{regs:?}");
+        assert_eq!(g.cpu.state().pc, ret_pad + 4, "{regs:?}");
+    }
+}
+
+#[test]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+fn cross_page_straight_line_block_grouping_invalidation_and_ungroup() {
+    let _pool = lock_pool();
+    appine_engine::install_fault_guard();
+    let mut g = Guest::with_data();
+    let mut dbt = Dbt::new().unwrap();
+
+    // Straddle the 4 KiB page boundary between CODE page 0 and CODE page 1.
+    let entry = CODE + PAGE_SIZE - 12;
+    let p1 = CODE + PAGE_SIZE;
+    g.code(
+        entry,
+        &[
+            0xf940_0040, // ldr x0, [x2]
+            cbz_x(entry + 4, p1 + 4, 1),
+            0x9100_0484, // add x4, x4, #1
+        ],
+    );
+    g.code(
+        p1,
+        &[
+            0x9100_0884, // add x4, x4, #2
+            0xf940_0443, // ldr x3, [x2, #8]
+            SVC,
+        ],
+    );
+
+    let b0 = dbt.stats();
+    g.cpu.state_mut().x[2] = DATA;
+    g.cpu.state_mut().x[1] = 0; // taken across page boundary
+    g.cpu.state_mut().x[4] = 10;
+    let _ = g.run_at(&mut dbt, entry);
+    assert_eq!(
+        dbt.stats().blocks - b0.blocks,
+        1,
+        "merged across page boundary"
+    );
+    assert!(
+        dbt.stats().insns_grouped > b0.insns_grouped,
+        "grouped across page boundary"
+    );
+    assert_eq!(g.cpu.state().x[0], g.data(0, 0));
+    assert_eq!(g.cpu.state().x[3], g.data(0, 8));
+    assert_eq!(g.cpu.state().x[4], 10);
+
+    // Export and prewarm `.dbt` image containing the non-fast-loop cross-page block.
+    let src = DbtSource {
+        start: CODE,
+        len: 2 * PAGE_SIZE,
+        id: [0x11, 0x22, 0x33, 0x44, 0x55],
+    };
+    let img = dbt.space().export_source(&src, None, 1, 0).unwrap();
+    let space2 = DbtSpace::new(0, DbtRegs::Default).unwrap();
+    assert!(space2.prewarm_source(&g.mmu, &src, &img).unwrap() >= 1);
+
+    // Content-based invalidation on page 1 MUST retire the cross-page block starting on page 0.
+    g.code(p1, &[0x9100_2884]); // change `add x4, x4, #2` -> `add x4, x4, #10`
+    dbt.invalidate(&g.cpu, p1, PAGE_SIZE);
+    g.cpu.state_mut().x[2] = DATA;
+    g.cpu.state_mut().x[1] = 1; // fallthrough executes both page0+0xffc (+1) and page1+0x0 (+10)
+    g.cpu.state_mut().x[4] = 10;
+    let _ = g.run_at(&mut dbt, entry);
+    assert_eq!(
+        g.cpu.state().x[4],
+        21,
+        "page-1 rewrite must invalidate cross-page block"
+    );
+
+    // R_UNGROUP on a leader located on page 1 inside a cross-page block starting on page 0 must
+    // retire the cross-page block and disable grouping on retranslation.
+    let entry2 = CODE + PAGE_SIZE - 8;
+    g.code(entry2, &[0x9100_0484, 0x9100_0484]); // 2x add x4, x4, #1 on page 0
+    g.code(p1, &[LDR_X0_X2, LDR_X1_X2_8, SVC]); // failing group leader at p1 (page 1!)
+    dbt.invalidate(&g.cpu, CODE, 2 * PAGE_SIZE);
+    g.cpu.state_mut().x[2] = before_page(3, 8);
+    let _ = g.run_at(&mut dbt, entry2);
+    g.cpu.state_mut().x[2] = before_page(3, 8);
+    let _ = g.run_at(&mut dbt, entry2);
+    assert_eq!(dbt.stats().ungrouped, 1, "page-1 leader ungrouped");
+    let g_after = dbt.stats().insns_grouped;
+    g.cpu.state_mut().x[2] = DATA;
+    let _ = g.run_at(&mut dbt, entry2);
+    assert_eq!(
+        dbt.stats().insns_grouped,
+        g_after,
+        "cross-page block must be retranslated ungrouped after page-1 leader strikes"
+    );
+}
+
+#[test]
+fn group_max_128_multireg_cache_join_preserve_and_anchor() {
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(mut dbt) = Dbt::with_regs(regs) else {
+            return;
+        };
+        let mut g = Guest::with_data();
+
+        // 1. >32-member single group (GROUP_MAX = 128): 50 loads from x2 summed into x0.
+        let p1 = CODE;
+        let mut code1 = Vec::new();
+        for i in 0u32..50 {
+            code1.push(0xf940_0041 | (i << 10)); // ldr x1, [x2, #(i*8)]
+            code1.push(0x8b01_0000); // add x0, x0, x1
+        }
+        code1.push(SVC);
+        g.code(p1, &code1);
+        let b1 = dbt.stats();
+        g.cpu.state_mut().x[0] = 0;
+        g.cpu.state_mut().x[2] = DATA;
+        let sum = g.run_at(&mut dbt, p1);
+        let exp: u64 = (0..50usize)
+            .map(|i| g.data(0, i * 8))
+            .fold(0u64, u64::wrapping_add);
+        assert_eq!(sum, exp, "50-member group sum ({regs:?})");
+        assert_eq!(
+            dbt.stats().insns_grouped - b1.insns_grouped,
+            49,
+            "all 50 loads must coalesce into 1 group ({regs:?})"
+        );
+
+        // 2. Four interleaved groups (exercising {T2, T1, T0} hits, LRU eviction, stolen-reg
+        //    promotion, and group-completion slot release).
+        let stolen = match regs {
+            DbtRegs::Default => 27u32,
+            DbtRegs::Go => 23u32,
+        };
+        let p2 = CODE + 0x200;
+        g.code(
+            p2,
+            &[
+                0xf940_0045,                  // ldr x5, [x2, #0]   (G0 leader)
+                0xf940_0066,                  // ldr x6, [x3, #0]   (G1 leader)
+                0xf940_0087,                  // ldr x7, [x4, #0]   (G2 leader)
+                0xf940_0128,                  // ldr x8, [x9, #0]   (G3 leader)
+                0xf940_0445,                  // ldr x5, [x2, #8]   (G0 -> T1)
+                0xf940_0466,                  // ldr x6, [x3, #8]   (G1 -> T0)
+                0xf940_0487,                  // ldr x7, [x4, #8]   (G2 -> LRU evict)
+                0xf940_0528,                  // ldr x8, [x9, #8]   (G3 -> LRU evict)
+                0xf940_0840 | stolen,         // ldr xStolen, [x2, #16] (G0: needs T2 promotion!)
+                0xf940_0866,                  // ldr x6, [x3, #16]  (G1)
+                0xf940_0887,                  // ldr x7, [x4, #16]  (G2)
+                0x8b00_00a5 | (stolen << 16), // add x5, x5, xStolen (uses stolen reg)
+                0xf940_0c4a,                  // ldr x10, [x2, #24] (G0 last)
+                0xf940_0c6b,                  // ldr x11, [x3, #24] (G1 last)
+                0xf940_0c8c,                  // ldr x12, [x4, #24] (G2 last)
+                0xf940_0d2d,                  // ldr x13, [x9, #24] (G3 last)
+                SVC,
+            ],
+        );
+        let b2 = dbt.stats();
+        {
+            let s = g.cpu.state_mut();
+            s.x[2] = DATA;
+            s.x[3] = DATA + 0x100;
+            s.x[4] = DATA + 0x200;
+            s.x[9] = DATA + 0x300;
+        }
+        let _ = g.run_at(&mut dbt, p2);
+        assert_eq!(dbt.stats().insns_grouped - b2.insns_grouped, 11, "{regs:?}");
+        {
+            let s = g.cpu.state();
+            assert_eq!(s.x[5], g.data(0, 8).wrapping_add(g.data(0, 16)), "{regs:?}");
+            assert_eq!(s.x[6], g.data(0, 0x110), "{regs:?}");
+            assert_eq!(s.x[7], g.data(0, 0x210), "{regs:?}");
+            assert_eq!(s.x[8], g.data(0, 0x308), "{regs:?}");
+            assert_eq!(s.x[10], g.data(0, 24), "{regs:?}");
+            assert_eq!(s.x[11], g.data(0, 0x118), "{regs:?}");
+            assert_eq!(s.x[12], g.data(0, 0x218), "{regs:?}");
+            assert_eq!(s.x[13], g.data(0, 0x318), "{regs:?}");
+        }
+
+        // 3. Folded forward joins: (A) non-clobbering diamond (spill=false), (B) one-arm clobber
+        //    diamond (meets to reload), (C) dead-fallthrough clobbering arm before join.
+        let p3 = CODE + 0x300;
+        let ret_pad = CODE + 0x3c0;
+        g.code(ret_pad, &[SVC]);
+        g.code(
+            p3,
+            &[
+                0xf940_0040,                 // 0: ldr x0, [x2, #0]
+                cbz_x(p3 + 4, p3 + 12, 1),   // 1: cbz x1, +3 (non-clobbering skip)
+                0x9100_0400,                 // 2: add x0, x0, #1
+                0xf940_0445,                 // 3: ldr x5, [x2, #8] (join A, T2 preserved!)
+                cbz_x(p3 + 16, p3 + 24, 3),  // 4: cbz x3, +6 (skips clobbering memop)
+                0xf940_0086,                 // 5: ldr x6, [x4, #0] (clobbers T2 in fallthrough!)
+                0xf940_0847,                 // 6: ldr x7, [x2, #16] (join B, must reload!)
+                cbnz_x(p3 + 28, p3 + 40, 8), // 7: cbnz x8, +10 (skips dead-RET clobber arm)
+                0xf940_0486,                 // 8: ldr x6, [x4, #8] (clobbers T2 in dead arm)
+                0xd65f_03c0,                 // 9: ret (dead-fallthrough terminator)
+                0xf940_0c49,                 // 10: ldr x9, [x2, #24] (join C, restored from #7)
+                SVC,
+            ],
+        );
+        for &(x1, x3) in &[(0u64, 0u64), (1, 0), (0, 1), (1, 1)] {
+            {
+                let s = g.cpu.state_mut();
+                s.x[1] = x1;
+                s.x[2] = DATA;
+                s.x[3] = x3;
+                s.x[4] = DATA + 0x100;
+                s.x[6] = 0xdead;
+                s.x[8] = 1;
+                s.x[30] = ret_pad;
+            }
+            let _ = g.run_at(&mut dbt, p3);
+            let s = g.cpu.state();
+            assert_eq!(
+                s.x[0],
+                g.data(0, 0).wrapping_add(x1),
+                "{regs:?} ({x1},{x3})"
+            );
+            assert_eq!(s.x[5], g.data(0, 8), "{regs:?} ({x1},{x3})");
+            assert_eq!(
+                s.x[6],
+                if x3 != 0 { g.data(0, 0x100) } else { 0xdead },
+                "{regs:?} ({x1},{x3})"
+            );
+            assert_eq!(s.x[7], g.data(0, 16), "{regs:?} ({x1},{x3})");
+            assert_eq!(s.x[9], g.data(0, 24), "{regs:?} ({x1},{x3})");
+        }
+        // Also test the dead-RET early return arm.
+        {
+            let s = g.cpu.state_mut();
+            s.x[1] = 0;
+            s.x[2] = DATA;
+            s.x[3] = 0;
+            s.x[4] = DATA + 0x100;
+            s.x[8] = 0;
+            s.x[30] = ret_pad;
+        }
+        let _ = g.run_at(&mut dbt, p3);
+        assert_eq!(g.cpu.state().x[6], g.data(0, 0x108), "{regs:?}");
+        assert_eq!(g.cpu.state().pc, ret_pad + 4, "{regs:?}");
+
+        // 4. High-offset LDP group anchoring (sp + #0x240..#0x270 via affine alias x11 interleaved
+        //    with x2: raw offsets > 504 exceed 64-bit LDP imm7, so anchoring at g->lo = 0x240
+        //    makes every LDP encode directly without scratch ADD).
+        let p4 = CODE + 0x400;
+        g.code(
+            p4,
+            &[
+                0x9109_03eb, // add x11, sp, #0x240
+                0xf941_23ec, // ldr x12, [sp, #0x240]    (SP leader, lo = 0x240!)
+                0xf940_0041, // ldr x1, [x2, #0]         (G1 leader)
+                0xa941_1965, // ldp x5, x6, [x11, #16]   (SP + 0x250 -> off0=0x250 > 504, anchored=0x10!)
+                0xf940_0443, // ldr x3, [x2, #8]         (G1 member)
+                0xa942_2167, // ldp x7, x8, [x11, #32]   (SP + 0x260 -> off0=0x260 > 504, anchored=0x20!)
+                0xf940_0844, // ldr x4, [x2, #16]        (G1 member)
+                0xa943_2969, // ldp x9, x10, [x11, #48]  (SP + 0x270 -> off0=0x270 > 504, anchored=0x30!)
+                SVC,
+            ],
+        );
+        let b4 = dbt.stats();
+        {
+            let s = g.cpu.state_mut();
+            s.sp = DATA;
+            s.x[2] = DATA + 0x100;
+        }
+        let _ = g.run_at(&mut dbt, p4);
+        assert_eq!(dbt.stats().insns_grouped - b4.insns_grouped, 5, "{regs:?}");
+        {
+            let s = g.cpu.state();
+            assert_eq!(s.x[12], g.data(0, 0x240), "{regs:?}");
+            assert_eq!(s.x[5], g.data(0, 0x250), "{regs:?}");
+            assert_eq!(s.x[6], g.data(0, 0x258), "{regs:?}");
+            assert_eq!(s.x[7], g.data(0, 0x260), "{regs:?}");
+            assert_eq!(s.x[8], g.data(0, 0x268), "{regs:?}");
+            assert_eq!(s.x[9], g.data(0, 0x270), "{regs:?}");
+            assert_eq!(s.x[10], g.data(0, 0x278), "{regs:?}");
+            assert_eq!(s.x[1], g.data(0, 0x100), "{regs:?}");
+            assert_eq!(s.x[3], g.data(0, 0x108), "{regs:?}");
+            assert_eq!(s.x[4], g.data(0, 0x110), "{regs:?}");
+        }
+    }
+}
+
+#[test]
+fn rodata_constant_folding_watchpoint_and_revocation() {
+    use appine_engine::{UnshareResult, WATCH_LOAD, trim_dbt_pool};
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _guard = lock_pool();
+
+    const RO_VA: u64 = 0x5000_0000;
+    const RO2_VA: u64 = 0x5000_1000;
+    const TEXT_VA: u64 = 0x5002_0000; // +0x20000 above RO_VA (within ADRP range)
+
+    // Helper: encode ADRP Xd, target_page from `pc`.
+    let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+        let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+        let imm = (delta as u32) & 0x1f_ffff;
+        0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut ro_page = Box::new(Page([0; 4096]));
+        let mut ro2_page = Box::new(Page([0; 4096]));
+        let mut text_page = Box::new(Page([0; 4096]));
+
+        ro_page.0[0x00..0x08].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        ro_page.0[0x08..0x10].copy_from_slice(&0x99aa_bbcc_ddee_ff00u64.to_le_bytes());
+        ro_page.0[0x10..0x18].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+        ro_page.0[0x18..0x1c].copy_from_slice(&0x8000_1234u32.to_le_bytes());
+        ro_page.0[0x1c..0x1e].copy_from_slice(&0x8123u16.to_le_bytes());
+        ro_page.0[0x1e] = 0xfe;
+        ro_page.0[0x20..0x28].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        ro2_page.0[0x00..0x08].copy_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes());
+
+        let stolen = if matches!(regs, DbtRegs::Default) {
+            16u32
+        } else {
+            21u32
+        };
+
+        let prog: Vec<u32> = vec![
+            adrp(0, TEXT_VA, RO_VA),
+            0x3dc0_0000,          // ldr q0, [x0, #0]
+            0xfd40_0001,          // ldr d1, [x0, #0]
+            0xbd40_0002,          // ldr s2, [x0, #0]
+            0xf940_0801,          // ldr x1, [x0, #0x10]
+            0xb940_1802,          // ldr w2, [x0, #0x18]
+            0xb980_1803,          // ldrsw x3, [x0, #0x18]
+            0x7940_3804,          // ldrh w4, [x0, #0x1c]
+            0x7980_3805,          // ldrsh x5, [x0, #0x1c]
+            0x79c0_3806,          // ldrsh w6, [x0, #0x1c]
+            0x3940_7807,          // ldrb w7, [x0, #0x1e]
+            0x3980_7808,          // ldrsb x8, [x0, #0x1e]
+            0x39c0_7809,          // ldrsb w9, [x0, #0x1e]
+            0xf940_1000 | stolen, // ldr x<stolen>, [x0, #0x20]
+            0xf940_081f,          // ldr xzr, [x0, #0x10]
+            0x3dc0_0003,          // ldr q3, [x0, #0]
+            SVC,
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            text_page.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                RO_VA,
+                NonNull::new(ro_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                RO2_VA,
+                NonNull::new(ro2_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+
+        // Reference execution on Tier 0.
+        let mut ref_cpu = unsafe { Cpu::new(&mmu) };
+        ref_cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(ref_cpu.run(), Exit::Svc { imm: 0 });
+
+        // Tier 1 with RO_VA registered in ro_sources.
+        let ro_src = DbtSource {
+            start: RO_VA,
+            len: 4096,
+            id: [7, 100, 0, 1234, 0x30000],
+        };
+        let ro2_src = DbtSource {
+            start: RO2_VA,
+            len: 4096,
+            id: [7, 101, 0, 5678, 4096],
+        };
+        let space = DbtSpace::new(0x7c01, regs).unwrap();
+        assert_eq!(space.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+
+        // Bit-exact equivalence against Tier 0 for all registers (GPR + stolen + SIMD).
+        for r in 0..10 {
+            assert_eq!(cpu.state().x[r], ref_cpu.state().x[r], "{regs:?} x{r}");
+        }
+        assert_eq!(
+            cpu.state().x[stolen as usize],
+            ref_cpu.state().x[stolen as usize],
+            "{regs:?} stolen x{stolen}"
+        );
+        for v in 0..4 {
+            assert_eq!(cpu.state().v[v], ref_cpu.state().v[v], "{regs:?} v{v}");
+        }
+
+        // Verify folding actually occurred: mutating ro_page while ro_src is still active is
+        // invisible to the folded literal pool until revocation.
+        ro_page.0[0x10..0x18].copy_from_slice(&0xaaaa_bbbb_cccc_ddddu64.to_le_bytes());
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[1],
+            0xdead_beef_cafe_babe,
+            "{regs:?}: folded rodata must serve the compile-time literal"
+        );
+
+        // Growing ro_sources (adding ro2_src while keeping ro_src) must NOT request a flush.
+        assert_eq!(space.set_ro_sources(&[ro_src, ro2_src]), UnshareResult::Ok);
+
+        // Arming a hardware watchpoint on the folded .rodata address must still trap precisely
+        // via the force_nwatch guard on the already-translated block.
+        cpu.state_mut()
+            .set_hw_debug(&[], &[(RO_VA + 0x10, RO_VA + 0x18, WATCH_LOAD)]);
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: RO_VA + 0x10,
+                access: Access::Read,
+                kind: FaultKind::Watchpoint,
+            },
+            "{regs:?}: watchpoint on folded rodata must fire precisely"
+        );
+        cpu.state_mut().set_hw_debug(&[], &[]);
+
+        // Revoking ro_src after a block folded from it surgically retires folded blocks in place
+        // (without a full cache flush), so the next run retranslates and observes the new value.
+        assert_eq!(space.set_ro_sources(&[ro2_src]), UnshareResult::Ok);
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(dbt.stats().flushes, 0, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[1],
+            0xaaaa_bbbb_cccc_dddd,
+            "{regs:?}: post-revocation run must observe updated rodata"
+        );
+
+        // Pool reuse: re-fold on a keyed space, return to pool, then verify both warm reuse
+        // (matching set_ro_sources -> 0 flushes) and safe flush (omitted set_ro_sources -> flush).
+        drop(dbt);
+        drop(space);
+        trim_dbt_pool();
+        ro_page.0[0x10..0x18].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        let text_src = DbtSource {
+            start: TEXT_VA,
+            len: 4096,
+            id: [7, 100, 0x10000, 1234, 0x30000],
+        };
+        let pool_key = 0x7c99_0000 + regs as u64;
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            assert_eq!(sp.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+            let mut d1 = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().pc = TEXT_VA;
+            assert_eq!(d1.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 0x1111_2222_3333_4444);
+            sp.set_sources(&[text_src]);
+        }
+        // Reuse 1: matching set_ro_sources keeps warm pooled translation with 0 flushes.
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.trust(&[text_src]);
+            assert_eq!(sp.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+            let mut d2 = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().pc = TEXT_VA;
+            assert_eq!(d2.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(
+                d2.stats().flushes,
+                0,
+                "{regs:?}: matching ro_sources reuses pooled block"
+            );
+            assert_eq!(
+                d2.stats().blocks,
+                0,
+                "{regs:?}: warm pool hit without retranslation"
+            );
+            assert_eq!(cpu.state().x[1], 0x1111_2222_3333_4444);
+            sp.set_sources(&[text_src]);
+        }
+        // Reuse 2: next user does NOT call set_ro_sources and changed ro_page -> dbt_recheck flushes.
+        ro_page.0[0x10..0x18].copy_from_slice(&0x9999_8888_7777_6666u64.to_le_bytes());
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.trust(&[text_src]);
+            let mut d3 = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().pc = TEXT_VA;
+            assert_eq!(d3.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(
+                d3.stats().flushes,
+                1,
+                "{regs:?}: pooled space with ro_folded must flush if ro_sources not verified"
+            );
+            assert_eq!(cpu.state().x[1], 0x9999_8888_7777_6666);
+        }
+    }
+    trim_dbt_pool();
+}
+
+#[test]
+fn large_block_1023_fwd_branches_and_groups() {
+    use appine_engine::trim_dbt_pool;
+    let _guard = lock_pool();
+    if Dbt::new().is_none() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    // Build a 360-insn straight-line block with 45 forward conditional branches (45 unique joins,
+    // exceeding the old 32-branch/32-join and 256-insn limits) plus 140 same-base loads/stores
+    // (exceeding the old GROUP_MAX=128 limit).
+    let mut prog: Vec<u32> = Vec::new();
+    // 45 diamonds: cbz x0, +2; add x1, x1, #1; add x2, x2, #1 (join)
+    for _ in 0..45 {
+        prog.push(0xb400_0040); // cbz x0, +8 (+2 insns)
+        prog.push(0x9100_0421); // add x1, x1, #1
+        prog.push(0x9100_0442); // add x2, x2, #1
+    }
+    // 140 same-base stores & loads on x3 (DATA): str x2, [x3, #off]; ldr x4, [x3, #off]
+    for i in 0..70u32 {
+        let off = (i * 8) & 0x3ff;
+        prog.push(0xf900_0062 | ((off / 8) << 10)); // str x2, [x3, #off]
+        prog.push(0xf940_0064 | ((off / 8) << 10)); // ldr x4, [x3, #off]
+    }
+    // Pad with 90 arithmetic insns to cross >360 total insns.
+    prog.extend(std::iter::repeat_n(0x9100_0484, 90)); // add x4, x4, #1
+    prog.push(SVC);
+    assert!(prog.len() > 350 && prog.len() < 1023);
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut g = Guest::with_data();
+        g.code(CODE, &prog);
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        for cond in [0u64, 1u64] {
+            let mut ref_g = Guest::with_data();
+            ref_g.code(CODE, &prog);
+            ref_g.cpu.state_mut().x[0] = cond;
+            ref_g.cpu.state_mut().x[1] = 0;
+            ref_g.cpu.state_mut().x[2] = 0;
+            ref_g.cpu.state_mut().x[3] = DATA;
+            ref_g.cpu.state_mut().pc = CODE;
+            assert_eq!(ref_g.cpu.run(), Exit::Svc { imm: 0 });
+
+            g.cpu.state_mut().x[0] = cond;
+            g.cpu.state_mut().x[1] = 0;
+            g.cpu.state_mut().x[2] = 0;
+            g.cpu.state_mut().x[3] = DATA;
+            g.cpu.state_mut().pc = CODE;
+            assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+            assert_eq!(g.cpu.state().x[1], ref_g.cpu.state().x[1], "{regs:?}");
+            assert_eq!(g.cpu.state().x[2], ref_g.cpu.state().x[2], "{regs:?}");
+            assert_eq!(g.cpu.state().x[4], ref_g.cpu.state().x[4], "{regs:?}");
+        }
+        assert_eq!(
+            dbt.stats().blocks,
+            1,
+            "{regs:?}: 360-insn block with 45 forward joins must translate as 1 block"
+        );
+        assert!(
+            dbt.stats().insns_grouped >= 135,
+            "{regs:?}: GROUP_MAX=256 must coalesce >128 same-base accesses (got {})",
+            dbt.stats().insns_grouped
+        );
+    }
+    trim_dbt_pool();
+}
+
+fn movz_x(rd: u32, imm: u16) -> u32 {
+    0xd280_0000 | ((imm as u32) << 5) | rd
+}
+
+fn b_rel(op: u32, from: u64, to: u64) -> u32 {
+    op | branch_offset(from, to, 0x03ff_ffff)
+}
+
+fn write_page_words(page: &mut Page, off: usize, words: &[u32]) {
+    for (i, w) in words.iter().enumerate() {
+        page.0[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+#[test]
+fn fp_entry_skip_across_chains_call_pad_retire_and_revive() {
+    use appine_engine::trim_dbt_pool;
+    let _guard = lock_pool();
+    if Dbt::new().is_none() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    // Layout:
+    //   CODE + 0x000 (non-FP entry): mov x1, #5; b CODE+0x040 (non-FP -> FP)
+    //   CODE + 0x040 (FP loop):      add v0.2d, v0.2d, v1.2d; subs x1, x1, #1; b.ne CODE+0x040;
+    //                                b CODE+0x080 (FP -> FP forward)
+    //   CODE + 0x080 (FP caller):    add v0.2d, v0.2d, v1.2d; bl CODE+0x0c0 (callee does SVC!);
+    //                                add v0.2d, v0.2d, v1.2d (landing pad MUST NOT skip fp_loaded!);
+    //                                svc #0
+    //   CODE + 0x0c0 (callee):       svc #0; ret x30 (clears dbt_fp_loaded via SVC exit, returns
+    //                                without touching FP!)
+    let add_v0_v1 = 0x4ee1_8400u32; // add v0.2d, v0.2d, v1.2d
+    let subs_x1_1 = 0xf100_0421u32; // subs x1, x1, #1
+    let bne_back2 = 0x54ff_ffc1u32; // b.ne -8 (-2 insns)
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut g = Guest::new();
+        g.code(
+            CODE,
+            &[movz_x(1, 5), b_rel(0x1400_0000, CODE + 4, CODE + 0x40)],
+        );
+        g.code(
+            CODE + 0x40,
+            &[
+                add_v0_v1,
+                subs_x1_1,
+                bne_back2,
+                b_rel(0x1400_0000, CODE + 0x4c, CODE + 0x80),
+            ],
+        );
+        g.code(
+            CODE + 0x80,
+            &[
+                add_v0_v1,
+                b_rel(0x9400_0000, CODE + 0x84, CODE + 0xc0),
+                add_v0_v1,
+                SVC,
+            ],
+        );
+        g.code(CODE + 0xc0, &[SVC, RET]);
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // Run twice: first cold (links), second warm (exercises linked FP->FP backward/forward
+        // skips AND post-SVC call landing pad reload of v0!).
+        for pass in 0..3 {
+            if pass == 2 {
+                // Exercise retirement + parking + revival of FP-entry blocks!
+                dbt.invalidate(&g.cpu, CODE, PAGE_SIZE);
+            }
+            g.cpu.state_mut().pc = CODE;
+            g.cpu.state_mut().v[0] = [10, 20];
+            g.cpu.state_mut().v[1] = [1, 2];
+            // First SVC is inside callee at CODE+0xc0 (after 5 loop adds + 1 pre-BL add = +6).
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Svc { imm: 0 },
+                "{regs:?} pass {pass}"
+            );
+            assert_eq!(g.cpu.state().pc, CODE + 0xc4);
+            assert_eq!(g.cpu.state().v[0], [16, 32], "{regs:?} pass {pass} pre-ret");
+            // Mutate v0 while outside Tier 1 (as a signal/syscall handler could) to prove the
+            // call return landing pad MUST reload v0..v31 from cpu->v instead of skipping fp_loaded!
+            g.cpu.state_mut().v[0] = [100, 200];
+            // Resume at ret_x30 -> returns to CODE+0x88 (landing pad) -> add v0, v0, v1 -> SVC!
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Svc { imm: 0 },
+                "{regs:?} pass {pass}"
+            );
+            assert_eq!(g.cpu.state().pc, CODE + 0x90);
+            assert_eq!(
+                g.cpu.state().v[0],
+                [101, 202],
+                "{regs:?} pass {pass}: call landing pad must reload dbt_fp_loaded after callee SVC"
+            );
+        }
+    }
+    trim_dbt_pool();
+}
+
+#[test]
+fn same_file_immutable_leaf_bl_inlining_tamper_ungroup_and_revocation() {
+    use appine_engine::{UnshareResult, trim_dbt_pool};
+    let _guard = lock_pool();
+    if Dbt::new().is_none() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const TEXT_VA: u64 = 0x2000_0000; // 2 pages: page 0 = callers, page 1 = callees
+    const DATA_A: u64 = 0x3000_0000;
+    const DATA_B: u64 = 0x3000_1000; // non-contiguous host page for R_UNGROUP test
+    const STACK_VA: u64 = 0x4000_0000;
+    let add_v0_v1 = 0x4ee1_8400u32;
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut text0 = Box::new(Page([0; 4096]));
+        let mut text1 = Box::new(Page([0; 4096]));
+        let mut data_a = Box::new(Page([0; 4096]));
+        let mut data_b = Box::new(Page([0; 4096]));
+        let mut stack_page = Box::new(Page([0; 4096]));
+
+        data_a.0[0xff8..0x1000].copy_from_slice(&0x1111_2222u64.to_le_bytes());
+        data_b.0[0x000..0x008].copy_from_slice(&0x3333_4444u64.to_le_bytes());
+
+        // Callee 1 at TEXT_VA + 0x1000: tiny leaf (<= 8 insns, <= 1 memop), does NOT write x30.
+        //   add x0, x0, #7; ret
+        let callee_tiny = TEXT_VA + 0x1000;
+        // Callee 2 at TEXT_VA + 0x1100: SIMD/FP leaf (>= 16 FP insns), saves/restores x30 on
+        //   [sp, #0], also loads [x5, #0] and [x5, #8] (grouped across pages to test R_UNGROUP!),
+        //   and has an internal forward branch.
+        let callee_fp = TEXT_VA + 0x1100;
+        // Tamper target at TEXT_VA + 0x1400: mov x0, #999; svc #0
+        let tamper_tgt = TEXT_VA + 0x1400;
+
+        write_page_words(&mut text1, 0x000, &[0x9100_1c00, RET]); // add x0, x0, #7; ret
+
+        let mut fp_body: Vec<u32> = vec![
+            0xf900_03fe, // str x30, [sp, #0]
+            0xf940_00a6, // ldr x6, [x5, #0]
+            0xf940_04a7, // ldr x7, [x5, #8]  (groups with x6; fails across scattered host pages!)
+            0xb400_0042, // cbz x2, +8 (internal forward branch over tamper store)
+            0xf900_03e2, // str x2, [sp, #0]  (tampers saved x30 when x2 != 0!)
+        ];
+        fp_body.extend(std::iter::repeat_n(add_v0_v1, 16));
+        fp_body.push(0xf940_03fe); // ldr x30, [sp, #0]
+        fp_body.push(RET);
+        write_page_words(&mut text1, 0x100, &fp_body);
+        write_page_words(&mut text1, 0x400, &[movz_x(0, 999), SVC]);
+
+        // Caller 1 at TEXT_VA + 0x000: has a conditional branch jumping PAST the BL (must NOT
+        // fold into the inlined callee!), then BL callee_tiny, then SVC.
+        //   0x00: cbnz x1, +12 (jumps to 0x0c -> mov x0, #55; svc)
+        //   0x04: bl callee_tiny
+        //   0x08: svc #0
+        //   0x0c: mov x0, #55
+        //   0x10: svc #0
+        write_page_words(
+            &mut text0,
+            0x000,
+            &[
+                0xb500_0061, // cbnz x1, +12 (0x0c)
+                b_rel(0x9400_0000, TEXT_VA + 0x04, callee_tiny),
+                SVC,
+                movz_x(0, 55),
+                SVC,
+            ],
+        );
+
+        // Caller 2 at TEXT_VA + 0x100: BL callee_fp; add x0, x6, x7; svc #0
+        write_page_words(
+            &mut text0,
+            0x100,
+            &[
+                b_rel(0x9400_0000, TEXT_VA + 0x100, callee_fp),
+                0x8b07_00c0, // add x0, x6, x7
+                SVC,
+            ],
+        );
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text0.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA + 4096,
+                NonNull::new(text1.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                DATA_A,
+                NonNull::new(data_a.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+            mmu.map(
+                DATA_B,
+                NonNull::new(data_b.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+            mmu.map(
+                STACK_VA,
+                NonNull::new(stack_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let text_src = DbtSource {
+            start: TEXT_VA,
+            len: 8192,
+            id: [9, 200, 0, 4242, 8192],
+        };
+        let space = DbtSpace::new(0x9d00 + regs as u64, regs).unwrap();
+        space.set_immutable_sources(&[text_src]);
+        assert_eq!(space.set_ro_sources(&[text_src]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Caller 1 taken branch past BL (x1 = 1 -> must NOT jump into callee_tiny!).
+        cpu.state_mut().pc = TEXT_VA;
+        cpu.state_mut().x[0] = 10;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[0],
+            55,
+            "{regs:?}: caller branch past BL must not fold into callee"
+        );
+
+        // 2. Caller 1 not-taken branch -> executes inlined tiny leaf!
+        cpu.state_mut().pc = TEXT_VA;
+        cpu.state_mut().x[0] = 10;
+        cpu.state_mut().x[1] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[0],
+            17,
+            "{regs:?}: tiny leaf BL inlining result"
+        );
+        assert_eq!(
+            cpu.state().x[30],
+            TEXT_VA + 8,
+            "{regs:?}: architectural x30 preserved"
+        );
+
+        // 3. Caller 2 -> executes inlined SIMD/FP leaf with normal return.
+        cpu.state_mut().pc = TEXT_VA + 0x100;
+        cpu.state_mut().sp = STACK_VA + 0x800;
+        cpu.state_mut().x[2] = 0;
+        cpu.state_mut().x[5] = DATA_A + 0xf00;
+        cpu.state_mut().v[0] = [1, 2];
+        cpu.state_mut().v[1] = [3, 4];
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().v[0], [1 + 16 * 3, 2 + 16 * 4], "{regs:?}");
+        assert_eq!(cpu.state().x[30], TEXT_VA + 0x104, "{regs:?}");
+
+        // 4. Caller 2 with x30 tamper on stack -> STUB_RET_MISS must redirect to tamper_tgt!
+        cpu.state_mut().pc = TEXT_VA + 0x100;
+        cpu.state_mut().sp = STACK_VA + 0x800;
+        cpu.state_mut().x[2] = tamper_tgt;
+        cpu.state_mut().x[5] = DATA_A + 0xf00;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[0],
+            999,
+            "{regs:?}: tampered saved x30 in inlined leaf must redirect via STUB_RET_MISS"
+        );
+
+        // 5. R_UNGROUP inside inlined cross-page callee (x5 = DATA_A + 0xff8 straddling to DATA_B
+        //    on non-contiguous host pages!): must retire enclosing caller after 2 strikes and run cleanly!
+        for _ in 0..3 {
+            cpu.state_mut().pc = TEXT_VA + 0x100;
+            cpu.state_mut().sp = STACK_VA + 0x800;
+            cpu.state_mut().x[2] = 0;
+            cpu.state_mut().x[5] = DATA_A + 0xff8;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+            assert_eq!(
+                cpu.state().x[0],
+                0x1111_2222 + 0x3333_4444,
+                "{regs:?}: cross-page ungroup inside inlined callee"
+            );
+        }
+
+        // 6. Export to `.dbt` disk image (HEADER_FLAG_RO_SELF) and prewarm into a fresh space.
+        let image = space.export_source(&text_src, None, 1, 0).unwrap();
+        let fresh = DbtSpace::new(0x9d10 + regs as u64, regs).unwrap();
+        fresh.set_immutable_sources(&[text_src]);
+        assert_eq!(fresh.set_ro_sources(&[text_src]), UnshareResult::Ok);
+        assert!(
+            fresh.prewarm_source(&mmu, &text_src, &image).is_ok(),
+            "{regs:?}"
+        );
+        let mut dbt2 = Dbt::attach(&fresh, 0).unwrap();
+        cpu.state_mut().pc = TEXT_VA;
+        cpu.state_mut().x[0] = 20;
+        cpu.state_mut().x[1] = 0;
+        assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 27, "{regs:?}: prewarmed inlined leaf");
+
+        // 7. Revoking text_src from ro_sources retires caller so modified callee is observed!
+        write_page_words(&mut text1, 0x000, &[0x9100_3400, RET]); // add x0, x0, #13; ret
+        assert_eq!(space.set_ro_sources(&[]), UnshareResult::Ok);
+        cpu.state_mut().pc = TEXT_VA;
+        cpu.state_mut().x[0] = 10;
+        cpu.state_mut().x[1] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[0],
+            23,
+            "{regs:?}: revoking ro_sources must retire inlined caller and run updated callee"
+        );
+    }
+    trim_dbt_pool();
+}
+
+#[test]
+fn dead_adrp_elision_and_fault_precision() {
+    use appine_engine::{UnshareResult, trim_dbt_pool};
+    let _guard = lock_pool();
+    if Dbt::new().is_none() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const RO_VA: u64 = 0x2000_0000;
+    const TEXT_VA: u64 = 0x2001_0000;
+    let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+        let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+        let imm = (delta as u32) & 0x1f_ffff;
+        0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut ro_page = Box::new(Page([0; 4096]));
+        let mut text_page = Box::new(Page([0; 4096]));
+        ro_page.0[0x00..0x08].copy_from_slice(&0xfeed_face_dead_beefu64.to_le_bytes());
+        ro_page.0[0x08..0x10].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+
+        // Case 1: Dead ADRP before folded .rodata load + immediate overwrite by self-load & next ADRP.
+        //   0x00: adrp x8, RO_VA           (dead: only feeds folded ldr d0, then overwritten by movz!)
+        //   0x04: fd400100 ldr d0, [x8, #0]
+        //   0x08: movz x8, #0x42
+        //   0x0c: adrp x9, RO_VA           (dead: overwritten directly by folded ldr x9, [x9, #8]!)
+        //   0x10: f9400529 ldr x9, [x9, #8]
+        //   0x14: svc #0
+        // Case 2 (at +0x40): Intervening faulting load between ADRP and overwrite — ADRP MUST NOT
+        //   be elided so x8 == RO_VA when the fault is reported!
+        //   0x40: adrp x8, RO_VA
+        //   0x44: fd400100 ldr d0, [x8, #0]
+        //   0x48: f9400001 ldr x1, [x0]    (faults when x0 == 0!)
+        //   0x4c: movz x8, #0x99
+        //   0x50: svc #0
+        let p1 = [
+            adrp(8, TEXT_VA, RO_VA),
+            0xfd40_0100,
+            movz_x(8, 0x42),
+            adrp(9, TEXT_VA + 0x0c, RO_VA),
+            0xf940_0529,
+            SVC,
+        ];
+        let p2 = [
+            adrp(8, TEXT_VA + 0x40, RO_VA),
+            0xfd40_0100,
+            0xf940_0001, // ldr x1, [x0]
+            movz_x(8, 0x99),
+            SVC,
+        ];
+        write_page_words(&mut text_page, 0x00, &p1);
+        write_page_words(&mut text_page, 0x40, &p2);
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                RO_VA,
+                NonNull::new(ro_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text_page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+
+        let ro_src = DbtSource {
+            start: RO_VA,
+            len: 4096,
+            id: [11, 300, 0, 5555, 4096],
+        };
+        let space = DbtSpace::new(0x9e00 + regs as u64, regs).unwrap();
+        assert_eq!(space.set_ro_sources(&[ro_src]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().v[0][0], 0xfeed_face_dead_beef, "{regs:?}");
+        assert_eq!(cpu.state().x[8], 0x42, "{regs:?}");
+        assert_eq!(cpu.state().x[9], 0x1234_5678_9abc_def0, "{regs:?}");
+
+        // Fault precision check: x0 = 0 faults at TEXT_VA + 0x48, x8 MUST equal RO_VA!
+        cpu.state_mut().pc = TEXT_VA + 0x40;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[8] = 0xbad;
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: 0,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?}"
+        );
+        assert_eq!(cpu.state().pc, TEXT_VA + 0x48, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[8],
+            RO_VA,
+            "{regs:?}: ADRP before faulting load must NOT be elided"
+        );
+    }
+    trim_dbt_pool();
+}
+
+#[test]
+fn leaf_reject_cache_invalidation_and_unmapped_page_safety() {
+    use appine_engine::{UnshareResult, trim_dbt_pool};
+    let _guard = lock_pool();
+    if Dbt::new().is_none() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const TEXT_VA: u64 = 0x2010_0000;
+    let bl = |from: u64, to: u64| -> u32 {
+        let disp = ((to as i64 - from as i64) >> 2) as u32 & 0x03ff_ffff;
+        0x9400_0000 | disp
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+        let mut text0 = Box::new(Page([0; 4096]));
+        let mut text1 = Box::new(Page([0; 4096]));
+        let mut text2 = Box::new(Page([0; 4096]));
+
+        let callee_nonleaf = TEXT_VA + 0x1000;
+        let callee_inner = TEXT_VA + 0x1040;
+        let callee_lazy = TEXT_VA + 0x2000;
+
+        // Caller A (0x000) & Caller B (0x040) call callee_nonleaf.
+        write_page_words(&mut text0, 0x000, &[bl(TEXT_VA, callee_nonleaf), SVC]);
+        write_page_words(
+            &mut text0,
+            0x040,
+            &[0x9100_0400, bl(TEXT_VA + 0x044, callee_nonleaf), SVC], // add x0, x0, #1; bl
+        );
+        // Caller C (0x080) & Caller D (0x0c0) call callee_lazy (initially unmapped!).
+        write_page_words(&mut text0, 0x080, &[bl(TEXT_VA + 0x080, callee_lazy), SVC]);
+        write_page_words(
+            &mut text0,
+            0x0c0,
+            &[0x9100_0800, bl(TEXT_VA + 0x0c4, callee_lazy), SVC], // add x0, x0, #2; bl
+        );
+
+        // callee_nonleaf initially contains a nested BL (non-leaf -> rejected and cached).
+        write_page_words(
+            &mut text1,
+            0x000,
+            &[
+                0xd100_43ff, // sub sp, sp, #16
+                0xf900_03fe, // str x30, [sp]
+                bl(callee_nonleaf + 8, callee_inner),
+                0xf940_03fe, // ldr x30, [sp]
+                0x9100_43ff, // add sp, sp, #16
+                RET,
+            ],
+        );
+        write_page_words(&mut text1, 0x040, &[0x9100_1400, RET]); // add x0, x0, #5; ret
+
+        // callee_lazy is a tiny valid leaf, but page text2 is NOT mapped yet!
+        write_page_words(&mut text2, 0x000, &[0x9100_2400, RET]); // add x0, x0, #9; ret
+
+        let mut stack = Box::new(Page([0; 4096]));
+        const STACK_VA: u64 = 0x2020_0000;
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text0.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA + 0x1000,
+                NonNull::new(text1.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                STACK_VA,
+                NonNull::new(stack.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let text_src = DbtSource {
+            start: TEXT_VA,
+            len: 3 * 4096,
+            id: [99, 100, 0, 1234, 3 * 4096],
+        };
+        let space = DbtSpace::new(0x9f00 + regs as u64, regs).unwrap();
+        space.set_immutable_sources(&[text_src]);
+        assert_eq!(space.set_ro_sources(&[text_src]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Run Caller A then Caller B -> callee_nonleaf is rejected and hits leaf_reject on B.
+        cpu.state_mut().pc = TEXT_VA;
+        cpu.state_mut().sp = STACK_VA + 0x800;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 15, "{regs:?}");
+
+        cpu.state_mut().pc = TEXT_VA + 0x040;
+        cpu.state_mut().sp = STACK_VA + 0x800;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 16, "{regs:?}");
+
+        // 2. Run Caller C while callee_lazy's page is UNMAPPED: translates Caller C (cannot
+        //    inline unmapped callee) and faults at callee_lazy, without poisoning leaf_reject.
+        cpu.state_mut().pc = TEXT_VA + 0x080;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: callee_lazy,
+                access: Access::Exec,
+                kind: FaultKind::Page,
+            },
+            "{regs:?}"
+        );
+
+        // Now map text2 (WITHOUT advancing inval_seq!) and run Caller D: callee_lazy MUST inline!
+        unsafe {
+            mmu.map(
+                callee_lazy,
+                NonNull::new(text2.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+        }
+        let blocks_before = dbt.stats().blocks;
+        cpu.state_mut().pc = TEXT_VA + 0x0c0;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 21, "{regs:?}");
+        // Inlined Caller D + SVC return pad = 2 blocks (no separate block compiled for callee_lazy).
+        assert_eq!(
+            dbt.stats().blocks - blocks_before,
+            2,
+            "{regs:?}: unmapped page must not poison leaf_reject cache"
+        );
+
+        // 3. Rewrite callee_nonleaf into a tiny leaf and re-register immutable_sources (bumping
+        //    inval_seq); a new caller at 0x100 must see leaf_reject invalidated and inline it!
+        write_page_words(&mut text1, 0x000, &[0x9100_1c00, RET]); // add x0, x0, #7; ret
+        write_page_words(
+            &mut text0,
+            0x100,
+            &[0x9100_0c00, bl(TEXT_VA + 0x104, callee_nonleaf), SVC], // add x0, x0, #3; bl
+        );
+        dbt.invalidate(&cpu, TEXT_VA + 0x1000, 4096);
+        space.set_immutable_sources(&[text_src]);
+        assert_eq!(space.set_ro_sources(&[text_src]), UnshareResult::Ok);
+        let blocks_before = dbt.stats().blocks;
+        cpu.state_mut().pc = TEXT_VA + 0x100;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 20, "{regs:?}");
+        assert_eq!(
+            dbt.stats().blocks - blocks_before,
+            2,
+            "{regs:?}: set_immutable_sources must invalidate leaf_reject cache"
+        );
+    }
+    trim_dbt_pool();
+}
+
+#[test]
+fn live_batch_translation_and_verified_immutable_safety() {
+    use appine_engine::trim_dbt_pool;
+    use std::sync::Arc;
+
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _guard = lock_pool();
+    trim_dbt_pool();
+
+    let add_x0 = |imm: u32| -> u32 { 0x9100_0000u32 | ((imm & 0xfff) << 10) };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        // Pages:
+        //   page0 (TEXT_VA + 0x0000): diamond/B/BL/early-term/unmapped/nonimm/cross-page start
+        //   page1 (TEXT_VA + 0x1000): cross-page continuation + callee + oversized chain part 1
+        //   page2 (TEXT_VA + 0x2000): oversized chain part 2 (exceeds LIVE_BATCH_MAX_HOST_WORDS)
+        //   page3 (TEXT_VA + 0x3000): UNMAPPED (inside text_src, tests precise fault)
+        //   nonimm (TEXT_VA + 0x8000): mapped PROT_EXEC but OUTSIDE text_src
+        const TEXT_VA: u64 = 0x7c00_0000;
+        const NONIMM_VA: u64 = TEXT_VA + 0x8000;
+        const DATA_VA: u64 = 0x7c10_0000;
+        let mut page0 = Box::new(Page([0; 4096]));
+        let mut page1 = Box::new(Page([0; 4096]));
+        let mut page2 = Box::new(Page([0; 4096]));
+        let mut nonimm = Box::new(Page([0; 4096]));
+        let mut data = Box::new(Page([0; 4096]));
+
+        let b0 = TEXT_VA;
+        let b1 = TEXT_VA + 0x040;
+        let b2 = TEXT_VA + 0x080;
+        let callee = TEXT_VA + 0x1040;
+        let early = TEXT_VA + 0x100;
+        let early_cold = TEXT_VA + 0x140;
+        let b_unmapped = TEXT_VA + 0x180;
+        let unmapped_va = TEXT_VA + 0x3000;
+        let b_nonimm = TEXT_VA + 0x1c0;
+        let cross_start = TEXT_VA + 0xff8; // 2 insns on page0, continues onto page1 + 0x000
+
+        // 1. Pure folded diamond (b0) -> b1 (BL callee -> ret pad -> b2) -> SVC.
+        //    callee has 10 insns (> 8 leaf-inline cap) so it stays a separate block and must be
+        //    batched alongside b0, b1, b1's return pad, and b2 with zero chain exits.
+        write_page_words(
+            &mut page0,
+            0x000,
+            &[
+                cbz_x(b0, b0 + 8, 1), // if x1 == 0 skip next insn
+                add_x0(1),            // x0 += 1
+                b(b0 + 8, b1),
+            ],
+        );
+        write_page_words(
+            &mut page0,
+            0x040,
+            &[
+                add_x0(2),
+                bl(b1 + 4, callee),
+                add_x0(4), // return pad at b1 + 8
+                b(b1 + 12, b2),
+            ],
+        );
+        write_page_words(&mut page0, 0x080, &[add_x0(16), SVC]);
+        write_page_words(
+            &mut page1,
+            0x040,
+            &[
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(1),
+                add_x0(0),
+                RET,
+            ],
+        );
+
+        // 2. Folded early terminator (FWD_DEAD_TERM): `cbz x1, +8; ret; b early_cold`
+        //    Must NOT set PREP_FOLLOW_UNCOND and must NOT speculatively translate early_cold.
+        write_page_words(
+            &mut page0,
+            0x100,
+            &[cbz_x(early, early + 8, 1), RET, b(early + 8, early_cold)],
+        );
+        write_page_words(&mut page0, 0x140, &[add_x0(99), SVC]);
+
+        // 3. Branch to unmapped page inside text_src (must fault precisely after add_x0(3)).
+        write_page_words(
+            &mut page0,
+            0x180,
+            &[add_x0(3), b(b_unmapped + 4, unmapped_va)],
+        );
+
+        // 4. Branch to mapped non-immutable page outside text_src (must NOT batch nonimm).
+        write_page_words(&mut page0, 0x1c0, &[add_x0(5), b(b_nonimm + 4, NONIMM_VA)]);
+        write_page_words(&mut nonimm, 0x000, &[add_x0(7), SVC]);
+
+        // 5. Cross-page straight-line block inside text_src.
+        write_page_words(&mut page0, 0xff8, &[add_x0(11), add_x0(13)]);
+        write_page_words(&mut page1, 0x000, &[add_x0(17), SVC]);
+
+        // 6. Chain of 6 large blocks (each ~120 distinct memops -> ~900+ host words each) linked
+        //    via `B` so total host words exceed LIVE_BATCH_MAX_HOST_WORDS (4096), exercising the
+        //    `scratch_tail_used` slice-1 fallback without overflowing t->batch_scratch.
+        let big_addrs = [
+            TEXT_VA + 0x1200,
+            TEXT_VA + 0x1400,
+            TEXT_VA + 0x1600,
+            TEXT_VA + 0x1800,
+            TEXT_VA + 0x2000,
+            TEXT_VA + 0x2200,
+        ];
+        // Build each block with alternating LDR from [x2] + ADD x2, x2, #8 (ungrouped-ish /
+        // sizeable host code) or non-grouped LDR X3, [X4] with volatile base updates so each block
+        // emits ~800-1100 host words (> 4096 combined across 6 blocks).
+        for (bi, &va) in big_addrs.iter().enumerate() {
+            let mut body = Vec::new();
+            // 110 pairs of `eor x4, x4, #0; ldr x3, [x4]; add x0, x0, #1` -> each LDR gets its own
+            // inline TLB check + refill stub (~10-12 host words/load => ~1100+ host words/block).
+            for _ in 0..38 {
+                body.push(0x9100_0400); // add x0, x0, #1
+                body.push(0xf940_0083); // ldr x3, [x4]
+                body.push(0xca05_0084); // eor x4, x4, x5 (x5 == 0, breaks affine/group tracking)
+            }
+            if bi + 1 < big_addrs.len() {
+                body.push(b(va + (body.len() as u64) * 4, big_addrs[bi + 1]));
+            } else {
+                body.push(SVC);
+            }
+            if va < TEXT_VA + 0x2000 {
+                write_page_words(&mut page1, (va - (TEXT_VA + 0x1000)) as usize, &body);
+            } else {
+                write_page_words(&mut page2, (va - (TEXT_VA + 0x2000)) as usize, &body);
+            }
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(page0.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA + 0x1000,
+                NonNull::new(page1.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TEXT_VA + 0x2000,
+                NonNull::new(page2.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                NONIMM_VA,
+                NonNull::new(nonimm.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                DATA_VA,
+                NonNull::new(data.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let text_src = DbtSource {
+            start: TEXT_VA,
+            len: 4 * 4096,
+            id: [77, 88, 0, 1337, 4 * 4096],
+        };
+        let space = DbtSpace::new(0x7c00 + regs as u64, regs).unwrap();
+        space.set_immutable_sources(&[text_src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Entire diamond + B + BL + callee + ret-pad + b2 chain compiles & links in ONE batch.
+        cpu.state_mut().pc = b0;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 1 + 2 + 8 + 4 + 16, "{regs:?}");
+        assert_eq!(
+            dbt.stats().exits_chain,
+            0,
+            "{regs:?}: unconditional diamond/B/BL chain must batch with 0 chain exits"
+        );
+        assert_eq!(
+            dbt.stats().blocks,
+            5,
+            "{regs:?}: b0, b1, callee, ret-pad, b2"
+        );
+
+        // 2. Folded early-return block must NOT speculatively batch `early_cold`.
+        let blocks_before = dbt.stats().blocks;
+        cpu.state_mut().pc = early;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 1; // takes RET (jumps to b2 via x30)
+        cpu.state_mut().x[30] = b2;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 16, "{regs:?}");
+        assert_eq!(
+            dbt.stats().blocks - blocks_before,
+            1,
+            "{regs:?}: folded early terminator must not batch cold target"
+        );
+
+        // 3. Unmapped target inside text_src stops batching and faults precisely.
+        cpu.state_mut().pc = b_unmapped;
+        cpu.state_mut().x[0] = 10;
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: unmapped_va,
+                access: Access::Exec,
+                kind: FaultKind::Page,
+            },
+            "{regs:?}"
+        );
+        assert_eq!(
+            cpu.state().x[0],
+            13,
+            "{regs:?}: prefix before unmapped branch must run"
+        );
+
+        // 4. Non-immutable target outside text_src is NOT batched, then runs cleanly.
+        let chains_before = dbt.stats().exits_chain;
+        cpu.state_mut().pc = b_nonimm;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 12, "{regs:?}");
+        assert!(
+            dbt.stats().exits_chain > chains_before,
+            "{regs:?}: non-immutable target must not be speculatively live-batched"
+        );
+
+        // 5. Cross-page immutable block executes and invalidates cleanly (revoking verified_immutable).
+        cpu.state_mut().pc = cross_start;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(cpu.state().x[0], 11 + 13 + 17, "{regs:?}");
+        write_page_words(&mut page1, 0x000, &[add_x0(29), SVC]);
+        dbt.invalidate(&cpu, TEXT_VA + 0x1000, 4096);
+        cpu.state_mut().pc = cross_start;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[0],
+            11 + 13 + 29,
+            "{regs:?}: invalidate() must revoke verified_immutable and observe mutated page1"
+        );
+
+        // 6. Oversized batch chain (> 4096 combined host words) executes cleanly without overflow.
+        space.set_immutable_sources(&[text_src]);
+        cpu.state_mut().pc = big_addrs[0];
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[4] = DATA_VA;
+        cpu.state_mut().x[5] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[0],
+            (big_addrs.len() as u64) * 38,
+            "{regs:?}: oversized live batch must not overflow t->batch_scratch"
+        );
+
+        // 7. Second space hits anonymous templates.arena with verified_immutable fast path, and
+        //    clearing set_immutable_sources(&[]) revokes it cleanly.
+        {
+            let s2 = DbtSpace::new(0x7c40 + regs as u64, regs).unwrap();
+            s2.set_immutable_sources(&[text_src]);
+            let mut dbt2 = Dbt::attach(&s2, 0).unwrap();
+            cpu.state_mut().pc = b0;
+            cpu.state_mut().x[0] = 0;
+            cpu.state_mut().x[1] = 1;
+            assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+            assert_eq!(cpu.state().x[0], 1 + 2 + 8 + 4 + 16, "{regs:?}");
+            assert!(
+                dbt2.stats().blocks_shared >= 1,
+                "{regs:?}: second space should reuse templates from live-batched space"
+            );
+            s2.set_immutable_sources(&[]);
+            dbt2.flush();
+            write_page_words(&mut page0, 0x080, &[add_x0(32), SVC]);
+            cpu.state_mut().pc = b0;
+            cpu.state_mut().x[0] = 0;
+            cpu.state_mut().x[1] = 1;
+            assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 }, "{regs:?}");
+            assert_eq!(cpu.state().x[0], 1 + 2 + 8 + 4 + 32, "{regs:?}");
+            write_page_words(&mut page0, 0x080, &[add_x0(16), SVC]);
+        }
+
+        // 8. Multithreaded (!alone) live batching + verified_immutable + concurrent flush/invalidate.
+        let mt_space = Arc::new(DbtSpace::new(0x7c80 + regs as u64, regs).unwrap());
+        mt_space.set_immutable_sources(&[text_src]);
+        let p0 = page0.0.as_mut_ptr() as usize;
+        let p1 = page1.0.as_mut_ptr() as usize;
+        let p2 = page2.0.as_mut_ptr() as usize;
+        let d0 = data.0.as_mut_ptr() as usize;
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|s| {
+            for tid in 0..4usize {
+                let mt_space = Arc::clone(&mt_space);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let mut lmmu = Mmu::new();
+                    unsafe {
+                        lmmu.map(
+                            TEXT_VA,
+                            NonNull::new(p0 as *mut u8).unwrap(),
+                            4096,
+                            prot::READ | prot::EXEC,
+                        )
+                        .unwrap();
+                        lmmu.map(
+                            TEXT_VA + 0x1000,
+                            NonNull::new(p1 as *mut u8).unwrap(),
+                            4096,
+                            prot::READ | prot::EXEC,
+                        )
+                        .unwrap();
+                        lmmu.map(
+                            TEXT_VA + 0x2000,
+                            NonNull::new(p2 as *mut u8).unwrap(),
+                            4096,
+                            prot::READ | prot::EXEC,
+                        )
+                        .unwrap();
+                        lmmu.map(
+                            DATA_VA,
+                            NonNull::new(d0 as *mut u8).unwrap(),
+                            4096,
+                            prot::READ | prot::WRITE,
+                        )
+                        .unwrap();
+                    }
+                    let mut ldbt = Dbt::attach(&mt_space, 0).unwrap();
+                    let mut lcpu = unsafe { Cpu::new(&lmmu) };
+                    let run_to_svc = |dbt: &mut Dbt, cpu: &mut Cpu| {
+                        loop {
+                            let exit = dbt.run(cpu);
+                            if exit != Exit::Kick {
+                                return exit;
+                            }
+                        }
+                    };
+                    barrier.wait();
+                    for iter in 0..40 {
+                        if tid == 0 && iter % 10 == 5 {
+                            ldbt.flush();
+                        } else if tid == 1 && iter % 10 == 7 {
+                            ldbt.invalidate(&lcpu, TEXT_VA, 4096);
+                            mt_space.set_immutable_sources(&[text_src]);
+                        }
+                        lcpu.state_mut().pc = b0;
+                        lcpu.state_mut().x[0] = 0;
+                        lcpu.state_mut().x[1] = (iter & 1) as u64;
+                        assert_eq!(
+                            run_to_svc(&mut ldbt, &mut lcpu),
+                            Exit::Svc { imm: 0 },
+                            "{regs:?} tid={tid}"
+                        );
+                        let want = (iter & 1) as u64 + 2 + 8 + 4 + 16;
+                        assert_eq!(lcpu.state().x[0], want, "{regs:?} tid={tid} iter={iter}");
+
+                        lcpu.state_mut().pc = big_addrs[0];
+                        lcpu.state_mut().x[0] = 0;
+                        lcpu.state_mut().x[4] = DATA_VA;
+                        lcpu.state_mut().x[5] = 0;
+                        assert_eq!(
+                            run_to_svc(&mut ldbt, &mut lcpu),
+                            Exit::Svc { imm: 0 },
+                            "{regs:?} tid={tid}"
+                        );
+                        assert_eq!(lcpu.state().x[0], (big_addrs.len() as u64) * 38);
+                    }
+                });
+            }
+        });
+    }
+    trim_dbt_pool();
+}
+
+#[test]
+fn wave3_group_plan_fast_paths_and_fused_translate_parity() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    let _pool = lock_pool();
+
+    let ldr_x =
+        |rt: u32, rn: u32, imm: u32| -> u32 { 0xf940_0000 | ((imm / 8) << 10) | (rn << 5) | rt };
+    let str_x =
+        |rt: u32, rn: u32, imm: u32| -> u32 { 0xf900_0000 | ((imm / 8) << 10) | (rn << 5) | rt };
+    let ldr_x_post = |rt: u32, rn: u32, imm: i32| -> u32 {
+        0xf840_0400 | (((imm as u32) & 0x1ff) << 12) | (rn << 5) | rt
+    };
+    let add_x = |rd: u32, rn: u32, rm: u32| -> u32 { 0x8b00_0000 | (rm << 16) | (rn << 5) | rd };
+    let add_x_imm =
+        |rd: u32, rn: u32, imm: u32| -> u32 { 0x9100_0000 | (imm << 10) | (rn << 5) | rd };
+    let add_w_imm =
+        |rd: u32, rn: u32, imm: u32| -> u32 { 0x1100_0000 | (imm << 10) | (rn << 5) | rd };
+    let mov_x = |rd: u32, rm: u32| -> u32 { 0xaa00_03e0 | (rm << 16) | rd };
+    let madd_x = |rd: u32, rn: u32, rm: u32, ra: u32| -> u32 {
+        0x9b00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+    };
+    let adr = |rd: u32, off_bytes: i32| -> u32 {
+        let imm = off_bytes as u32;
+        0x1000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7_ffff) << 5) | rd
+    };
+    let br = |rn: u32| -> u32 { 0xd61f_0000 | (rn << 5) };
+    let mrs_tpidr = |rt: u32| -> u32 { 0xd53b_d040 | rt };
+    let msr_tpidr = |rt: u32| -> u32 { 0xd51b_d040 | rt };
+    let prfm_pldl1keep = |rn: u32, imm: u32| -> u32 { 0xf980_0000 | ((imm / 8) << 10) | (rn << 5) };
+    let nop: u32 = 0xd503_201f;
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        // Pick 3 distinct stolen regs for each convention (Default: 16/17/27; Go: 21/22/23).
+        let (s0, s1, s2) = match regs {
+            DbtRegs::Default => (16u32, 17u32, 27u32),
+            DbtRegs::Go => (21u32, 22u32, 23u32),
+        };
+
+        let mut g = Guest::with_data_pattern(|p, i| ((p * 37 + i * 3) & 0xff) as u8);
+        for slot in 0..8usize {
+            let val = 0x1000_0000_0000_0000u64 + (slot as u64 + 1) * 0x11;
+            let bytes = val.to_le_bytes();
+            g.pages[DATA_HOST_PAGES[0]].0[slot * 8..(slot + 1) * 8].copy_from_slice(&bytes);
+        }
+        // Store DATA + 16 at [DATA + 0] so `ldr x0, [x0, #0]` self-overwrite points to valid data.
+        g.pages[DATA_HOST_PAGES[0]].0[0..8].copy_from_slice(&(DATA + 16).to_le_bytes());
+
+        // Block 1: 3-stolen ADD + 4-operand MADD (3rd stolen reg in Ra bits[14:10]) between
+        // grouped accesses, plus intervening different-base LDR/STR, PRFM, and trailing ALU tail.
+        let b1 = CODE + 0x100;
+        let b1_insns = [
+            ldr_x(1, 0, 8),        // leader on x0
+            add_x(s0, s1, s2),     // 3 distinct stolen regs -> uses_t2 must spill T2
+            ldr_x(2, 0, 16),       // member 1 (reloads spilled group base)
+            madd_x(3, s0, s1, s2), // 4 operands, 3 distinct stolen regs incl. Ra (pos 10)
+            prfm_pldl1keep(0, 24), // prefetch (no-op in uimm fast path)
+            ldr_x(4, 5, 0),        // different-base LDR (clobbers T2, does not kill x0)
+            str_x(4, 5, 8),        // different-base STR
+            ldr_x(6, 0, 24),       // member 2 (grouped with leader)
+            add_x_imm(7, 1, 5),    // trailing non-memop ALU tail past last_mem_idx
+            add_x(7, 7, 2),
+            add_x(7, 7, 6),
+            SVC,
+        ];
+        g.code(b1, &b1_insns);
+
+        // Block 2: self-overwriting leader WITH affine alias (must still group!) vs WITHOUT alias
+        // (early-outs with alias_mask == 0).
+        let b2 = CODE + 0x200;
+        let b2_insns = [
+            mov_x(8, 0),    // x8 = x0 (affine alias)
+            ldr_x(0, 0, 0), // overwrites x0, but x8 remains live in alias_mask!
+            ldr_x(9, 8, 8), // joins leader via x8 alias
+            ldr_x(0, 0, 0), // final memop AND self-overwriting (last_mem_idx + alias_mask==0)
+            SVC,
+        ];
+        g.code(b2, &b2_insns);
+
+        // Block 3: folded forward diamond (has_fwd == true) exercising plan_affine_uimm_step on
+        // the forward-branch grouping path + non-matching uimm load/store in the arm.
+        let b3 = CODE + 0x300;
+        let b3_join = b3 + 4 * 5;
+        let b3_insns = [
+            ldr_x(1, 0, 8),                          // 0: leader on x0 (dominates join)
+            imm19(0x3400_0000, b3 + 4, b3_join, 10), // 1: CBZ x10, b3_join
+            ldr_x(2, 5, 0),                          // 2: arm different-base uimm load
+            add_x_imm(11, 2, 1),                     // 3: arm ALU
+            str_x(11, 5, 16),                        // 4: arm different-base uimm store
+            ldr_x(3, 0, 24),                         // 5: join member on x0 (grouped with 0)
+            SVC,
+        ];
+        g.code(b3, &b3_insns);
+
+        // Block 4: fused konst & affine tracking across ADR, 64-bit/32-bit ADD, MOV XZR, M_POST,
+        // MRS/MSR TPIDR_EL0, HINT, and indirect BR on a constant target.
+        let b4 = CODE + 0x400;
+        let b4_target = CODE + 0x480;
+        let b4_insns = [
+            adr(1, 0x80),        // x1 = b4_target (konst)
+            add_x_imm(2, 1, 0),  // x2 = b4_target (konst + affine)
+            mov_x(3, 2),         // x3 = b4_target (konst + affine)
+            add_w_imm(1, 1, 4),  // 32-bit ADD kills konst/affine on x1
+            mov_x(2, 31),        // MOV X2, XZR kills konst/affine on x2
+            ldr_x_post(4, 0, 8), // M_POST updates affine on x0
+            ldr_x(6, 0, 0),      // reads [orig_x0 + 8]
+            nop,                 // HINT preserves konst on x3
+            mrs_tpidr(12),       // MRS kills x12 only (x3 stays konst)
+            br(3),               // const BR directly chains to b4_target
+        ];
+        g.code(b4, &b4_insns);
+        let b4_t_insns = [
+            msr_tpidr(12), // MSR clears konst/affine conservatively
+            SVC,
+        ];
+        g.code(b4_target, &b4_t_insns);
+
+        let mut dbt = Dbt::with_regs(regs).unwrap();
+        let grouped_before = dbt.stats().insns_grouped;
+        {
+            let mut run_and_compare = |pc: u64, x10: u64| {
+                let mut t0_cpu = unsafe { Cpu::new(&g.mmu) };
+                t0_cpu.state_mut().sp = STACK;
+                t0_cpu.state_mut().pc = pc;
+                t0_cpu.state_mut().x[0] = DATA;
+                t0_cpu.state_mut().x[5] = DATA + 0x20;
+                t0_cpu.state_mut().x[10] = x10;
+                t0_cpu.state_mut().x[s0 as usize] = 3;
+                t0_cpu.state_mut().x[s1 as usize] = 5;
+                t0_cpu.state_mut().x[s2 as usize] = 7;
+                t0_cpu.state_mut().tpidr_el0 = 0xdead_beef;
+                assert_eq!(t0_cpu.run(), Exit::Svc { imm: 0 });
+
+                g.cpu.state_mut().sp = STACK;
+                g.cpu.state_mut().pc = pc;
+                g.cpu.state_mut().x = [0; 31];
+                g.cpu.state_mut().x[0] = DATA;
+                g.cpu.state_mut().x[5] = DATA + 0x20;
+                g.cpu.state_mut().x[10] = x10;
+                g.cpu.state_mut().x[s0 as usize] = 3;
+                g.cpu.state_mut().x[s1 as usize] = 5;
+                g.cpu.state_mut().x[s2 as usize] = 7;
+                g.cpu.state_mut().tpidr_el0 = 0xdead_beef;
+                run_to_svc(&mut dbt, &mut g.cpu);
+
+                assert_eq!(
+                    g.cpu.state().x,
+                    t0_cpu.state().x,
+                    "{regs:?} pc={pc:#x} x10={x10}"
+                );
+                assert_eq!(
+                    g.cpu.state().tpidr_el0,
+                    t0_cpu.state().tpidr_el0,
+                    "{regs:?} pc={pc:#x}"
+                );
+            };
+
+            run_and_compare(b1, 0);
+            run_and_compare(b2, 0);
+            run_and_compare(b3, 0);
+            run_and_compare(b3, 1);
+            run_and_compare(b4, 0);
+        }
+        assert!(
+            dbt.stats().insns_grouped >= grouped_before + 4,
+            "{regs:?} expected grouped members across b1/b2/b3, got {}",
+            dbt.stats().insns_grouped - grouped_before
+        );
+
+        // Verify Tier 0 / Tier 1 whitelist parity on invalid encodings across every fused arm of
+        // dbt_translate_insn().
+        let bad_insns: &[u32] = &[
+            0x0000_0000, // unallocated (top = 0)
+            0xffc0_0000, // uimm LDR/STR invalid (size=3, opc=3)
+            0xe940_0000, // LDP invalid (opc=3)
+            0x6840_0000, // LDPSW non-temporal invalid (opc=1, idx=0)
+            0xf880_0400, // pre/post PRFUM invalid (sz=3, opc=2, op=1)
+            0xf861_0800, // reg-offset invalid option (opt=0)
+            0x9180_0000, // dp_imm g=3 reserved
+            0x1240_0000, // 32-bit logical imm N=1 invalid
+            0x9280_0000, // MOV opc=1 invalid
+            0xf340_0000, // SBFM/BFM/UBFM opc=3 invalid
+            0x93a0_0000, // EXTR o0=1 invalid
+            0x0a00_8000, // 32-bit logical shifted reg imm6>=32 invalid
+            0x0b60_0000, // ADD shifted reg shift=3 invalid
+            0x8b20_5000, // ADD extended reg imm3=5 invalid
+            0xda80_0800, // CSEL op2=4 bit 11 set invalid
+            0xfa40_0010, // CCMP bit 4 set invalid
+            0x9ac0_0000, // 2-source invalid opc=0
+            0xd530_0000, // unallocated sysreg read
+            0xd420_0020, // BRK #1
+            0xd400_0021, // SVC #1
+        ];
+        for (idx, &bad) in bad_insns.iter().enumerate() {
+            let pc = CODE + 0x800 + (idx as u64) * 8;
+            g.code(pc, &[bad, SVC]);
+
+            let mut t0_cpu = unsafe { Cpu::new(&g.mmu) };
+            t0_cpu.state_mut().sp = STACK;
+            t0_cpu.state_mut().pc = pc;
+            let t0_exit = t0_cpu.run();
+
+            g.cpu.state_mut().sp = STACK;
+            g.cpu.state_mut().pc = pc;
+            let t1_exit = loop {
+                let e = dbt.run(&mut g.cpu);
+                if e != Exit::Kick {
+                    break e;
+                }
+            };
+            assert_eq!(
+                t1_exit, t0_exit,
+                "{regs:?} Tier 1/0 parity mismatch for insn {bad:#010x}"
+            );
+        }
+    }
+    appine_engine::trim_dbt_pool();
+}
+
+#[test]
+fn wave4a_prefault_accounting_pool_trim_and_flush_safety() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    if run_isolated_in_subprocess("wave4a_prefault_accounting_pool_trim_and_flush_safety") {
+        return;
+    }
+    let _pool = lock_pool();
+    appine_engine::trim_dbt_pool();
+    appine_engine::unmap_written_code();
+
+    // Build 128 guest pages (512 KiB) containing 16,384 distinct 8-insn blocks chained via direct
+    // branches. Executing all 16,384 blocks drives:
+    //   - d->cache past the 512 KiB prefault threshold (>2 MiB host code, RW+RX MADV_POPULATE_*),
+    //   - templates.arena past 512 KiB (>2 MiB templates, 128 KiB MADV_POPULATE_WRITE),
+    //   - d->table through 2^12 -> 2^15 table_rebuild (chunked MADV_POPULATE_WRITE),
+    //   - d->blocks (>512 KiB) and d->words (>512 KiB) past the 256 KiB linear prefault threshold.
+    const NPAGES: usize = 128;
+    const BLOCKS_PER_PAGE: usize = 128; // 128 * 32 B = 4096 B
+    const NBLOCKS: usize = NPAGES * BLOCKS_PER_PAGE;
+    const BASE: u64 = 0x2000_0000;
+
+    let mut mmu = Mmu::new();
+    let mut pages = Vec::with_capacity(NPAGES);
+    for p in 0..NPAGES {
+        let mut page = Box::new(Page([0; 4096]));
+        for b in 0..BLOCKS_PER_PAGE {
+            let idx = p * BLOCKS_PER_PAGE + b;
+            let off = b * 32;
+            let is_last = idx + 1 == NBLOCKS;
+            // 7 arithmetic instructions + direct branch to next block (or SVC on final block).
+            let insns: [u32; 8] = [
+                0x9100_0400, // add x0, x0, #1
+                0x9100_0821, // add x1, x1, #2
+                0xd280_0002, // mov x2, #0
+                0x8b01_0042, // add x2, x2, x1
+                0x9100_0c63, // add x3, x3, #3
+                0xca02_0063, // eor x3, x3, x2
+                0x9100_0484, // add x4, x4, #1
+                if is_last {
+                    SVC
+                } else {
+                    0x1400_0001 // b +4 (next 32-byte block)
+                },
+            ];
+            for (k, &w) in insns.iter().enumerate() {
+                page.0[off + k * 4..off + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let va = BASE + (p as u64) * 4096;
+        unsafe {
+            mmu.map(
+                va,
+                NonNull::new(page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+        }
+        .unwrap();
+        pages.push(page);
+    }
+
+    let run_chain = |dbt: &mut Dbt, mmu: &Mmu, start_block: usize| -> u64 {
+        let mut cpu = unsafe { Cpu::new(mmu) };
+        cpu.state_mut().pc = BASE + (start_block as u64) * 32;
+        cpu.state_mut().sp = STACK;
+        run_to_svc(dbt, &mut cpu);
+        cpu.state().x[0]
+    };
+
+    // Pass 1: grow past all prefault thresholds and verify written_code_bytes() / unmap_written_code().
+    let key = 0x5741_5645_3441u64;
+    {
+        let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+        assert!(
+            appine_engine::written_code_bytes() >= 512 * 1024,
+            "prefaulted RW code-cache pages must be accounted in written_code_bytes()"
+        );
+        appine_engine::unmap_written_code();
+        assert_eq!(
+            appine_engine::written_code_bytes(),
+            0,
+            "unmap_written_code() must drop all accounted prefaulted RW pages"
+        );
+
+        // Re-execute after unmap_written_code() and after an explicit flush().
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+        dbt.flush();
+        assert_eq!(run_chain(&mut dbt, &mmu, NBLOCKS - 2048), 2048);
+    } // returns to warm pool (keep == true), trimming any unused prefault tail
+
+    // Pass 2: reuse the pooled space (same key), then execute the full chain past the trimmed tail.
+    {
+        let space = DbtSpace::new(key, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+    }
+
+    // Pass 3: non-kept space (key == 0) exercises !keep full release + prefault cursor reset.
+    {
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+    }
+
+    // Pass 4: advance into Arena B and drive past its 512 KiB prefault threshold, verifying
+    // Arena B RW+RX prefault accounting, unmap_written_code(), and !keep reclamation.
+    {
+        unsafe extern "C" {
+            fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut core::ffi::c_void);
+        }
+        let space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+        assert_eq!(run_chain(&mut dbt, &mmu, 0), NBLOCKS as u64);
+        assert!(
+            appine_engine::written_code_bytes() >= 512 * 1024,
+            "prefaulted Arena B RW pages must be accounted in written_code_bytes()"
+        );
+        appine_engine::unmap_written_code();
+        assert_eq!(appine_engine::written_code_bytes(), 0);
+    }
+
+    // Trim the pool + template arena (reclaiming prefaulted template pages) and run once more.
+    appine_engine::trim_dbt_pool();
+    appine_engine::unmap_written_code();
+    assert_eq!(appine_engine::written_code_bytes(), 0);
+    {
+        let space = DbtSpace::new(0, DbtRegs::Go).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert_eq!(run_chain(&mut dbt, &mmu, NBLOCKS - 4096), 4096);
+    }
+    appine_engine::trim_dbt_pool();
+    drop(pages);
+}
+
+#[test]
+fn d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    if run_isolated_in_subprocess("d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim")
+    {
+        return;
+    }
+    let _pool = lock_pool();
+    appine_engine::trim_dbt_pool();
+    appine_engine::unmap_written_code();
+    unsafe extern "C" {
+        fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut core::ffi::c_void);
+        fn appine_dbt_veneer_count_for_test(dbt: *const core::ffi::c_void) -> usize;
+    }
+
+    const BASE: u64 = 0x5000_0000;
+    const STACK: u64 = 0x5100_0000;
+    const PC_A1: u64 = BASE; // Arena A callee: adds 100 to x0, checks NZCV via csel, svc
+    const PC_A2: u64 = BASE + 0x040; // Arena A caller: subs x1, x1, #1; b.eq PC_B1; svc
+    const PC_B1: u64 = BASE + 0x080; // Arena B caller/callee: adds 10 to x0, b PC_A1
+    const PC_B2: u64 = BASE + 0x0c0; // Arena B 2nd caller to PC_A1 (tests veneer deduplication)
+    const PC_FP_A: u64 = BASE + 0x100; // Arena A FP block: fadd d0, d0, d1; adds x0, x0, #1; svc
+    const PC_FP_B: u64 = BASE + 0x140; // Arena B FP block: fadd d0, d0, d1; b PC_FP_A
+
+    fn b_off(from: u64, to: u64) -> u32 {
+        0x1400_0000 | (((to.wrapping_sub(from) >> 2) as u32) & 0x03ff_ffff)
+    }
+    fn beq_off(from: u64, to: u64) -> u32 {
+        0x5400_0000 | ((((to.wrapping_sub(from) >> 2) as u32) & 0x7_ffff) << 5)
+    }
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut page = Box::new(Page([0; 4096]));
+        let mut stack = Box::new(Page([0; 4096]));
+        let write_insns = |page: &mut Page, pc: u64, insns: &[u32]| {
+            let off = (pc - BASE) as usize;
+            for (i, &w) in insns.iter().enumerate() {
+                page.0[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+
+        // PC_A1: csel x2, x3, x4, eq (observes NZCV from caller across veneer); add x0, x0, #100; svc
+        write_insns(
+            &mut page,
+            PC_A1,
+            &[
+                0x9a84_0062, // csel x2, x3, x4, eq
+                0x9101_9000, // add x0, x0, #100
+                0xd400_0001, // svc #0
+            ],
+        );
+        // PC_A2: subs x1, x1, #1; b.eq PC_B1; svc #0
+        write_insns(
+            &mut page,
+            PC_A2,
+            &[
+                0xf100_0421, // subs x1, x1, #1 (sets Z=1 when x1==1)
+                beq_off(PC_A2 + 4, PC_B1),
+                0xd400_0001, // svc #0
+            ],
+        );
+        // PC_B1: add x0, x0, #10 (NZCV-preserving!); b PC_A1
+        write_insns(
+            &mut page,
+            PC_B1,
+            &[
+                0x9100_2800, // add x0, x0, #10
+                b_off(PC_B1 + 4, PC_A1),
+            ],
+        );
+        // PC_B2: add x0, x0, #20; b PC_A1 (second cross-half caller to same target PC_A1)
+        write_insns(
+            &mut page,
+            PC_B2,
+            &[
+                0x9100_5000, // add x0, x0, #20
+                b_off(PC_B2 + 4, PC_A1),
+            ],
+        );
+        // PC_FP_A: fadd d0, d0, d1; csel x2, x3, x4, eq; svc #0
+        write_insns(
+            &mut page,
+            PC_FP_A,
+            &[
+                0x1e61_2800, // fadd d0, d0, d1
+                0x9a84_0062, // csel x2, x3, x4, eq
+                0xd400_0001, // svc #0
+            ],
+        );
+        // PC_FP_B: fadd d0, d0, d1; subs x1, x1, #1; b PC_FP_A
+        write_insns(
+            &mut page,
+            PC_FP_B,
+            &[
+                0x1e61_2800, // fadd d0, d0, d1
+                0xf100_0421, // subs x1, x1, #1
+                b_off(PC_FP_B + 8, PC_FP_A),
+            ],
+        );
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                BASE,
+                NonNull::new(page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                STACK - 4096,
+                NonNull::new(stack.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // 1. Compile PC_A1, PC_A2 (not-taken branch so PC_B1 stays uncompiled), and PC_FP_A in Arena A.
+        cpu.state_mut().pc = PC_A1;
+        cpu.state_mut().sp = STACK;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[3] = 0xaaaa;
+        cpu.state_mut().x[4] = 0xbbbb;
+        cpu.state_mut().nzcv = 0x4000_0000; // Z=1
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (101, 0xaaaa),
+            "{regs:?}"
+        );
+
+        cpu.state_mut().pc = PC_A2;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[1] = 2; // subs -> 1 (Z=0), falls through to svc
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[1], 1, "{regs:?}");
+
+        cpu.state_mut().pc = PC_FP_A;
+        cpu.state_mut().v[0] = [1.5f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [2.25f64.to_bits(), 0];
+        cpu.state_mut().nzcv = 0x4000_0000;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(f64::from_bits(cpu.state().v[0][0]), 3.75, "{regs:?}");
+        assert_eq!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) },
+            0,
+            "Arena A alone must emit zero veneers ({regs:?})"
+        );
+
+        // 2. Advance allocator into Arena B (>= 128 MiB away from Arena A).
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+
+        // 3. Compile PC_B1 in Arena B -> compile-time cross-half link to PC_A1 in Arena A!
+        cpu.state_mut().pc = PC_B1;
+        cpu.state_mut().x[0] = 5;
+        cpu.state_mut().x[3] = 0x1111;
+        cpu.state_mut().x[4] = 0x2222;
+        cpu.state_mut().nzcv = 0x4000_0000; // Z=1 must survive veneer!
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (115, 0x1111),
+            "{regs:?}"
+        );
+        let v_after_b1 = unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) };
+        assert_eq!(
+            v_after_b1, 1,
+            "PC_B1 -> PC_A1 must emit 1 center veneer ({regs:?})"
+        );
+
+        // 4. Compile PC_B2 in Arena B -> same target PC_A1 must deduplicate the existing veneer!
+        cpu.state_mut().pc = PC_B2;
+        cpu.state_mut().x[0] = 5;
+        cpu.state_mut().nzcv = 0; // Z=0 must also survive veneer!
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (125, 0x2222),
+            "{regs:?}"
+        );
+        assert_eq!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) },
+            v_after_b1,
+            "second cross-half caller to PC_A1 must reuse the deduplicated veneer ({regs:?})"
+        );
+
+        // 5. Execute PC_A2 (Arena A) with x1=1 -> runtime R_CHAIN cross-half patch A -> B (PC_B1) -> A (PC_A1)!
+        //    Attach a second thread so the unlocked !alone R_CHAIN path is exercised too.
+        let _peer = Dbt::attach(&space, 0).unwrap();
+        let chain_before = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_A2;
+        cpu.state_mut().x[0] = 7;
+        cpu.state_mut().x[1] = 1; // subs -> 0 (Z=1), takes b.eq PC_B1 -> b PC_A1
+        cpu.state_mut().x[3] = 0x3333;
+        cpu.state_mut().x[4] = 0x4444;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (117, 0x3333),
+            "{regs:?}"
+        );
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chain_before + 1,
+            "first cross-half R_CHAIN exit should patch via center veneer ({regs:?})"
+        );
+        // Second run must stay 100% in-cache via the patched veneer (zero R_CHAIN exits)!
+        cpu.state_mut().pc = PC_A2;
+        cpu.state_mut().x[0] = 8;
+        cpu.state_mut().x[1] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (118, 0x3333),
+            "{regs:?}"
+        );
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chain_before + 1,
+            "patched cross-half veneer link must execute without R_CHAIN exits ({regs:?})"
+        );
+
+        // 6. FP-to-FP cross-half link (PC_FP_B in Arena B -> PC_FP_A+4 in Arena A) preserves V0..V31 & NZCV!
+        cpu.state_mut().pc = PC_FP_B;
+        cpu.state_mut().v[0] = [10.0f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [2.5f64.to_bits(), 0];
+        cpu.state_mut().x[1] = 1; // subs -> Z=1
+        cpu.state_mut().x[3] = 0x5555;
+        cpu.state_mut().x[4] = 0x6666;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(f64::from_bits(cpu.state().v[0][0]), 15.0, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[2],
+            0x5555,
+            "NZCV must survive FP cross-half veneer ({regs:?})"
+        );
+
+        // 7. Cross-half retirement forwarding: rewrite PC_A1 (add #100 -> add #200) while cursor is
+        //    in Arena B so the forwarding stub lives in Arena B and PC_A1's Arena A entry jumps to
+        //    it via a center veneer!
+        write_insns(
+            &mut page,
+            PC_A1,
+            &[
+                0x9a84_0062, // csel x2, x3, x4, eq
+                0x9103_2000, // add x0, x0, #200
+                0xd400_0001, // svc #0
+            ],
+        );
+        dbt.invalidate(&cpu, PC_A1, 16);
+        // Calling PC_B1 (whose patched veneer still jumps to old PC_A1 in Arena A) must follow
+        // PC_A1's cross-half forwarding stub -> retranslate PC_A1 -> return +200!
+        cpu.state_mut().pc = PC_B1;
+        cpu.state_mut().x[0] = 5;
+        cpu.state_mut().nzcv = 0x4000_0000;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (215, 0x5555),
+            "{regs:?}"
+        );
+        assert_eq!(
+            dbt.stats().flushes,
+            0,
+            "cross-half retirement must not flush ({regs:?})"
+        );
+
+        // 8. Flush resets veneer island & returns allocator cleanly to Arena A, preserving routines!
+        drop(_peer);
+        dbt.flush();
+        cpu.state_mut().pc = PC_A2;
+        cpu.state_mut().x[0] = 3;
+        cpu.state_mut().x[1] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            cpu.state().x[0],
+            213,
+            "routines must remain valid after flush ({regs:?})"
+        );
+        assert_eq!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) },
+            0,
+            "flush + Arena A re-execution must reset veneer count to zero ({regs:?})"
+        );
+
+        drop(dbt);
+        drop(space);
+        appine_engine::unmap_written_code();
+        assert_eq!(appine_engine::written_code_bytes(), 0);
+    }
+    appine_engine::trim_dbt_pool();
+}
+
+#[test]
+fn d4b_cold_r_chain_stubs_arena_ab_at_entry_cas_and_reclaim() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    if run_isolated_in_subprocess("d4b_cold_r_chain_stubs_arena_ab_at_entry_cas_and_reclaim") {
+        return;
+    }
+    let _guard = lock_pool();
+    unsafe extern "C" {
+        fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut std::ffi::c_void);
+        fn appine_dbt_cold_stub_count_for_test(dbt: *const std::ffi::c_void) -> usize;
+    }
+    appine_engine::install_fault_guard();
+    appine_engine::trim_dbt_pool();
+
+    const BASE: u64 = 0x5200_0000;
+    const STACK: u64 = 0x5201_0000;
+    const PC_LEAF: u64 = BASE;
+    const PC_RESOLVED: u64 = BASE + 0x20;
+    const PC_UNRES_COND: u64 = BASE + 0x40;
+    const PC_COND_TGT: u64 = BASE + 0x60;
+    const PC_CALLER: u64 = BASE + 0x80;
+    const PC_CALLEE: u64 = BASE + 0xa0;
+    const PC_AT_ENTRY: u64 = BASE + 0xe0;
+    const PC_AT_TGT1: u64 = BASE + 0x100;
+    const PC_AT_TGT2: u64 = BASE + 0x120;
+    const PC_ARENA_B: u64 = BASE + 0x140;
+    const PC_ARENA_B_TGT: u64 = BASE + 0x160;
+
+    let b_off = |from: u64, to: u64| -> u32 {
+        0x1400_0000 | (((to.wrapping_sub(from) >> 2) as u32) & 0x03ff_ffff)
+    };
+    let bl_off = |from: u64, to: u64| -> u32 {
+        0x9400_0000 | (((to.wrapping_sub(from) >> 2) as u32) & 0x03ff_ffff)
+    };
+    let beq_off = |from: u64, to: u64| -> u32 {
+        0x5400_0000 | ((((to.wrapping_sub(from) >> 2) as u32) & 0x7ffff) << 5)
+    };
+    let write_insns = |page: &mut Page, pc: u64, insns: &[u32]| {
+        let off = (pc - BASE) as usize;
+        for (i, &w) in insns.iter().enumerate() {
+            page.0[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut page = Box::new(Page([0; 4096]));
+        let mut stack = Box::new(Page([0; 4096]));
+
+        // PC_LEAF: add x0, x0, #1; svc #0
+        write_insns(&mut page, PC_LEAF, &[0x9100_0400, SVC]);
+        // PC_RESOLVED: add x0, x0, #2; b PC_LEAF (target compiled first -> 0 cold stubs)
+        write_insns(
+            &mut page,
+            PC_RESOLVED,
+            &[0x9100_0800, b_off(PC_RESOLVED + 4, PC_LEAF)],
+        );
+        // PC_UNRES_COND: fadd d0, d0, d1; subs x1, x1, #1; b.eq PC_COND_TGT; svc #0
+        write_insns(
+            &mut page,
+            PC_UNRES_COND,
+            &[
+                0x1e61_2800, // fadd d0, d0, d1
+                0xf100_0421, // subs x1, x1, #1
+                beq_off(PC_UNRES_COND + 8, PC_COND_TGT),
+                SVC,
+            ],
+        );
+        // PC_COND_TGT: csel x2, x3, x4, eq; fadd d0, d0, d1; svc #0
+        write_insns(&mut page, PC_COND_TGT, &[0x9a84_0062, 0x1e61_2800, SVC]);
+        // PC_CALLER: bl PC_CALLEE; add x0, x0, #5; svc #0 (exercises 1-word BL landing pad!)
+        // Make PC_CALLEE 10 insns so leaf-BL inlining does not inline it.
+        write_insns(
+            &mut page,
+            PC_CALLER,
+            &[bl_off(PC_CALLER, PC_CALLEE), 0x9100_1400, SVC],
+        );
+        write_insns(
+            &mut page,
+            PC_CALLEE,
+            &[
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0x9100_0400,
+                0xd65f_03c0, // ret
+            ],
+        );
+        // PC_AT_ENTRY: single-instruction `b PC_AT_TGT1` (LINK_AT_ENTRY at code[ENTRY_CHECK_WORDS])
+        write_insns(&mut page, PC_AT_ENTRY, &[b_off(PC_AT_ENTRY, PC_AT_TGT1)]);
+        write_insns(&mut page, PC_AT_TGT1, &[0x9100_2800, SVC]); // add x0, x0, #10; svc
+        write_insns(&mut page, PC_AT_TGT2, &[0x9100_5000, SVC]); // add x0, x0, #20; svc
+        // PC_ARENA_B: subs x1, x1, #1; b.eq PC_ARENA_B_TGT; svc #0
+        write_insns(
+            &mut page,
+            PC_ARENA_B,
+            &[0xf100_0421, beq_off(PC_ARENA_B + 4, PC_ARENA_B_TGT), SVC],
+        );
+        // PC_ARENA_B_TGT: csel x2, x3, x4, eq; add x0, x0, #7; svc #0
+        write_insns(&mut page, PC_ARENA_B_TGT, &[0x9a84_0062, 0x9100_1c00, SVC]);
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                BASE,
+                NonNull::new(page.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                STACK - 4096,
+                NonNull::new(stack.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        cpu.state_mut().sp = STACK;
+
+        // 1. Pre-resolved link allocates ZERO cold stubs.
+        cpu.state_mut().pc = PC_LEAF;
+        cpu.state_mut().x[0] = 10;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 11, "{regs:?}");
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            0,
+            "{regs:?}"
+        );
+        cpu.state_mut().pc = PC_RESOLVED;
+        cpu.state_mut().x[0] = 10;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 13, "{regs:?}");
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            0,
+            "already-resolved link must allocate 0 cold stubs ({regs:?})"
+        );
+
+        // 2. Unresolved conditional branch allocates 1 cold stub, preserves NZCV & FP on exit_cold,
+        //    and patches out on first execution.
+        cpu.state_mut().pc = PC_UNRES_COND;
+        cpu.state_mut().v[0] = [1.0f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [0.5f64.to_bits(), 0];
+        cpu.state_mut().x[1] = 2; // not taken first -> compiles PC_UNRES_COND with cold stub
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            1,
+            "unresolved cond branch must allocate 1 cold stub ({regs:?})"
+        );
+        let chains = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_UNRES_COND;
+        cpu.state_mut().v[0] = [2.0f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [1.25f64.to_bits(), 0];
+        cpu.state_mut().x[1] = 1; // Z=1, takes cold stub -> exit_cold -> links to PC_COND_TGT
+        cpu.state_mut().x[3] = 0xaaaa;
+        cpu.state_mut().x[4] = 0xbbbb;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(f64::from_bits(cpu.state().v[0][0]), 4.5, "{regs:?}");
+        assert_eq!(
+            cpu.state().x[2],
+            0xaaaa,
+            "NZCV must survive exit_cold ({regs:?})"
+        );
+        assert_eq!(dbt.stats().exits_chain, chains + 1, "{regs:?}");
+        // Second taken execution must run with 0 new R_CHAIN exits.
+        cpu.state_mut().pc = PC_UNRES_COND;
+        cpu.state_mut().v[0] = [2.0f64.to_bits(), 0];
+        cpu.state_mut().v[1] = [1.25f64.to_bits(), 0];
+        cpu.state_mut().x[1] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(f64::from_bits(cpu.state().v[0][0]), 4.5, "{regs:?}");
+        assert_eq!(cpu.state().x[2], 0xaaaa, "{regs:?}");
+        assert_eq!(dbt.stats().exits_chain, chains + 1, "{regs:?}");
+
+        // 3. 1-word BL call pad links cleanly on first return and stays linked.
+        cpu.state_mut().pc = PC_CALLER;
+        cpu.state_mut().x[0] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 15, "{regs:?}");
+        let chains_bl = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_CALLER;
+        cpu.state_mut().x[0] = 2;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 16, "{regs:?}");
+        assert_eq!(dbt.stats().exits_chain, chains_bl, "{regs:?}");
+
+        // 4. LINK_AT_ENTRY (`b PC_AT_TGT1` at code[2]): patches via cold-zone CAS check and
+        //    retires cleanly when rewritten to `b PC_AT_TGT2`.
+        cpu.state_mut().pc = PC_AT_ENTRY;
+        cpu.state_mut().x[0] = 3;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 13, "{regs:?}");
+        let chains_entry = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_AT_ENTRY;
+        cpu.state_mut().x[0] = 4;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 14, "{regs:?}");
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chains_entry,
+            "LINK_AT_ENTRY cold-zone CAS must patch site ({regs:?})"
+        );
+        // Rewrite and invalidate PC_AT_ENTRY -> must retire cleanly to PC_AT_TGT2!
+        write_insns(&mut page, PC_AT_ENTRY, &[b_off(PC_AT_ENTRY, PC_AT_TGT2)]);
+        dbt.invalidate(&cpu, PC_AT_ENTRY, 4);
+        cpu.state_mut().pc = PC_AT_ENTRY;
+        cpu.state_mut().x[0] = 4;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 24, "{regs:?}");
+
+        // 5. Arena B cold stub zone: unresolved branch in Arena B routes through Arena B's top-down
+        //    cold stub -> exit_cold at 126 MiB -> patches in Arena B, then flush resets to 0.
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+        let cold_before_b = unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) };
+        cpu.state_mut().pc = PC_ARENA_B;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[1] = 2; // not taken first
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            cold_before_b + 1,
+            "Arena B unresolved branch must allocate 1 cold stub in Arena B ({regs:?})"
+        );
+        let chains_b = dbt.stats().exits_chain;
+        cpu.state_mut().pc = PC_ARENA_B;
+        cpu.state_mut().x[0] = 10;
+        cpu.state_mut().x[1] = 1; // taken -> Arena B cold stub -> exit_cold -> patches!
+        cpu.state_mut().x[3] = 0x7777;
+        cpu.state_mut().x[4] = 0x8888;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (17, 0x7777),
+            "{regs:?}"
+        );
+        assert_eq!(dbt.stats().exits_chain, chains_b + 1, "{regs:?}");
+        cpu.state_mut().pc = PC_ARENA_B;
+        cpu.state_mut().x[0] = 20;
+        cpu.state_mut().x[1] = 1;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(
+            (cpu.state().x[0], cpu.state().x[2]),
+            (27, 0x7777),
+            "{regs:?}"
+        );
+        assert_eq!(dbt.stats().exits_chain, chains_b + 1, "{regs:?}");
+
+        dbt.flush();
+        // Trigger the requested flush via a 0-link block (PC_LEAF) and verify cold zones reset to 0.
+        cpu.state_mut().pc = PC_LEAF;
+        cpu.state_mut().x[0] = 5;
+        run_to_svc(&mut dbt, &mut cpu);
+        assert_eq!(cpu.state().x[0], 6, "{regs:?}");
+        assert_eq!(
+            unsafe { appine_dbt_cold_stub_count_for_test(space.as_raw_ptr()) },
+            0,
+            "flush must reset Arena A and Arena B cold stub zones ({regs:?})"
+        );
+
+        drop(dbt);
+        drop(space);
+        appine_engine::unmap_written_code();
+        assert_eq!(appine_engine::written_code_bytes(), 0);
+    }
+    appine_engine::trim_dbt_pool();
+}
+
+#[test]
+fn rodata_fold_propagates_konst_and_relro_revocation() {
+    use appine_engine::UnshareResult;
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+
+    const TEXT_VA: u64 = 0x1000_0000;
+    const TARGET_VA: u64 = 0x1000_1000;
+    const RELRO_VA: u64 = 0x1001_0000;
+    const BSS_VA: u64 = 0x1002_0000;
+
+    const TEXT_SRC: DbtSource = DbtSource {
+        start: TEXT_VA,
+        len: 0x2000,
+        id: [70, 700, 0, 1, 0x20000],
+    };
+    const RELRO_HASH_A: u64 = 0x1234_5678_9abc_def0;
+    const RELRO_HASH_B: u64 = 0xfedc_ba98_7654_3210;
+    const RELRO_SRC_A: DbtSource = DbtSource {
+        start: RELRO_VA,
+        len: 4096,
+        id: [70, 700, DbtSpace::RO_RELRO_FLAG, RELRO_HASH_A, 4096],
+    };
+    const RELRO_SRC_B: DbtSource = DbtSource {
+        start: RELRO_VA,
+        len: 4096,
+        id: [70, 700, DbtSpace::RO_RELRO_FLAG, RELRO_HASH_B, 4096],
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut text = Box::new(Page([0; 4096]));
+        let mut target = Box::new(Page([0; 4096]));
+        let mut relro = Box::new(Page([0; 4096]));
+        let mut bss = Box::new(Page([0; 4096]));
+
+        // RELRO[0x10] = BSS_VA + 0x20 (simulating __stack_chk_guard GOT pointer)
+        // RELRO[0x18] = TARGET_VA     (simulating GOT function pointer)
+        relro.0[0x10..0x18].copy_from_slice(&(BSS_VA + 0x20).to_le_bytes());
+        relro.0[0x18..0x20].copy_from_slice(&TARGET_VA.to_le_bytes());
+        bss.0[0x20..0x28].copy_from_slice(&0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes());
+
+        // Block 1 @ TEXT_VA:
+        //   adrp x8, RELRO_VA        (+16 pages)
+        //   ldr  x8, [x8, #0x10]     -> folded to BSS_VA + 0x20, propagates konst!
+        //   ldr  x1, [x8]            -> known-address TLB deref of live BSS
+        //   adrp x16, RELRO_VA       (+16 pages)
+        //   ldr  x16, [x16, #0x18]   -> folded to TARGET_VA, propagates konst!
+        //   br   x16                 -> constant BR direct chain to TARGET_VA!
+        let adrp_x8 = 0x9000_0008 | ((16u32 >> 2) << 5);
+        let adrp_x16 = 0x9000_0010 | ((16u32 >> 2) << 5);
+        let prog = [
+            adrp_x8,
+            0xf940_0908, // ldr x8, [x8, #0x10]
+            0xf940_0101, // ldr x1, [x8]
+            adrp_x16,
+            0xf940_0e10, // ldr x16, [x16, #0x18]
+            0xd61f_0200, // br x16
+        ];
+        for (i, w) in prog.iter().enumerate() {
+            text.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Target @ TARGET_VA: add x2, x1, #7; svc #0
+        let tgt = [0x9100_1c22_u32, SVC];
+        for (i, w) in tgt.iter().enumerate() {
+            target.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                TEXT_VA,
+                NonNull::new(text.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                TARGET_VA,
+                NonNull::new(target.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                RELRO_VA,
+                NonNull::new(relro.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ,
+            )
+            .unwrap();
+            mmu.map(
+                BSS_VA,
+                NonNull::new(bss.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let space = DbtSpace::new(0, regs).unwrap();
+        space.set_immutable_sources(&[TEXT_SRC]);
+        assert_eq!(space.set_ro_sources(&[RELRO_SRC_A]), UnshareResult::Ok);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // First run translates TEXT_VA -> TARGET_VA and chains constant BR directly.
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0xaaaa_bbbb_cccc_dddd, "{regs:?}");
+        assert_eq!(cpu.state().x[2], 0xaaaa_bbbb_cccc_dde4, "{regs:?}");
+
+        // Live BSS update is observed (only the GOT pointer was folded, not the BSS deref)
+        // AND the constant BR through GOT executes with zero exits_lookup & zero exits_chain!
+        bss.0[0x20..0x28].copy_from_slice(&0x1111_2222_3333_4444_u64.to_le_bytes());
+        let chains_before = dbt.stats().exits_chain;
+        let lookup_before = dbt.stats().exits_lookup;
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0x1111_2222_3333_4444, "{regs:?}");
+        assert_eq!(cpu.state().x[2], 0x1111_2222_3333_444b, "{regs:?}");
+        assert_eq!(
+            dbt.stats().exits_chain,
+            chains_before,
+            "GOT-folded constant BR must chain directly ({regs:?})"
+        );
+        assert_eq!(
+            dbt.stats().exits_lookup,
+            lookup_before,
+            "GOT-folded constant BR must not take indirect lookup exit ({regs:?})"
+        );
+
+        // Revoking/updating RELRO_SRC_A -> RELRO_SRC_B surgically retires TEXT_VA even though
+        // TEXT_VA < RELRO_VA (zero full flush!), so updated RELRO contents take effect!
+        bss.0[0x40..0x48].copy_from_slice(&0x9999_8888_7777_6666_u64.to_le_bytes());
+        relro.0[0x10..0x18].copy_from_slice(&(BSS_VA + 0x40).to_le_bytes());
+        assert_eq!(space.set_ro_sources(&[RELRO_SRC_B]), UnshareResult::Ok);
+        assert_eq!(
+            dbt.stats().flushes,
+            0,
+            "RELRO update must retire surgically without full flush ({regs:?})"
+        );
+        cpu.tlb_flush();
+        cpu.state_mut().pc = TEXT_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            cpu.state().x[1],
+            0x9999_8888_7777_6666,
+            "surgical RELRO revocation must observe new GOT entry ({regs:?})"
+        );
+        assert_eq!(cpu.state().x[2], 0x9999_8888_7777_666d, "{regs:?}");
+    }
+    appine_engine::trim_dbt_pool();
+}
+
+#[test]
+fn folded_forward_branch_join_preserves_matching_konst_and_affine() {
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    const CODE_VA: u64 = 0x1100_0000;
+    const DATA_VA: u64 = 0x1100_4000;
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut code = Box::new(Page([0; 4096]));
+        let mut data = Box::new(Page([0; 4096]));
+        for i in 0..32u32 {
+            let off = (i as usize) * 8;
+            data.0[off..off + 8].copy_from_slice(&(0x100u64 + i as u64).to_le_bytes());
+        }
+
+        // Case 1 @ CODE_VA + 0x00: Matching affine & konst across a folded forward branch.
+        //   add x9, x8, #16        (x9 = x8 + 16)
+        //   cbz x0, +2             (skip nop)
+        //   add x3, x3, #1         (does not touch x8 or x9)
+        //   ldr x1, [x8, #0]       (join point! x9 == x8 + 16 must survive -> groups with x8!)
+        //   ldr x2, [x9, #0]       (groups with x8 via affine alias x9 = x8 + 16!)
+        //   svc #0
+        let case1 = [
+            0x9100_4109_u32, // add x9, x8, #16
+            0xb400_0040,     // cbz x0, +8
+            0x9100_0463,     // add x3, x3, #1
+            0xf940_0101,     // ldr x1, [x8, #0]
+            0xf940_0122,     // ldr x2, [x9, #0]
+            SVC,
+        ];
+        for (i, w) in case1.iter().enumerate() {
+            code.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Case 2 @ CODE_VA + 0x80: Differing affine across a folded forward branch must be killed!
+        //   add x9, x8, #16        (taken edge: x9 = x8 + 16)
+        //   cbz x0, +2
+        //   add x9, x8, #32        (fallthrough edge: x9 = x8 + 32)
+        //   ldr x1, [x8, #0]       (join point! x9 differs -> MUST NOT group x9 as x8+16!)
+        //   ldr x2, [x9, #0]
+        //   svc #0
+        let case2 = [
+            0x9100_4109_u32, // add x9, x8, #16
+            0xb400_0040,     // cbz x0, +8
+            0x9100_8109,     // add x9, x8, #32
+            0xf940_0101,     // ldr x1, [x8, #0]
+            0xf940_0122,     // ldr x2, [x9, #0]
+            SVC,
+        ];
+        for (i, w) in case2.iter().enumerate() {
+            code.0[0x80 + i * 4..0x80 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // Case 3 @ CODE_VA + 0x100: Matching vs differing konst across folded forward branch.
+        //   adrp x10, DATA_VA      (+4 pages)
+        //   adrp x11, DATA_VA      (+4 pages)
+        //   cbz  x0, +2
+        //   add  x11, x11, #64     (x11 differs; x10 still DATA_VA on both edges!)
+        //   ldr  x1, [x10, #8]     (join: x10 known == DATA_VA)
+        //   ldr  x2, [x11, #8]     (join: x11 killed -> reads DATA_VA+8 when x0==0, +72 when x0!=0)
+        //   svc  #0
+        let adrp_x10 = 0x9000_000a | ((4u32 >> 2) << 5);
+        let adrp_x11 = 0x9000_000b | ((4u32 >> 2) << 5);
+        let case3 = [
+            adrp_x10,
+            adrp_x11,
+            0xb400_0040, // cbz x0, +8
+            0x9101_016b, // add x11, x11, #64
+            0xf940_0541, // ldr x1, [x10, #8]
+            0xf940_0562, // ldr x2, [x11, #8]
+            SVC,
+        ];
+        for (i, w) in case3.iter().enumerate() {
+            code.0[0x100 + i * 4..0x100 + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            mmu.map(
+                CODE_VA,
+                NonNull::new(code.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::EXEC,
+            )
+            .unwrap();
+            mmu.map(
+                DATA_VA,
+                NonNull::new(data.0.as_mut_ptr()).unwrap(),
+                4096,
+                prot::READ | prot::WRITE,
+            )
+            .unwrap();
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // Case 1: x8 and x9 group across the join!
+        let grp_before = dbt.stats().insns_grouped;
+        cpu.state_mut().pc = CODE_VA;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[3] = 10;
+        cpu.state_mut().x[8] = DATA_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2], cpu.state().x[3]),
+            (0x100, 0x102, 10)
+        );
+        assert!(
+            dbt.stats().insns_grouped > grp_before,
+            "matching affine alias must survive folded forward-branch join ({regs:?})"
+        );
+        cpu.state_mut().pc = CODE_VA;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[3] = 10;
+        cpu.state_mut().x[8] = DATA_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2], cpu.state().x[3]),
+            (0x100, 0x102, 11)
+        );
+
+        // Case 2: differing affine alias is killed at join -> both paths read exact slots.
+        cpu.state_mut().pc = CODE_VA + 0x80;
+        cpu.state_mut().x[0] = 0;
+        cpu.state_mut().x[8] = DATA_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2]),
+            (0x100, 0x102),
+            "{regs:?}"
+        );
+        cpu.state_mut().pc = CODE_VA + 0x80;
+        cpu.state_mut().x[0] = 1;
+        cpu.state_mut().x[8] = DATA_VA;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2]),
+            (0x100, 0x104),
+            "{regs:?}"
+        );
+
+        // Case 3: matching vs differing konst across join.
+        cpu.state_mut().pc = CODE_VA + 0x100;
+        cpu.state_mut().x[0] = 0;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2]),
+            (0x101, 0x101),
+            "{regs:?}"
+        );
+        cpu.state_mut().pc = CODE_VA + 0x100;
+        cpu.state_mut().x[0] = 1;
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            (cpu.state().x[1], cpu.state().x[2]),
+            (0x101, 0x109),
+            "{regs:?}"
+        );
+    }
+    appine_engine::trim_dbt_pool();
+}
+
+#[test]
+fn code_group_private_invalidate_preserves_other_members() {
+    let Some(space) = DbtSpace::new(0, DbtRegs::Default) else {
+        return;
+    };
+    let tag1 = space.new_tag().unwrap();
+    let tag2 = space.new_tag().unwrap();
+    const SHARED_CODE: u64 = CODE;
+    const IVAU_CODE: u64 = CODE + 0x40;
+    const PRIV_CODE: u64 = CODE + PAGE_SIZE;
+    space.share(&[DbtSource {
+        start: SHARED_CODE,
+        len: PAGE_SIZE,
+        id: [1, 2, 3, 4, 5],
+    }]);
+
+    let mut g1 = Guest::new();
+    let mut g2 = Guest::new();
+    for g in [&mut g1, &mut g2] {
+        g.code(SHARED_CODE, &[movz_x0(77), SVC]);
+        g.code(IVAU_CODE, &[0xd50b_7521, 0xd503_3b9f, SVC]); // ic ivau, x1; dsb ish; svc #0
+    }
+    g1.code(PRIV_CODE, &[movz_x0(111), SVC]);
+    g2.code(PRIV_CODE, &[movz_x0(222), SVC]);
+
+    let mut dbt1 = Dbt::attach(&space, tag1).unwrap();
+    let mut dbt2 = Dbt::attach(&space, tag2).unwrap();
+
+    let run_pc = |dbt: &mut Dbt, g: &mut Guest, pc: u64| -> u64 {
+        g.cpu.state_mut().pc = pc;
+        run_to_svc(dbt, &mut g.cpu);
+        g.cpu.state().x[0]
+    };
+
+    assert_eq!(run_pc(&mut dbt1, &mut g1, SHARED_CODE), 77);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 77);
+    assert_eq!(run_pc(&mut dbt1, &mut g1, PRIV_CODE), 111);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, PRIV_CODE), 222);
+
+    let m2_blocks_before = dbt2.stats().blocks;
+    let check_m1_priv_update =
+        |dbt1: &mut Dbt,
+         g1: &mut Guest,
+         dbt2: &mut Dbt,
+         g2: &mut Guest,
+         val: u16,
+         invalidate: fn(&mut Dbt, &mut Guest)| {
+            let inv_before = dbt1.stats().invalidated;
+            g1.code(PRIV_CODE, &[movz_x0(val), SVC]);
+            invalidate(dbt1, g1);
+            assert_eq!(dbt1.stats().invalidated, inv_before + 1);
+            assert_eq!(run_pc(dbt1, g1, PRIV_CODE), u64::from(val));
+            assert_eq!(run_pc(dbt2, g2, PRIV_CODE), 222);
+            assert_eq!(dbt2.stats().blocks, m2_blocks_before);
+        };
+
+    // 1. ic ivau (dbt_code_changed) on member 1's private page retires only member 1's block.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 333, |dbt, g| {
+        g.cpu.state_mut().x[1] = PRIV_CODE;
+        g.cpu.state_mut().pc = IVAU_CODE;
+        run_to_svc(dbt, &mut g.cpu);
+    });
+
+    // 2. Small-range appine_dbt_invalidate on member 1's private page preserves member 2.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 444, |dbt, g| {
+        dbt.invalidate(&g.cpu, PRIV_CODE, PAGE_SIZE);
+    });
+
+    // 3. Large (>= INVALIDATE_MAX_PAGES) private-only range invalidation preserves member 2
+    //    and shared blocks while retiring member 1's changed private block.
+    check_m1_priv_update(&mut dbt1, &mut g1, &mut dbt2, &mut g2, 555, |dbt, g| {
+        dbt.invalidate(&g.cpu, PRIV_CODE, 300 * PAGE_SIZE);
+    });
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 77);
+    assert_eq!(dbt2.stats().blocks, m2_blocks_before);
+
+    // 4. Invalidating the shared page from member 1 still retires the shared (tag-0) block.
+    let inv_before = dbt1.stats().invalidated;
+    g1.code(SHARED_CODE, &[movz_x0(88), SVC]);
+    g2.code(SHARED_CODE, &[movz_x0(88), SVC]);
+    dbt1.invalidate(&g1.cpu, SHARED_CODE, PAGE_SIZE);
+    assert_eq!(dbt1.stats().invalidated, inv_before + 1);
+    assert_eq!(run_pc(&mut dbt1, &mut g1, SHARED_CODE), 88);
+    assert_eq!(run_pc(&mut dbt2, &mut g2, SHARED_CODE), 88);
+    assert_eq!(dbt2.stats().blocks, m2_blocks_before);
 }
 
 #[path = "dbt/disk.rs"]
