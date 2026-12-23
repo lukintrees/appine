@@ -2129,3 +2129,362 @@ fn trace_hoist_loop_invariant_mreg() {
         );
     });
 }
+
+#[test]
+fn multithreaded_staged_trampolines_and_no_prof_bloom() {
+    use appine_engine::{Cpu, Mmu};
+    use std::sync::{Arc, Barrier};
+    if !Dbt::is_supported() {
+        return;
+    }
+
+    // Two loops on one page:
+    //   1. fast_loop at CODE + 0xb00: single-block memory loop (populates no_prof_bloom)
+    //   2. trace_loop at CODE + 0xb40 -> CODE + 0xb80 -> CODE + 0xb40: multi-block loop that
+    //      exercises !alone TRACE_PROF_STAGING commit/abort paths under concurrent flushes.
+    let fl_pc = CODE + 0xb00;
+    let fl_code = [
+        ldr_x(3, 19, 0),
+        add_imm(19, 19, 8),
+        add_reg(1, 1, 3),
+        subs_imm(0, 0, 1),
+        b_cond(fl_pc + 16, fl_pc, COND_NE),
+        SVC,
+    ];
+    let head = CODE + 0xb40;
+    let body = CODE + 0xb80;
+    let done = CODE + 0xbc0;
+    let head_code = [cbz_x(head, done, 0), b_imm(head + 4, body)];
+    let body_code = [
+        ldr_x(3, 19, 0),
+        add_reg(1, 1, 3),
+        subs_imm(0, 0, 1),
+        b_imm(body + 12, head),
+    ];
+    let done_code = [SVC];
+
+    let mut g = build_guest(&[
+        (fl_pc, &fl_code),
+        (head, &head_code),
+        (body, &body_code),
+        (done, &done_code),
+    ]);
+    for i in 0..64usize {
+        g.pages[DATA_HOST_PAGES[0]].0[8 * i..8 * (i + 1)].copy_from_slice(&5u64.to_le_bytes());
+    }
+
+    let space = Arc::new(DbtSpace::new(0, DbtRegs::Default).unwrap());
+    let code_ptr = NonNull::from(&mut g.pages[0]).cast::<u8>().as_ptr() as usize;
+    let data_ptr = NonNull::from(&mut g.pages[DATA_HOST_PAGES[0]])
+        .cast::<u8>()
+        .as_ptr() as usize;
+    let barrier = Arc::new(Barrier::new(4));
+    let total_traces = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let total_fast_loops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    std::thread::scope(|s| {
+        for tid in 0..4usize {
+            let space = Arc::clone(&space);
+            let barrier = Arc::clone(&barrier);
+            let total_traces = Arc::clone(&total_traces);
+            let total_fast_loops = Arc::clone(&total_fast_loops);
+            s.spawn(move || {
+                let mut mmu = Mmu::new();
+                unsafe {
+                    mmu.map(
+                        CODE,
+                        NonNull::new(code_ptr as *mut u8).unwrap(),
+                        PAGE_SIZE,
+                        prot::READ | prot::EXEC,
+                    )
+                    .unwrap();
+                    mmu.map(
+                        DATA,
+                        NonNull::new(data_ptr as *mut u8).unwrap(),
+                        PAGE_SIZE,
+                        prot::READ | prot::WRITE,
+                    )
+                    .unwrap();
+                }
+                let mut dbt = Dbt::attach(&space, 0).unwrap();
+                let mut cpu = unsafe { Cpu::new(&mmu) };
+                barrier.wait();
+
+                for round in 0..8usize {
+                    if tid == 0 && round == 4 {
+                        dbt.flush();
+                    }
+                    // Run fast-loop across 64 8-byte words.
+                    {
+                        let st = cpu.state_mut();
+                        st.pc = fl_pc;
+                        st.x[0] = 64;
+                        st.x[1] = 0;
+                        st.x[19] = DATA;
+                    }
+                    loop {
+                        match dbt.run(&mut cpu) {
+                            Exit::Kick => continue,
+                            Exit::Svc { imm: 0 } => break,
+                            other => panic!("unexpected fast-loop exit: {other:?}"),
+                        }
+                    }
+                    assert_eq!(cpu.state().x[1], 64 * 5);
+
+                    // Run multi-block loop hot enough to trigger trace compilation.
+                    {
+                        let st = cpu.state_mut();
+                        st.pc = head;
+                        st.x[0] = HOT_ITERS;
+                        st.x[1] = 0;
+                        st.x[19] = DATA;
+                    }
+                    loop {
+                        match dbt.run(&mut cpu) {
+                            Exit::Kick => continue,
+                            Exit::Svc { imm: 0 } => break,
+                            other => panic!("unexpected trace-loop exit: {other:?}"),
+                        }
+                    }
+                    assert_eq!(cpu.state().x[1], HOT_ITERS * 5);
+                }
+                total_traces.fetch_add(dbt.stats().traces, std::sync::atomic::Ordering::Relaxed);
+                total_fast_loops
+                    .fetch_add(dbt.stats().fast_loops, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+    });
+
+    assert!(
+        total_fast_loops.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "fast-loop should be recognized under multithreaded execution"
+    );
+    assert!(
+        total_traces.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "multi-block loop should promote to a trace via TRACE_PROF_STAGING"
+    );
+}
+
+#[test]
+fn rodata_folded_block_then_hot_trace_on_same_thread() {
+    // Regression test: `trace_compile` reuses `t->xlate`. Translating a `.rodata`-folded block
+    // populates `x->ro_lits[]` / `x->nro_lits`; a subsequent hot trace compiled on the same
+    // thread must reset all `ro_*` fields and never patch stale literal sites into the trace.
+    let ro_va = DATA + 5 * PAGE_SIZE;
+    let ro_blk = CODE;
+    let head = CODE + 0x80;
+    let body = CODE + 0xc0;
+
+    let adrp_off = (((ro_va & !0xfff) as i64 - (ro_blk & !0xfff) as i64) >> 12) as u32;
+    let adrp_x10 = 0x9000_0000 | ((adrp_off & 3) << 29) | (((adrp_off >> 2) & 0x7_ffff) << 5) | 10;
+    let ldr_q0_x10_0 = 0x3dc0_0000 | (10 << 5); // ldr q0, [x10, #0]
+    let umov_x1_v0_0 = 0x4e08_3c01; // umov x1, v0.d[0]
+    let ldr_x2_x10_16 = ldr_x(2, 10, 16);
+
+    let ro_code = [
+        adrp_x10,
+        ldr_q0_x10_0,
+        umov_x1_v0_0,
+        ldr_x2_x10_16,
+        add_reg(1, 1, 2),
+        SVC,
+    ];
+    let head_code = [b_imm(head, body)];
+    let body_code = [
+        add_imm(1, 1, 3),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 8, head, 0),
+        SVC,
+    ];
+
+    let mut g = build_guest(&[(ro_blk, &ro_code), (head, &head_code), (body, &body_code)]);
+    let ro_page = &mut g.pages[DATA_HOST_PAGES[5]].0;
+    ro_page[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    ro_page[8..16].copy_from_slice(&0x99aa_bbcc_ddee_ff00u64.to_le_bytes());
+    ro_page[16..24].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let space = match DbtSpace::new(0, regs) {
+            Some(s) => s,
+            None => return,
+        };
+        let ro_src = DbtSource {
+            start: ro_va,
+            len: PAGE_SIZE,
+            id: [0x51, 0x52, 0x53, 0x54, 0],
+        };
+        let _ = space.set_ro_sources(&[ro_src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // Step 1: translate & run the `.rodata`-folded block on this thread (`x->nro_lits == 2`).
+        {
+            let st = g.cpu.state_mut();
+            st.pc = ro_blk;
+            st.x[1] = 0;
+            st.x[2] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(
+            g.cpu.state().x[1],
+            0x1122_3344_5566_7788u64.wrapping_add(0x0102_0304_0506_0708)
+        );
+
+        // Step 2: immediately compile and run a hot multi-block trace on the same thread.
+        let traces_before = dbt.stats().traces;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 3);
+        assert!(
+            dbt.stats().traces > traces_before,
+            "expected hot trace to compile cleanly after rodata-folded block ({regs:?})"
+        );
+    }
+}
+
+#[test]
+fn d4a_cross_half_trace_trampoline_compile_and_disarm() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    unsafe extern "C" {
+        fn appine_dbt_advance_to_arena_b_for_test(dbt: *mut core::ffi::c_void);
+        fn appine_dbt_veneer_count_for_test(dbt: *const core::ffi::c_void) -> usize;
+    }
+
+    // `head` is compiled in Arena A; `body` (with backward edge `cbnz x0, head`) and its
+    // profiling trampoline are compiled in Arena B (> 128 MiB away). Running HOT_ITERS exercises:
+    //  1) cross-half profiling trampoline emission (`tramp[7]` -> veneer -> Arena A `head`),
+    //  2) `dbt_trace_handle_hot` accepting the Arena B trampoline site bounds,
+    //  3) cross-half retirement of Arena A's `head` during `trace_publish_locked`, and
+    //  4) cross-half `prof_repatch_sites` & `disarm_tramp_locked` to the Arena B compiled trace.
+    let head = CODE;
+    let body = CODE + 0x40;
+    let head_code = [
+        cbz_x(head, head + 8, 0), // if x0 == 0, exit immediately (so we can compile head alone in Arena A)
+        b_imm(head + 4, body),
+        SVC,
+    ];
+    let body_code = [
+        add_imm(1, 1, 7),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 8, head, 0),
+        SVC,
+    ];
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let mut g = build_guest(&[(head, &head_code), (body, &body_code)]);
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // 1. Compile `head` in Arena A with x0 = 0 (never compiles `body`).
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = 0;
+            st.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) },
+            0
+        );
+
+        // 2. Jump into Arena B so `body`, the profiling trampoline, and the compiled trace all
+        //    live in Arena B while `head` lives in Arena A.
+        unsafe { appine_dbt_advance_to_arena_b_for_test(space.as_raw_ptr()) };
+
+        // 3. Run HOT_ITERS iterations: triggers Arena B trampoline -> hot trace compile & disarm!
+        let traces_before = dbt.stats().traces;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 7, "{regs:?}");
+        assert!(
+            dbt.stats().traces > traces_before,
+            "cross-half Arena B trampoline must compile a trace ({regs:?})"
+        );
+        assert!(
+            unsafe { appine_dbt_veneer_count_for_test(space.as_raw_ptr()) } >= 1,
+            "cross-half trampoline / retirement must emit at least one center veneer ({regs:?})"
+        );
+
+        // 4. Re-run on the compiled trace to confirm disarmed trampoline & trace execution.
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = 100;
+            st.x[1] = 5;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], 5 + 100 * 7, "{regs:?}");
+    }
+}
+
+#[test]
+fn trace_hoisted_load_overwriting_adrp_kills_konst() {
+    // Regression test: when trace compilation hoists a loop-invariant load overwriting a register
+    // that previously held a constant from `ADRP` into an `ro_source` page, `emit_decoded_memop`
+    // must still clear `x->konst` on the hoist path. Otherwise a subsequent load through that
+    // register would falsely fold from the stale `ro_source` address instead of reading the live
+    // loaded pointer.
+    let ro_va = DATA + 5 * PAGE_SIZE;
+    let head = CODE;
+    let body = CODE + 0x40;
+    let target_ptr = DATA + 0x100;
+
+    let adrp_off = (((ro_va & !0xfff) as i64 - (body & !0xfff) as i64) >> 12) as u32;
+    let adrp_x10 = 0x9000_0000 | ((adrp_off & 3) << 29) | (((adrp_off >> 2) & 0x7_ffff) << 5) | 10;
+
+    let head_code = [b_imm(head, body)];
+    let body_code = [
+        adrp_x10,         // x10 = ro_va (sets x->konst[10] = ro_va)
+        ldr_x(10, 19, 0), // x10 = *(u64 *)x19 == target_ptr (hoisted; must kill konst[10])
+        ldr_x(2, 10, 8),  // x2 = *(u64 *)(x10 + 8) == 7 (NOT folded *(u64 *)(ro_va + 8)!)
+        add_reg(1, 1, 2),
+        subs_imm(0, 0, 1),
+        cbnz_x(body + 20, head, 0),
+        SVC,
+    ];
+
+    let mut g = build_guest(&[(head, &head_code), (body, &body_code)]);
+    g.pages[DATA_HOST_PAGES[0]].0[0..8].copy_from_slice(&target_ptr.to_le_bytes());
+    g.pages[DATA_HOST_PAGES[0]].0[0x108..0x110].copy_from_slice(&7u64.to_le_bytes());
+    g.pages[DATA_HOST_PAGES[5]].0[8..16].copy_from_slice(&0xdead_beef_u64.to_le_bytes());
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let space = match DbtSpace::new(0, regs) {
+            Some(s) => s,
+            None => return,
+        };
+        let ro_src = DbtSource {
+            start: ro_va,
+            len: PAGE_SIZE,
+            id: [0x61, 0x62, 0x63, 0x64, 0],
+        };
+        let _ = space.set_ro_sources(&[ro_src]);
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let traces_before = dbt.stats().traces;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+            st.x[19] = DATA;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 7, "{regs:?}");
+        assert!(
+            dbt.stats().traces > traces_before,
+            "loop should compile to a trace ({regs:?})"
+        );
+    }
+}

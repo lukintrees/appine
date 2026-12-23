@@ -1024,7 +1024,7 @@ fn exec(
     super::mqueue_closed(&cx.t.group, &closed);
     super::fuse::flush_all(cx, &closed);
     crate::unix::released(cx.k(), closed);
-    super::fs::evict_unlinked_tmpfs(cx.kr(), &vfs);
+    super::fs::evict_unlinked_tmpfs(cx.k(), &vfs, true);
     {
         let group = cx.t.group.clone();
         let mut g = group.borrow_mut();
@@ -1163,6 +1163,7 @@ fn exec(
     cx.t.altstack = AltStack::default();
     cx.t.restart = None;
     cx.task.saved_sigmask.set(None);
+    cx.task.last_ro_regular_fd.set(None);
     cx.task.comm.set(process::comm_of(&comm));
     cx.kr().console_meta_changed();
     let st = cpu.state_mut();

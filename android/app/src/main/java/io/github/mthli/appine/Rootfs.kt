@@ -1266,6 +1266,7 @@ esac
     private const val NETWORK_CONFIG_PATH = "/etc/network/interfaces"
     private const val ROOTLESS_CONTAINERS_PATH = "/etc/containers/containers.rootless.conf.d/appine.conf"
     private const val GPU_COMMAND_PATH = "/usr/local/bin/appine-gpu"
+    private const val X11_COMMAND_PATH = "/usr/local/bin/appine-x11"
 
     /**
      * Refreshes the per-start guest configuration files in [store] in a single store session before
@@ -1281,6 +1282,7 @@ esac
         store: String = store(context).path,
         distro: Distro = installed(context) ?: Distro.ALPINE,
         gpu: Boolean = false,
+        gui: Boolean = false,
         browserConfiguration: String? = null,
         importing: Boolean = false,
         onFailure: (String, IOException) -> Unit = FAIL_FAST,
@@ -1293,6 +1295,7 @@ esac
                     access = access,
                     distro = distro,
                     gpu = gpu,
+                    gui = gui,
                     browserConfiguration = browserConfiguration,
                     importing = importing,
                     onFailure = onFailure,
@@ -1308,6 +1311,7 @@ esac
         access: StoreAccess,
         distro: Distro = Distro.ALPINE,
         gpu: Boolean = false,
+        gui: Boolean = false,
         browserConfiguration: String? = null,
         importing: Boolean = false,
         onFailure: (String, IOException) -> Unit = FAIL_FAST,
@@ -1319,6 +1323,7 @@ esac
         ensureLoginTools(access, distro, handleFailure, readAsset)
         if (distro == Distro.ALPINE) ensureBashStartup(access, handleFailure)
         if (gpu) runSetupStep(GPU_COMMAND_PATH, handleFailure) { ensureGpuCommand(access, readAsset) }
+        if (gui) runSetupStep(X11_COMMAND_PATH, handleFailure) { ensureX11Command(access, readAsset) }
         val browserReady = browserConfiguration != null &&
             ensureBrowser(access, browserConfiguration, handleFailure, readAsset)
         updateProfile(access, distro, upgradeDoas = false, onFailure = handleFailure, readAsset = readAsset)
@@ -1379,18 +1384,36 @@ esac
 netns = "host"
 """
 
+    @Throws(IOException::class)
+    private fun ensureExecAsset(
+        access: StoreAccess,
+        path: String,
+        assetName: String,
+        readAsset: (String) -> ByteArray,
+    ) {
+        val existing = try { access.readFile(path) } catch (_: IOException) { null }
+        if (existing == null) {
+            access.writeFile(path, readAsset(assetName), MODE_EXEC, overwrite = false)
+        }
+    }
+
     /** Installs the per-command Venus launcher on new and existing stores. */
     @Throws(IOException::class)
     fun ensureGpuCommand(context: Context, store: String = store(context).path) =
         withStore(store) { ensureGpuCommand(it) { name -> asset(context, name) } }
 
     @Throws(IOException::class)
-    private fun ensureGpuCommand(access: StoreAccess, readAsset: (String) -> ByteArray) {
-        val existing = try { access.readFile(GPU_COMMAND_PATH) } catch (_: IOException) { null }
-        if (existing == null) {
-            access.writeFile(GPU_COMMAND_PATH, readAsset("appine-gpu.sh"), MODE_EXEC, overwrite = false)
-        }
-    }
+    private fun ensureGpuCommand(access: StoreAccess, readAsset: (String) -> ByteArray) =
+        ensureExecAsset(access, GPU_COMMAND_PATH, "appine-gpu.sh", readAsset)
+
+    /** Installs the rootful Xwayland launcher helper on new and existing stores when GUI is enabled. */
+    @Throws(IOException::class)
+    fun ensureX11Command(context: Context, store: String = store(context).path) =
+        withStore(store) { ensureX11Command(it) { name -> asset(context, name) } }
+
+    @Throws(IOException::class)
+    private fun ensureX11Command(access: StoreAccess, readAsset: (String) -> ByteArray) =
+        ensureExecAsset(access, X11_COMMAND_PATH, "appine-x11.sh", readAsset)
 
     /**
      * Refreshes the bridge before kernel start, preserving user-provided local launchers.
@@ -1521,6 +1544,8 @@ netns = "host"
         "bc9b601ec28f299ce3277bdc9187660e756b2ad47d12fa8d29dd5bda96f632c1",
         "2d5e818130b598104b81a5265e27d3e98b2459cfc109e2c77685e7725dc26860",
         "dea18539e7abc28cddf05d43641622e2e3ddb71bd56b3032c84d64fbd0593f0f",
+        "7c9ebdc0b4c706e551b3e03216cfcb4c74a934b4caafa31e6bffe42161abdb67",
+        "4047fed1ba8ecfe4ca91b547c61e7a03b9f6e70017656412168a7c99e25976e7",
     )
 
     /**

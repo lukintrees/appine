@@ -438,11 +438,13 @@ fn kernel_dev(dev: u64) -> u64 {
 /// for tmpfs, overlay, FUSE, synthetic mounts, message queues, host fds, and anonymous files.
 fn file_fdinfo_dev_ino(vfs: Option<&Vfs>, f: &OpenFile) -> (u64, u64) {
     let (dev, ino) = match &f.kind {
-        FileKind::Host(fd) => match appine_hal::fstat(*fd) {
-            #[allow(clippy::unnecessary_cast)]
-            Ok(st) => (st.st_dev as u64, st.st_ino as u64),
-            Err(_) => super::fs::dev_ino(f),
-        },
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => {
+            match appine_hal::fstat(k.host_raw_fd().unwrap()) {
+                #[allow(clippy::unnecessary_cast)]
+                Ok(st) => (st.st_dev as u64, st.st_ino as u64),
+                Err(_) => super::fs::dev_ino(f),
+            }
+        }
         FileKind::MessageQueue(q) => {
             let q = q.borrow();
             (vfs.map_or(MQUEUE_DEV, |v| v.mq_dev(q.ns)), q.stat().ino)
@@ -827,16 +829,22 @@ fn is_dynamic_interest(f: &OpenFile, events: u32) -> bool {
     }
     match &f.kind {
         FileKind::Host(_)
+        | FileKind::HostOwned(_)
         | FileKind::TimerFd(_)
         | FileKind::SignalFd(_)
         | FileKind::Pidfd(_)
-        | FileKind::Epoll(_) => true,
+        | FileKind::Epoll(_)
+        | FileKind::AlsaPcm { .. }
+        | FileKind::AlsaTimer { .. } => true,
+        FileKind::Pipe(end) if end.read && end.pipe.borrow().has_external_sources() => true,
         FileKind::Socket(s) => match &*s.borrow() {
             crate::net::Socket::Inet(i) if i.udp_tap.is_some() => true,
             crate::net::Socket::Unix(u)
                 if matches!(
                     u.link,
-                    crate::unix::Link::None | crate::unix::Link::Dgram { .. }
+                    crate::unix::Link::None
+                        | crate::unix::Link::Dgram { .. }
+                        | crate::unix::Link::HostStream { .. }
                 ) =>
             {
                 true
@@ -898,6 +906,11 @@ impl Interest {
         epoch: u32,
     ) -> Interest {
         let f = file.borrow();
+        if let FileKind::Socket(s) = &f.kind
+            && let crate::net::Socket::Inet(inet) = &*s.borrow()
+        {
+            inet.fast.mark_epoll();
+        }
         let came = arrivals(&f);
         let exclusive_order = if events & EPOLLEXCLUSIVE != 0 {
             NEXT_EXCLUSIVE_ORDER.fetch_add(1, Ordering::Relaxed)
@@ -1518,6 +1531,7 @@ impl Epoll {
         let mut out = Vec::new();
         let mut batch = HostPollBatch::default();
         let mut to_sync: Vec<usize> = Vec::new();
+        let mut to_demote: Vec<usize> = Vec::new();
         let mut notify_files: Vec<usize> = Vec::new();
 
         // 2. Process queued dirty/ready entries (at most the initial queue length so newly
@@ -1599,17 +1613,22 @@ impl Epoll {
                     }
                 }
                 WatchMode::WakeObjects => {
-                    let (known, _) = readiness(&f, depth);
-                    let raw = (known & (wanted | ALWAYS_REPORTED)) as u16 as u32;
-                    let ev = if events & EPOLLET != 0 {
-                        et_filter(self.interests[slot].as_ref().unwrap(), &f, raw)
+                    if is_dynamic_interest(&f, events) {
+                        to_demote.push(slot);
+                        0
                     } else {
-                        raw
-                    };
-                    if matches!(f.kind, FileKind::Socket(_)) {
-                        self.refresh_wake_objects(slot, &f);
+                        let (known, _) = readiness(&f, depth);
+                        let raw = (known & (wanted | ALWAYS_REPORTED)) as u16 as u32;
+                        let ev = if events & EPOLLET != 0 {
+                            et_filter(self.interests[slot].as_ref().unwrap(), &f, raw)
+                        } else {
+                            raw
+                        };
+                        if matches!(f.kind, FileKind::Socket(_)) {
+                            self.refresh_wake_objects(slot, &f);
+                        }
+                        ev
                     }
-                    ev
                 }
                 WatchMode::Dynamic => continue,
             };
@@ -1629,6 +1648,9 @@ impl Epoll {
         self.flush_tracked_batch(&mut batch, &mut out);
         for slot in to_sync {
             self.sync_host_epoll_slot(slot);
+        }
+        for slot in to_demote {
+            self.demote_to_dynamic(slot);
         }
 
         // 3. Check dynamic/fallback interests (timers, signalfds, pidfds, nested epolls,
@@ -1887,6 +1909,13 @@ pub(super) fn epoll_ctl(cx: &mut Cx<'_>, epfd: i32, op: u32, fd: i32, event: u64
                     | Device::LoopControl,
                 ..
             }
+    ) || matches!(
+        &file.borrow().kind,
+        FileKind::HostOwned(fd)
+            if appine_hal::fstat(std::os::fd::AsRawFd::as_raw_fd(fd)).is_ok_and(
+                |st| st.st_mode & crate::vfs::store::mode::S_IFMT
+                    == crate::vfs::store::mode::S_IFREG
+            )
     ) {
         return Err(Errno::EPERM);
     }
@@ -2255,6 +2284,9 @@ struct Waits {
     /// Files of `EPOLLEXCLUSIVE` interests: not waited on directly, but registered on their
     /// exclusive gates ([`ExGate`]).
     gated: Vec<GatedFile>,
+    /// Set when an ALSA PCM wakeup eventfd drain raced with a fresh callback wakeup that made
+    /// the substream ready right before sleeping; skips blocking so the caller rescans immediately.
+    already_ready: bool,
 }
 
 impl Waits {
@@ -2294,6 +2326,46 @@ impl Waits {
             }
             (FileKind::Epoll(ep), None) if depth < MAX_NESTS => {
                 self.add_epoll_rc(ep, depth + 1);
+            }
+            (FileKind::AlsaPcm { file, .. }, None) => {
+                if let Some(fd) = file.wake_raw_fd() {
+                    file.drain_wake();
+                    if file.readiness() & (wanted | ALWAYS_REPORTED) != 0 {
+                        self.already_ready = true;
+                    } else {
+                        self.host.push((fd, POLLIN, 0));
+                    }
+                }
+            }
+            (FileKind::AlsaTimer { file, .. }, None) => {
+                self.host.push((file.host_fd(), POLLIN, 0));
+            }
+            (FileKind::Socket(s), None) => {
+                let conn = match &*s.borrow() {
+                    crate::net::Socket::Unix(u) => u.host_stream().cloned(),
+                    _ => None,
+                };
+                if let Some(conn) = conn
+                    && let Some(fd) = conn.wake_raw_fd()
+                {
+                    let drained = conn.drain_wake();
+                    if drained || conn.readiness() & (wanted | ALWAYS_REPORTED) != 0 {
+                        self.already_ready = true;
+                    } else {
+                        self.host.push((fd, POLLIN, 0));
+                    }
+                }
+            }
+            (FileKind::Pipe(end), None) if end.read => {
+                let mut p = end.pipe.borrow_mut();
+                if p.has_external_sources() && (wanted & POLLIN != 0 || p.writers == 0) {
+                    let (pfds, ready_now) = p.external_wait_fds();
+                    if ready_now {
+                        self.already_ready = true;
+                    } else {
+                        self.host.extend(pfds);
+                    }
+                }
             }
             _ => {}
         }
@@ -2440,6 +2512,9 @@ impl Waits {
 
     /// Waits until `deadline`, until some host fd is ready or a timerfd expires, or until woken.
     fn wait(mut self, cx: &mut Cx<'_>, deadline: Option<Instant>) -> Result<(), Errno> {
+        if self.already_ready {
+            return Ok(());
+        }
         let until = match (deadline, self.timer) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -2723,6 +2798,7 @@ pub(super) fn register_fasync(cx: &mut Cx<'_>, file: &FileRef, fd: i32) {
             | FileKind::Pty(_)
             | FileKind::Inotify(_)
             | FileKind::Host(_)
+            | FileKind::HostOwned(_)
     ) {
         return;
     }
@@ -2941,9 +3017,17 @@ fn poll_now_full(f: &OpenFile, wanted: i16, depth: u32) -> (i16, Option<i32>, bo
 fn readiness(f: &OpenFile, depth: u32) -> (i16, Option<i32>) {
     match &f.kind {
         FileKind::GpuFence(fd) => (0, Some(std::os::fd::AsRawFd::as_raw_fd(fd))),
-        FileKind::Host(fd) => (0, Some(*fd)),
+        FileKind::AlsaControl { file, .. } => (file.readiness(), None),
+        FileKind::AlsaPcm { file, .. } => (file.readiness(), None),
+        FileKind::AlsaTimer { file, .. } => (file.readiness(), None),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => (0, k.host_raw_fd()),
         FileKind::Socket(s) => super::net::readiness(&s.borrow()),
         FileKind::Pipe(end) => {
+            let ext = if end.read && end.pipe.borrow().has_external_sources() {
+                end.pipe.borrow_mut().probe_external()
+            } else {
+                (false, true)
+            };
             let p = end.pipe.borrow();
             let mut ev = 0;
             // pipe_poll: writable while not full, also with no readers left (when writing
@@ -2957,12 +3041,17 @@ fn readiness(f: &OpenFile, depth: u32) -> (i16, Option<i32>) {
                 }
             }
             if end.read {
-                if !p.bytes().is_empty() {
+                let (ext_readable, ext_all_hup) = ext;
+                if !p.bytes().is_empty() || ext_readable {
                     ev |= POLLIN | POLLRDNORM;
                 }
-                if p.writers == 0 && end.hup_after != Some(p.writer_opens) {
+                if p.writers == 0 && ext_all_hup && end.hup_after != Some(p.writer_opens) {
                     ev |= POLLHUP;
                 }
+            }
+            #[cfg(debug_assertions)]
+            if p.fifo.is_none() && !p.has_external_sources() && end.hup_after.is_none() {
+                debug_assert_eq!(p.fast_readiness(end.read, end.write), Some(ev));
             }
             (ev, None)
         }
@@ -3088,7 +3177,7 @@ fn took_change(f: &OpenFile, ev: i16) {
 fn host_fd(f: &OpenFile) -> Option<i32> {
     match &f.kind {
         FileKind::GpuFence(fd) => Some(std::os::fd::AsRawFd::as_raw_fd(fd)),
-        FileKind::Host(fd) => Some(*fd),
+        k @ (FileKind::Host(_) | FileKind::HostOwned(_)) => k.host_raw_fd(),
         FileKind::Socket(s) => match &*s.borrow() {
             // Messages received by a raw ICMP socket are in the tap's queue (crate::rawicmp);
             // the host fd is not looked at
@@ -3119,6 +3208,9 @@ fn wake_objects(f: &OpenFile, out: &mut Vec<wake::Object>) {
         FileKind::MessageQueue(q) => out.push(wake::of(q)),
         FileKind::SeccompNotify(l) => out.push(l.object()),
         FileKind::FuseDev(d) => out.extend(d.object()),
+        FileKind::AlsaControl { file, .. } => out.push(file.wake_object()),
+        FileKind::AlsaPcm { file, .. } => out.push(file.wake_object()),
+        FileKind::AlsaTimer { file, .. } => out.push(file.wake_object()),
         FileKind::Device {
             kmsg: Some(user), ..
         } => out.push(wake::of(&*user.log)),
@@ -3179,6 +3271,9 @@ fn arrivals_with(f: &OpenFile, host: fn(&HostEdges) -> [u64; 2], depth: u32) -> 
         FileKind::SignalFd(s) => [s.borrow().arrivals(), 0],
         FileKind::MessageQueue(q) => q.borrow().arrivals(),
         FileKind::SeccompNotify(l) => l.arrivals(),
+        FileKind::AlsaControl { file, .. } => [file.generation(), 0],
+        FileKind::AlsaPcm { file, .. } => [0, file.wake_gen()],
+        FileKind::AlsaTimer { file, .. } => [file.wake_gen(), 0],
         FileKind::Device {
             kmsg: Some(user), ..
         } => [user.log.borrow().next_seq(), 0],

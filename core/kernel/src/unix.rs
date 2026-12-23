@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cell::RefCell;
@@ -287,11 +288,23 @@ pub(crate) enum Link {
         /// The process that called listen; it is the `SO_PEERCRED` connecting sides see.
         cred: Ucred,
     },
+    /// Host-backed listening endpoint (e.g. `/run/appine/wayland-0`).
+    HostListening {
+        backend: Arc<dyn crate::display::DisplayBackend>,
+        cred: Ucred,
+    },
     /// The two directions of a stream connection.
     Stream {
         rx: ChannelRef,
         tx: ChannelRef,
         peer_addr: AddrRef,
+    },
+    /// Stream connection bridged to a host [`crate::display::DisplayConnection`].
+    HostStream {
+        conn: Arc<dyn crate::display::DisplayConnection>,
+        peer_addr: AddrRef,
+        shut_rd: bool,
+        shut_wr: bool,
     },
     /// A datagram socket connected to the peer's receive queue.
     Dgram {
@@ -364,7 +377,8 @@ impl UnixSocket {
         }
     }
 
-    /// The queue on which peers can see this socket's SO_PASSCRED setting.
+    /// The queue on which peers can see this socket's `SO_PASSCRED`, `SO_PASSPIDFD`, and
+    /// `SO_TIMESTAMP*` settings.
     pub fn receive_queue(&self) -> &ChannelRef {
         match &self.link {
             Link::Stream { rx, .. } => rx,
@@ -485,6 +499,8 @@ impl UnixSocket {
         cred: Ucred,
     ) -> UnixSocket {
         let down = Channel::connected(self.rx.borrow().pass);
+        // A seqpacket socket keeps its SO_TIMESTAMP setting across connect.
+        down.borrow_mut().tstamp = self.rx.borrow().tstamp;
         // Linux records credentials for an unaccepted peer. accept installs the listener's setting.
         let up = Channel::connected(Pass {
             cred: true,
@@ -511,14 +527,54 @@ impl UnixSocket {
         server
     }
 
+    /// A host-backed listening `SOCK_STREAM` endpoint (e.g. `/run/appine/wayland-0`).
+    pub fn host_listener(
+        backend: Arc<dyn crate::display::DisplayBackend>,
+        path: &[u8],
+        cred: Ucred,
+    ) -> UnixSocket {
+        let mut s = UnixSocket::new(SOCK_STREAM);
+        let mut bound = unnamed();
+        bound.extend_from_slice(path);
+        bound.push(0);
+        *s.addr.borrow_mut() = bound;
+        s.link = Link::HostListening { backend, cred };
+        s
+    }
+
+    /// Connects a client stream socket to a host [`crate::display::DisplayConnection`].
+    pub fn connect_host_stream(
+        &mut self,
+        server_addr: &AddrRef,
+        server_cred: Ucred,
+        conn: Arc<dyn crate::display::DisplayConnection>,
+    ) {
+        self.link = Link::HostStream {
+            conn,
+            peer_addr: server_addr.clone(),
+            shut_rd: false,
+            shut_wr: false,
+        };
+        self.peer_cred = Some(server_cred);
+    }
+
+    /// Returns the host display connection when this socket is a [`Link::HostStream`].
+    pub fn host_stream(&self) -> Option<&Arc<dyn crate::display::DisplayConnection>> {
+        match &self.link {
+            Link::HostStream { conn, .. } => Some(conn),
+            _ => None,
+        }
+    }
+
     /// FIONREAD: for streams and seqpacket connections the buffered bytes, for datagrams the length
     /// of the next datagram; None on a listener.
     pub fn unread(&self) -> Option<usize> {
         // unix_inq_len: none on a listener (EINVAL), every byte queued on a stream or
         // seqpacket connection, the next datagram's length
         match &self.link {
-            Link::Listening { .. } => None,
+            Link::Listening { .. } | Link::HostListening { .. } => None,
             Link::Stream { rx, .. } => Some(rx.borrow().bytes),
+            Link::HostStream { conn, .. } => Some(conn.unread()),
             _ => Some(self.rx.borrow().packets.front().map_or(0, |p| p.data.len())),
         }
     }
@@ -541,6 +597,7 @@ impl UnixSocket {
                     POLLIN | POLLRDNORM
                 }
             }
+            Link::HostListening { .. } => 0,
             Link::Stream { rx, tx, .. } => {
                 let t = tx.borrow();
                 let mut ev = rx.borrow().readiness(t.eof || t.closed);
@@ -548,6 +605,21 @@ impl UnixSocket {
                 // On peer close, the peer discards its receive queue so outq drops to 0.
                 if self.outq.writable() {
                     ev |= POLLOUT | POLLWRNORM;
+                }
+                ev
+            }
+            Link::HostStream {
+                conn,
+                shut_rd,
+                shut_wr,
+                ..
+            } => {
+                let mut ev = conn.readiness();
+                if *shut_rd {
+                    ev |= POLLIN | POLLRDNORM | POLLRDHUP;
+                    if *shut_wr {
+                        ev |= POLLHUP;
+                    }
                 }
                 ev
             }
@@ -589,7 +661,10 @@ impl UnixSocket {
                     out.push(wake::of(&c));
                 }
             }
-            Link::None | Link::Listening { .. } => {}
+            Link::None
+            | Link::Listening { .. }
+            | Link::HostListening { .. }
+            | Link::HostStream { .. } => {}
         }
     }
 
@@ -598,8 +673,9 @@ impl UnixSocket {
     pub fn arrivals(&self) -> [u64; 2] {
         let out = self.outq.taken.get();
         match &self.link {
-            Link::Listening { .. } => [self.connections, 0],
+            Link::Listening { .. } | Link::HostListening { .. } => [self.connections, 0],
             Link::Stream { rx, .. } => [rx.borrow().arrivals, out],
+            Link::HostStream { conn, .. } => conn.wake_gen(),
             Link::Dgram { tx, .. } => [
                 self.rx.borrow().arrivals,
                 out.wrapping_add(tx.upgrade().map_or(0, |c| c.borrow().taken)),
@@ -611,7 +687,7 @@ impl UnixSocket {
     /// shutdown(2): `how` is SHUT_RD(0), SHUT_WR(1) or SHUT_RDWR(2).
     pub fn shutdown(&mut self, how: i32) {
         let (rd, wr) = (how != 1, how != 0);
-        match &self.link {
+        match &mut self.link {
             Link::Stream { rx, tx, .. } => {
                 if rd {
                     let mut r = rx.borrow_mut();
@@ -621,6 +697,16 @@ impl UnixSocket {
                 if wr {
                     tx.borrow_mut().eof = true;
                 }
+            }
+            Link::HostStream {
+                conn,
+                shut_rd,
+                shut_wr,
+                ..
+            } => {
+                *shut_rd |= rd;
+                *shut_wr |= wr;
+                conn.shutdown_dir(rd, wr);
             }
             _ => {
                 if rd {
@@ -654,10 +740,10 @@ impl UnixSocket {
     /// The peer's address, None when not connected.
     pub fn peer_name(&self) -> Option<Vec<u8>> {
         match &self.link {
-            Link::Stream { peer_addr, .. } | Link::Dgram { peer_addr, .. } => {
-                Some(socket_name(peer_addr))
-            }
-            Link::None | Link::Listening { .. } => None,
+            Link::Stream { peer_addr, .. }
+            | Link::HostStream { peer_addr, .. }
+            | Link::Dgram { peer_addr, .. } => Some(socket_name(peer_addr)),
+            Link::None | Link::Listening { .. } | Link::HostListening { .. } => None,
         }
     }
 }
@@ -670,6 +756,9 @@ impl Drop for UnixSocket {
     /// report `ECONNRESET` (Linux's `unix_release_sock`).
     fn drop(&mut self) {
         self.wake();
+        if let Link::HostStream { conn, .. } = &self.link {
+            conn.close();
+        }
         let had_pending =
             matches!(&self.link, Link::Listening { pending, .. } if !pending.is_empty());
         let stale = match &self.link {
@@ -786,6 +875,9 @@ pub(crate) struct Packet {
     pub from: Vec<u8>,
     /// Shared sender state (`addr` resolved at receive time + `SIOCOUTQ` counter uncharged on drop).
     pub outq: Option<Rc<SenderState>>,
+    /// `CLOCK_REALTIME` (seconds, nanoseconds) when the datagram was sent to a queue with
+    /// [`Tstamp::on`] (Linux's `__net_timestamp` in `unix_dgram_sendmsg`).
+    pub time: Option<(i64, i64)>,
 }
 
 impl Packet {
@@ -820,6 +912,62 @@ pub(crate) struct Received {
     pub fds: Vec<FileRef>,
     pub cred: Ucred,
     pub from: Vec<u8>,
+    /// The datagram's [`Packet::time`].
+    pub time: Option<(i64, i64)>,
+}
+
+pub(crate) const SO_TIMESTAMP_OLD: i32 = 29;
+pub(crate) const SO_TIMESTAMPNS_OLD: i32 = 35;
+pub(crate) const SO_TIMESTAMP_NEW: i32 = 63;
+pub(crate) const SO_TIMESTAMPNS_NEW: i32 = 64;
+
+/// The receiving socket's `SO_TIMESTAMP` / `SO_TIMESTAMPNS` setting (Linux's `SOCK_RCVTSTAMP`,
+/// `SOCK_RCVTSTAMPNS` and `SOCK_TSTAMP_NEW`). Datagrams and seqpacket records sent to a queue with
+/// it on are stamped, and reading them attaches the time; stream reads never do, as on Linux.
+/// Unlike [`Pass`], accept does not copy it from the listener.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tstamp {
+    pub on: bool,
+    pub ns: bool,
+    pub new: bool,
+}
+
+impl Tstamp {
+    /// setsockopt of one of the four names (Linux's `__sock_set_timestamps`).
+    pub fn set(&mut self, name: i32, val: bool) {
+        let ns = matches!(name, SO_TIMESTAMPNS_OLD | SO_TIMESTAMPNS_NEW);
+        self.on = val;
+        self.ns = val && ns;
+        if val {
+            self.new = matches!(name, SO_TIMESTAMP_NEW | SO_TIMESTAMPNS_NEW);
+        }
+    }
+
+    /// getsockopt of one of the four names (Linux's `sk_getsockopt`).
+    pub fn get(self, name: i32) -> bool {
+        match name {
+            SO_TIMESTAMP_OLD => self.on && !self.new && !self.ns,
+            SO_TIMESTAMPNS_OLD => self.ns && !self.new,
+            SO_TIMESTAMP_NEW => self.on && self.new,
+            _ => self.ns && self.new,
+        }
+    }
+
+    /// The control message for `time`: its type and payload (`__kernel_old_timeval`,
+    /// `__kernel_sock_timeval`, `__kernel_old_timespec` or `__kernel_timespec`, all two 64-bit
+    /// fields on arm64), as Linux's `__sock_recv_timestamp` puts it.
+    pub fn cmsg(self, (sec, nsec): (i64, i64)) -> (i32, [u8; 16]) {
+        let (ty, frac) = match (self.ns, self.new) {
+            (false, false) => (SO_TIMESTAMP_OLD, nsec / 1000),
+            (false, true) => (SO_TIMESTAMP_NEW, nsec / 1000),
+            (true, false) => (SO_TIMESTAMPNS_OLD, nsec),
+            (true, true) => (SO_TIMESTAMPNS_NEW, nsec),
+        };
+        let mut data = [0; 16];
+        data[..8].copy_from_slice(&sec.to_le_bytes());
+        data[8..].copy_from_slice(&frac.to_le_bytes());
+        (ty, data)
+    }
 }
 
 /// Ancillary data requested by the receiving socket. Either option enables sender stamping.
@@ -840,6 +988,8 @@ impl Pass {
 pub(crate) struct Channel {
     /// An embryo requests a stamp until accept installs the listener's options.
     pub pass: Pass,
+    /// The receiver's `SO_TIMESTAMP` setting, which senders look at to stamp datagrams.
+    pub tstamp: Tstamp,
     pub packets: VecDeque<Packet>,
     /// Payload bytes not yet read (`FIONREAD`).
     pub bytes: usize,
@@ -1005,6 +1155,7 @@ impl Channel {
                 fds,
                 cred: cred.unwrap_or(Ucred::UNSTAMPED),
                 from,
+                time: None,
             },
             short,
         ))
@@ -1012,7 +1163,7 @@ impl Channel {
 
     /// Takes one whole message (datagram, `SOCK_SEQPACKET`), dropping what exceeds `max`.
     pub fn read_packet(&mut self, max: usize, peek: bool) -> Option<Received> {
-        let (data, len, fds, cred, from) = if peek {
+        let (data, len, fds, cred, from, time) = if peek {
             let p = self.packets.front()?;
             let n = p.data.len().min(max);
             (
@@ -1021,6 +1172,7 @@ impl Channel {
                 p.fds.clone(),
                 p.cred.clone(),
                 p.sender_addr(),
+                p.time,
             )
         } else {
             let mut p = self.packets.pop_front()?;
@@ -1040,7 +1192,7 @@ impl Channel {
                 self.taken = self.taken.wrapping_add(1);
             }
             request_wake_object(wake::of_value(self));
-            (data, len, fds, cred, from)
+            (data, len, fds, cred, from, p.time)
         };
         Some(Received {
             data,
@@ -1048,6 +1200,7 @@ impl Channel {
             fds,
             cred,
             from,
+            time,
         })
     }
 
@@ -1110,6 +1263,10 @@ impl SendingRights {
 
     pub fn into_packet(self: Rc<Self>, k: &mut Kernel, channel: &ChannelRef) -> Vec<FileRef> {
         note_inflight(k, channel);
+        self.into_files()
+    }
+
+    pub fn into_files(self: Rc<Self>) -> Vec<FileRef> {
         let mut pending = Rc::into_inner(self).expect("sendmsg owns its pending SCM_RIGHTS");
         std::mem::take(&mut pending.files)
     }
@@ -1247,8 +1404,8 @@ pub(crate) fn proc_listing(sockets: &[(crate::syscall::SocketRef, u32)]) -> Stri
         }
         // __SO_ACCEPTCON; SS_UNCONNECTED, SS_CONNECTED
         let (flags, state) = match &u.link {
-            Link::Listening { .. } => (0x10000, 1),
-            Link::Stream { .. } => (0, 3),
+            Link::Listening { .. } | Link::HostListening { .. } => (0x10000, 1),
+            Link::Stream { .. } | Link::HostStream { .. } => (0, 3),
             Link::Dgram { .. } | Link::None => (
                 0,
                 if u.ty == SOCK_DGRAM && u.rx.borrow().established {
@@ -1473,6 +1630,7 @@ mod tests {
             cred: Ucred::of(pid, 0, 0),
             from: Vec::new(),
             outq: None,
+            time: None,
         }
     }
 

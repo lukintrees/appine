@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/setup"`
 >
-> Last distilled: 2026-12-11 (HEAD = 2c2bd7fe). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D8 were seeded by hand from the retired design doc
 > §11.1 and §11.4 and the round records in `docs/rounds/`, so their sources cite rounds; later
 > entries cite commits.
 
@@ -72,11 +72,11 @@
 - **Source**: rounds 193 (`193-login-account`), 206 (`206-debian-sudo-progress`); design doc §11.1
 
 ### D9: Distributions, first boot, logins and guest shell integration form android/setup
-- **What**: android/setup covers `Rootfs.kt`, guest login/OpenRC/shell-integration/browser-launcher/GPU-launcher assets and `scripts/fetch-rootfs`, with `To verify` kept to unverified residuals, while `SettingsActivity.kt` belongs to `android/settings` and service lifecycle stays in `android/service`.
+- **What**: android/setup covers `Rootfs.kt`, guest login/OpenRC/shell-integration/browser-launcher/GPU-launcher assets and `scripts/fetch-rootfs` in one source-verified map tightened under 75% (2026-12-12 refresh), with `To verify` kept to unverified residuals, while `SettingsActivity.kt` belongs to `android/settings` and service lifecycle stays in `android/service`.
 - **Why**: `android/setup.md` reached 49,174 B (106.7% of one read) while mixing guest rootfs/shell setup with the Settings UI.
 - **Tradeoffs**: Changes spanning both rootfs/account logic and the Settings UI touch both `android/setup` and `android/settings`, pre-split Settings decisions remain here, and sibling concerns stay in `android/privacy`, `android/licenses`, `android/terminal`, `android/vtcore`, `android/vt` and `android/build`.
 - **Watch out**: Changes to `Distro` metadata or `regularAccounts` must check `android/settings` consumers, while in-place shadow edits can still delay NOPASSWD refresh and shell-hook/device checks remain open.
-- **Source**: 12c4afa (bug list since updated by 237d663, d03c9b6); 5d506bfb; a1367531; 7aa817af; f8822b8b; 20137e4c; 8e211142; 9c6c51a7; 81f60bef; d053be24; 60790c14; 39e55b4b; e4d7bbe5
+- **Source**: 12c4afa (bug list since updated by 237d663, d03c9b6); 5d506bfb; a1367531; 7aa817af; f8822b8b; 20137e4c; 8e211142; 9c6c51a7; 81f60bef; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 5980ca1d
 
 ### D13: Login rules, admin setup, mirror choice and downloads fail closed
 - **What**: NOPASSWD rules are refreshed at every login, root's included, and granted only when the account's shadow field after any leading `!` is empty or `*`; an admin is matched with `grep -F` and recorded only once `id -nG` shows the group (else retried at the next login); an import-only mirror write leaves edited sources alone (D4); and a download fails as soon as a source sends more than the pinned length.
@@ -242,7 +242,46 @@
 - **Watch out**: A crash between `swapStore`'s directory sync and `commitDistro` can briefly desync the stored distro preference, rapidly filling the new guest before background deletion finishes sees reduced free space, and large-store device testing remains pending.
 - **Source**: 7c8c57c9, 0e8b2b24
 
-### D51: Arch Linux ARM is a third distro, with a rootfs built from packages and pinned as a release asset
+### D51: `Rootfs.reset` stages retired trees asynchronously while `parsePasswd` and `LoginRules.poll` harden inputs and batching
+
+- **What**: `Rootfs.reset` stages old rootfs trees via `stageForCleanup`, calls `syncDir` and `deleteInBackground` (throwing `IOException` if `dir.exists()`), `Rootfs.prepare` awaits prior cleanup via `awaitCleanup()`, `parsePasswd` rejects negative `uid` or `gid`, and `LoginRules.poll` accepts optional pre-sampled `loginRuleInputs`.
+- **Why**: Synchronous deletion in `Rootfs.reset` ignored failures (letting a surviving `meta.db` reopen the old distro), `parsePasswd` accepted negative GIDs, and `LoginRules.poll` redundantly re-read `loginRuleInputs`.
+- **Tradeoffs**: Disk space from a reset distribution is reclaimed asynchronously unless `Rootfs.prepare` awaits cleanup first.
+- **Watch out**: Keep `Rootfs.prepare` and `importBackup` synchronizing on the single-threaded cleanup executor before importing so retired trees never race fresh imports.
+- **Source**: 0dbe5b03
+
+### D52: Bundled Alpine imports copy `rootfs.tgz` to `cacheDir` and reuse `Native.importRootfs`
+
+- **What**: `Rootfs.prepare` copies `rootfs.tgz` from `assets.open` into `cacheDir` and imports through `Native.importRootfs` rather than opening a seekable `AssetManager.openFd` descriptor.
+- **Why**: Reusing `assets.open` and `Native.importRootfs` keeps bundled Alpine setup resilient to APK repackaging and avoids splitting rootfs import paths for a minor one-time 4 MB cache copy.
+- **Tradeoffs**: Retains a one-time 4,029,999-byte write and page-cache reread in `cacheDir` on fresh Alpine setup or reset.
+- **Watch out**: Fresh Alpine imports require roughly 4 MB of free cache space, and distro-record/Debian-tarball retention guarantees remain unchanged.
+- **Source**: fcdbaa3d, a1fcba86
+
+### D53: Login and profile setup configure `XDG_RUNTIME_DIR` and Wayland environment automatically
+
+- **What**: When `/run/appine/wayland-0` exists, `login.sh` pre-creates `0700` `/run/user/$uid` owned by `$uid:$gid` before `su`, `profile.sh` sets `XDG_RUNTIME_DIR` (falling back to `0700` `/tmp/appine-runtime-$uid`), symlinks `$XDG_RUNTIME_DIR/wayland-0 -> /run/appine/wayland-0`, and exports `WAYLAND_DISPLAY`, `XDG_SESSION_TYPE`, and toolkit Wayland hints, with the replaced `profile.sh` SHA-256 recorded in `Rootfs.REPLACED_PROFILES`.
+- **Why**: Unmodified Wayland clients should run out of the box as root or non-root UID 1000 without manual environment setup or a world-writable `/run`.
+- **Tradeoffs**: Non-login shells that bypass `/etc/profile.d/appine.sh` do not receive the Wayland variables unless inherited from a login shell.
+- **Watch out**: Existing stores with a customized `/etc/profile.d/appine.sh` preserve their custom file and require manual sourcing or addition of the Wayland block.
+- **Source**: de5bb148
+
+### D54: `appine-x11` launches rootful `Xwayland` with isolated X11 toolkit environment and `/tmp/.X11-unix` setup
+
+- **What**: `Rootfs.ensureX11Command` (sharing `ensureExecAsset` with `ensureGpuCommand`) installs `appine-x11.sh` to `/usr/local/bin/appine-x11` when `prepareStart(..., gui = true)` runs, launching rootful `Xwayland -noreset -displayfd 3` over a temp FIFO with isolated X11 toolkit env (`unset WAYLAND_DISPLAY`), exit/signal cleanup, and a missing-socket hint quoting `"Graphical display"`, while `login.sh` pre-creates `1777` `/tmp/.X11-unix` as root when `/run/appine/wayland-0` is a socket.
+- **Why**: Legacy X11 toolkits and desktop apps need a turnkey rootful X11 launcher for both root and UID 1000 logins with error guidance matching the renamed `"Graphical display"` Settings toggle.
+- **Tradeoffs**: Each `appine-x11` invocation runs inside one rootful Xwayland window, users install `xwayland` (plus `mesa-egl`, `xkbcomp`, `xkeyboard-config` on Alpine) themselves, and existing stores keep an already-installed `/usr/local/bin/appine-x11` until replaced or reset.
+- **Watch out**: Distributions shipping `Xwayland < 24` without native rootful `xdg-shell` resizing may open at a fixed size until upgraded.
+- **Source**: 23a6ba8d, 15cc0def
+
+### D55: Alpine profiles export `CHROMIUM_USER_FLAGS='--disable-gpu-sandbox'` when unset
+
+- **What**: `profile.sh` exports `CHROMIUM_USER_FLAGS='--disable-gpu-sandbox'` whenever `/etc/alpine-release` exists and `CHROMIUM_USER_FLAGS` is unset (outside the Wayland-only block so headless and X11 launches are covered too), with the replaced `profile.sh` SHA-256 appended to `Rootfs.REPLACED_PROFILES` and covered by `StartConfigTest`.
+- **Why**: Alpine 3.24's musl routes `pwrite()` through `pwritev2` (aarch64 syscall 287), crashing Chromium 158's GPU-process seccomp-BPF filter on startup while Debian glibc builds remain unaffected.
+- **Tradeoffs**: Relaxes Chromium's GPU-process seccomp sandbox on Alpine (keeping Zygote, Renderer, and Network sandboxes active), accepts the `+68.6 ms` / `+87.7 MiB` `llvmpipe` probe cost on default launches, and skips migration on manually edited `/etc/profile.d/appine.sh` files.
+- **Watch out**: Remove this workaround (recording its SHA-256 in `REPLACED_PROFILES`) once Alpine patches Chromium's GPU seccomp policy for `pwritev2`, and note that user startup scripts assigning rather than appending `CHROMIUM_USER_FLAGS` will override it.
+- **Source**: 0dec6ca9
+### D56: Arch Linux ARM is a third distro, with a rootfs built from packages and pinned as a release asset
 
 - **What**: `Rootfs.Distro.ARCH` ("Arch Linux ARM") downloads `archlinuxarm-aarch64-minimal.tar.gz` from the fork's GitHub release, pinned by sha256 and length, and writes `/etc/pacman.d/mirrorlist` with `Server = <base>/$arch/$repo` lines, the probed mirror first and the rest after it. The tarball is built by `scripts/build-arch-rootfs`: `pacman --root` into a directory with `systemd` and `libmakepkg-dropins` assumed installed, the Arch Linux ARM keyring initialized under `qemu-aarch64-static`, no bind mounts, then systemd's units/sysusers/tmpfiles files, its NSS modules and its PAM modules removed, and the wheel and users groups and `/etc/os-release` written. `login.sh` selects the wheel group with sudo on `/etc/arch-release` and tests `$tool` rather than `$group = wheel`, so Arch does not take Alpine's addgroup/doas path; the bash and zsh rc hooks now cover every non-Alpine store.
 - **Why**: The official `ArchLinuxARM-aarch64-latest.tar.gz` cannot be pinned (no version, digest or length), weighs about 0.9 GB, ships systemd as init and has no `/etc/inittab`, which the kernel's boot parser reads. A rootfs built from packages is 86 MiB, verifiable by digest like Debian's, and boots the way Appine expects.
@@ -252,7 +291,7 @@
 - **Risks**: Guest programs cannot be exercised on x86_64 (Tier 0's SIMD stubs need an aarch64 host, so even Alpine's busybox dies with `SIGILL`), leaving on-device behaviour — pacman's sandboxing, sudo's setuid path, the PAM configuration after the systemd modules are removed — unverified; the rootfs is a rolling-release snapshot, so its pinned digest ages and a refresh means a new release asset and a new pin.
 - **Source**: e4e2da55
 
-### D52: Several rootfses are installed side by side and one is active through a prefs registry
+### D57: Several rootfses are installed side by side and one is active through a prefs registry
 
 - **What**: `Rootfs` keeps a registry of installed stores in the `rootfs` prefs: `stores` holds `DISTRO:DIR` pairs separated by commas and `active` names the distro of the store the app runs; `store()`, `isReady()` and `installed()` resolve through it, so Documents, Diagnostics and the terminal keep working unchanged. A ready pre-registry `filesDir/rootfs` migrates lazily into an entry for its recorded distro, kept in place; new stores are named `rootfs-<distro>`. `prepare` registers and activates the app's own store (and re-activates a ready one so a cleared registry heals), `importBackup` re-points the registry at the distro a backup swapped in under its real directory, and `remove` retires a non-active store and drops its entry. `TerminalService.switchTo` switches an installed distro at once and downloads only a new one; `replace` keeps the previous rootfs (only `reset` retires the active store); the failed-start fallback re-activates Alpine. Settings marks installed distros, confirms an installed switch with a files-kept message and offers a Remove rootfs row. Kernel backup validation learns Arch (`/etc/arch-release`, `BackupDistro::Arch`).
 - **Why**: Users want Alpine, Debian and Arch installed side by side and to switch between them without re-downloading or losing files; the kernel already runs several machines per process, so the whole feature fits in the Android layer.
@@ -288,4 +327,5 @@
 - ~~Failing startup before boot on existing-store per-start configuration write errors (including a non-directory `/etc/skel` in D42)~~ → replaced by **D47** in 12ac97cf (2026-11-26, implicit refinement)
 - ~~D4 limited package-source writes to import, even for an explicit user selection (568b6a48)~~ → replaced by **D4** in b7f8f58f (2026-11-28)
 - ~~Deleting `rootfs.old` and aborted `rootfs.tmp` trees synchronously inside `swapStore`, `importBackup` and `recoverSwap` (7c8c57c9)~~ → replaced by **D50** in 0e8b2b24 (2026-12-09, implicit refinement)
-- ~~D8's one rootfs at a time with switching discarding old files~~ → replaced by **D52** in d3149d26 (2026-12-12): several rootfses stay installed and switching keeps them.
+- ~~D8's one rootfs at a time with switching discarding old files~~ → replaced by **D57** in d3149d26 (2026-12-12): several rootfses stay installed and switching keeps them.
+- ~~Open a fresh APK asset descriptor per Alpine import attempt and cache only downloads (fcdbaa3d)~~ → replaced by **D52** in a1fcba86 (2026-12-16)
