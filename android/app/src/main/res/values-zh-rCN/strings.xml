@@ -124,6 +124,7 @@
     <string name="settings_group_system">系统</string>
 
     <string name="settings_distro">发行版</string>
+    <string name="distro_installed">已安装</string>
     <string name="switch_title">换成 %1$s？</string>
     <string name="switch_message">所有会话都会结束，rootfs 里的所有文件（包括 /root）都会删除，然后导入 %1$s。</string>
     <string name="switch_message_download">先在后台下载 %1$s（%2$d MB），这期间照常可以用现在的系统。下载好之后所有会话都会结束，rootfs 里的所有文件（包括 /root）都会删除。</string>
@@ -134,6 +135,7 @@
     <string name="keep_downloading">继续下载</string>
     <string name="download_failed">无法下载 %1$s：%2$s</string>
     <string name="switch_failed">无法准备 %1$s：%2$s\n\n已改用 %3$s。</string>
+    <string name="switch_message_installed">%1$s 已安装：所有会话都会结束，并改用该系统。当前的 rootfs 及其文件会保留。</string>
 
     <string name="settings_package_source">软件源</string>
     <string name="mirror_official">官方源</string>
@@ -150,6 +152,12 @@
     <string name="settings_reset">重置 rootfs</string>
     <string name="reset_summary">删除所有文件并重新初始化 rootfs</string>
     <string name="reset_title">重置 rootfs？</string>
+    <string name="settings_remove_rootfs">删除 rootfs</string>
+    <string name="remove_summary">删除一个未在运行的已安装 rootfs</string>
+    <string name="remove_title">删除 %1$s？</string>
+    <string name="remove_message">%1$s 的所有文件都会删除。正在运行的系统不受影响。</string>
+    <string name="remove_confirm">删除</string>
+    <string name="remove_failed">无法删除 %1$s：%2$s</string>
 
     <string name="settings_login">登录账号</string>
     <string name="login_auto_choice">自动（优先普通用户）</string>

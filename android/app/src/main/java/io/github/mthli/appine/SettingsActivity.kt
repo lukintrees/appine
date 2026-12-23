@@ -100,6 +100,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private var sourceBusy = false
     private var sourceLabel: Int? = null
     private lateinit var reset: Preference
+    private lateinit var remove: Preference
     private lateinit var exportBackup: Preference
     private lateinit var importBackup: Preference
     private lateinit var account: ListPreference
@@ -193,6 +194,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         exportBackup = action(R.string.settings_export_backup) { onExportBackup() }
         importBackup = action(R.string.settings_import_backup) { onImportBackup() }
         reset = action(R.string.settings_reset) { onReset() }
+        remove = action(R.string.settings_remove_rootfs) { onRemove() }
         account = choice(R.string.settings_login) { s, value ->
             s.setLogin(value)
             val who = if (value == ConsolePty.LOGIN_AUTO) {
@@ -286,7 +288,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             summary = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
         }
 
-        group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset)
+        group(R.string.settings_group_system, distro, packageSource, account, exportBackup, importBackup, reset, remove)
         group(R.string.settings_group_android, notifications, batteryUsage, localNetwork, runPolicy, privacy, fileAccess)
         group(R.string.settings_group_terminal, terminalTheme, fillWide, cursorStyle, cursorBlink, tabList, volumeKeys, englishKeyboard)
         group(R.string.settings_group_debug, tier, gui, gpu, export)
@@ -570,7 +572,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private fun render() {
         val s = service
         if (s == null) {
-            for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, tier, gpu, gui, runPolicy, fileAccess, privacy,
+            for (row in listOf(distro, packageSource, account, exportBackup, importBackup, reset, remove, tier, gpu, gui, runPolicy, fileAccess, privacy,
                 terminalTheme, fillWide, cursorStyle, cursorBlink, volumeKeys, tabList, englishKeyboard)) row.isEnabled = false
             return
         }
@@ -596,6 +598,10 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         exportBackup.set(getString(R.string.export_backup_summary), s.canExport && !backupPending.exportBusy)
         importBackup.set(getString(R.string.import_backup_summary), s.canImport && !backupPending.importBusy)
         reset.set(getString(R.string.reset_summary), s.canSwitch)
+        // Removing is only offered with more than one rootfs installed, and never for the running one
+        val removable = Rootfs.stores(requireContext()).size > 1
+        remove.isVisible = removable
+        remove.set(getString(R.string.remove_summary), s.canRemove && removable)
         tier.set(getString(if (s.tier == 0) R.string.tier_0_summary else R.string.tier_1_summary), idle)
         val gpuSummary = if (running && s.gpu && !s.gpuAvailable) R.string.gpu_unavailable else R.string.gpu_summary
         gpu.set(getString(gpuSummary), idle, s.gpu)
@@ -771,7 +777,10 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         }
         val distros = Rootfs.Distro.entries
         val installed = Rootfs.installed(requireContext())
-        val labels = distros.map { it.label }
+        val installedSet = Rootfs.stores(requireContext()).map { it.distro }.toSet()
+        val labels = distros.map {
+            if (it in installedSet) "${it.label} (${getString(R.string.distro_installed)})" else it.label
+        }
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.settings_distro)
             .setSingleChoiceItems(labels.toTypedArray(), distros.indexOf(installed)) { dialog, i ->
@@ -856,19 +865,50 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     /** When the very first import failed (no store), resets to Alpine, as on the first run. */
     private fun onReset() {
         val installed = Rootfs.installed(requireContext()) ?: Rootfs.Distro.ALPINE
-        confirmSwitch(installed, getString(R.string.reset_title))
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.reset_title)
+            .setMessage(getString(R.string.switch_message, installed.label))
+            .setPositiveButton(R.string.switch_confirm) { _, _ -> service?.resetRootfs() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    /** Removes an installed rootfs that is not the running one. */
+    private fun onRemove() {
+        val active = Rootfs.active(requireContext())?.distro
+        val removable = Rootfs.stores(requireContext()).filter { it.distro != active }.map { it.distro }
+        if (removable.isEmpty()) return
+        val labels = removable.map { it.label }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.settings_remove_rootfs)
+            .setSingleChoiceItems(labels.toTypedArray(), -1) { dialog, i ->
+                dialog.dismiss()
+                confirmRemove(removable[i])
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    private fun confirmRemove(distro: Rootfs.Distro) {
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(getString(R.string.remove_title, distro.label))
+            .setMessage(getString(R.string.remove_message, distro.label))
+            .setPositiveButton(R.string.remove_confirm) { _, _ -> service?.removeRootfs(distro) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
     }
 
     /**
-     * Confirms before switching to [distro] (a reset switches to the installed one): every file in
-     * the rootfs is deleted.
+     * Confirms before switching to [distro]: an installed one keeps its files, a new one is
+     * downloaded first.
      */
     private fun confirmSwitch(distro: Rootfs.Distro, title: String) {
-        val download = distro.download
-        val message = if (download != null) {
-            getString(R.string.switch_message_download, distro.label, download.size shr 20)
-        } else {
-            getString(R.string.switch_message, distro.label)
+        val message = when {
+            Rootfs.isInstalled(requireContext(), distro) ->
+                getString(R.string.switch_message_installed, distro.label)
+            distro.download != null ->
+                getString(R.string.switch_message_download, distro.label, distro.download.size shr 20)
+            else -> getString(R.string.switch_message, distro.label)
         }
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(title)

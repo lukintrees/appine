@@ -382,8 +382,9 @@ internal class PeriodicSaveGate(
  * none; the guest's `poweroff` and `halt` mean exit all, and `reboot` restarts the kernel.
  *
  * On the first run the Alpine in the APK is imported; switching distros or resetting the rootfs in
- * Settings downloads in the background first while the old system keeps running, and only once the
- * download is done is the kernel stopped and the store replaced ([switchTo]).
+ * Settings keeps every installed rootfs: an installed one switches at once, a new one is downloaded
+ * in the background while the old system keeps running, and only once the download is done is the
+ * kernel stopped and the active store changed ([switchTo]).
  */
 class TerminalService : Service() {
 
@@ -451,8 +452,8 @@ class TerminalService : Service() {
     data class Notice(val text: String, val toast: Boolean = false)
 
     /**
-     * A distro switch in Settings (resetting the rootfs is a switch to the same one): the tarball
-     * of [distro] is downloading in the background while the old system keeps running.
+     * A distro switch in Settings that downloads a new rootfs: the tarball of [distro] is
+     * downloading in the background while the old system keeps running.
      */
     internal class Switch(val distro: Rootfs.Distro) {
         @Volatile var done = 0L
@@ -1060,8 +1061,8 @@ class TerminalService : Service() {
     }
 
     /**
-     * Starts the kernel; when [distro] is non-null, prepares its rootfs first (the store must
-     * already be deleted).
+     * Starts the kernel; when [distro] is non-null, prepares its rootfs first (importing it into
+     * its registry directory when it is not there yet).
      */
     private fun start(distro: Rootfs.Distro?) {
         if (lifecycle.destroyed) return
@@ -1203,11 +1204,12 @@ class TerminalService : Service() {
         if (distro != null && distro != Rootfs.Distro.ALPINE && !Rootfs.isReady(this)) {
             // The import failed while switching to another distro (the download was already
             // verified, so most likely space ran out) or while resuming one the app was killed
-            // in (its download may have been needed again): the old store is already deleted,
-            // so drop the abandoned tarball and fall back to the Alpine in the APK rather than
-            // leave the user facing an app that does not work
+            // in (its download may have been needed again): drop the abandoned tarball and fall
+            // back to the Alpine in the APK rather than leave the user facing an app that does
+            // not work; the rootfses that were installed stay installed
             Rootfs.deleteTarball(this, distro)
             tell(getString(R.string.switch_failed, distro.label, error, Rootfs.Distro.ALPINE.label))
+            Rootfs.activate(this, Rootfs.Distro.ALPINE)
             start(Rootfs.Distro.ALPINE)
         } else {
             val next = pendingReplace
@@ -1966,14 +1968,18 @@ class TerminalService : Service() {
     }
 
     /**
-     * Switches to [distro] (from Settings; resetting the rootfs switches to the installed one). The
-     * tarball is first downloaded and verified in the background while the old system keeps
-     * running, which can be cancelled ([cancelSwitch]); only when the download is done are all
-     * sessions ended, the kernel stopped and the store deleted, and the new one imported. If the
-     * download fails the old system stays untouched.
+     * Switches to [distro] (from Settings). An installed rootfs switches at once; a new one has its
+     * tarball downloaded and verified in the background while the old system keeps running, which
+     * can be cancelled ([cancelSwitch]). Only when the download is done (or was not needed) are all
+     * sessions ended, the kernel stopped and [distro] made the active store; the previous rootfs
+     * stays installed. If the download fails the old system stays untouched.
      */
     internal fun switchTo(distro: Rootfs.Distro) {
         if (!canSwitch) return
+        if (Rootfs.isInstalled(this, distro)) {
+            replace(distro)
+            return
+        }
         val sw = Switch(distro)
         switching = sw
         downloader = sw
@@ -2027,13 +2033,15 @@ class TerminalService : Service() {
     }
 
     /**
-     * After [switchTo] has downloaded: ends all sessions, stops the kernel (there is none if the
-     * start failed), deletes the store and imports [distro]. Stopping the kernel and deleting files
-     * are done on [worker].
+     * After [switchTo] has downloaded (or for an installed [distro]): ends all sessions, stops the
+     * kernel (there is none if the start failed) and makes [distro] the active store; with [reset],
+     * the active store's files are deleted first and [distro] re-imported. The previous rootfs stays
+     * installed unless it is the one being reset. Stopping the kernel and deleting files are done on
+     * [worker].
      */
-    private fun replace(distro: Rootfs.Distro) {
+    private fun replace(distro: Rootfs.Distro, reset: Boolean = false) {
         if (lifecycle.destroyed) return
-        // The old accounts and path-based document grants belong to the store being removed.
+        // The old accounts and path-based document grants belong to the store being left.
         Settings.clearLogin(this)
         Documents.revokeAccess(this)
         Documents.rootsChanged(this)
@@ -2043,12 +2051,12 @@ class TerminalService : Service() {
         preparing(getString(R.string.preparing, distro.label))
         worker.execute {
             if (m != 0L) Native.stop(m)
-            val resetResult = runCatching { Rootfs.reset(this) }
+            val error = if (reset) runCatching { Rootfs.reset(this) }.exceptionOrNull() else null
+            if (error == null) Rootfs.activate(this, distro)
             // Revoke again after deletion in case a grant was issued while stopping the old kernel.
             Documents.revokeAccess(this)
             Documents.rootsChanged(this)
             main.post {
-                val error = resetResult.exceptionOrNull()
                 if (error != null) {
                     lifecycle.transitioning = false
                     if (lifecycle.destroyed) {
@@ -2061,6 +2069,37 @@ class TerminalService : Service() {
                 } else {
                     lifecycle.completeTransition(distro, ::start, ::finishExit)
                 }
+            }
+        }
+    }
+
+    /**
+     * Resets the running rootfs (Settings): deletes its files and re-imports its distro; the other
+     * installed rootfses are kept. The cached tarball is reused when it is still there.
+     */
+    internal fun resetRootfs() {
+        if (!canSwitch) return
+        replace(Rootfs.installed(this) ?: Rootfs.Distro.ALPINE, reset = true)
+    }
+
+    /** Removing an installed rootfs is possible when no switch, download or backup is running. */
+    val canRemove: Boolean get() = switching == null && downloader == null && backup == null &&
+        !lifecycle.transitioning && !lifecycle.starting && !lifecycle.exiting
+
+    /**
+     * Removes an installed rootfs that is not the running one (Settings): its store directory and
+     * its registry entry go; the running system is untouched.
+     */
+    internal fun removeRootfs(distro: Rootfs.Distro) {
+        if (!canRemove || Rootfs.active(this)?.distro == distro) return
+        thread(name = "appine-remove") {
+            val result = runCatching { Rootfs.remove(this, distro) }
+            main.post {
+                result.onFailure {
+                    Log.w(TAG, "cannot remove ${distro.label}", it)
+                    tell(getString(R.string.remove_failed, distro.label, it.message ?: it.toString()))
+                }
+                settingsChanged()
             }
         }
     }

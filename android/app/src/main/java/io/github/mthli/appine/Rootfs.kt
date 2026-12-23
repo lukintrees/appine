@@ -95,10 +95,38 @@ internal object Rootfs {
             ),
             "/etc/apt/sources.list.d/debian.sources",
             "debian/dists/trixie/InRelease",
-        );
+        ),
 
-        fun address(mirror: Mirror): String =
-            if (this == ALPINE) "https://${mirror.alpineHost}/alpine" else mirror.debianHost
+        /**
+         * A minimal Arch Linux ARM built by `scripts/build-arch-rootfs`: pacman with the Arch Linux
+         * ARM keyring, bash, core utilities, sudo. Not the official
+         * `ArchLinuxARM-aarch64-latest.tar.gz`, which has no pinned digest, weighs about 0.9 GB and
+         * carries systemd and no `/etc/inittab` (the kernel's boot parser reads the latter).
+         * Appine hosts the tarball as a release asset. The mirrors are the shared hosts with the
+         * `/archlinuxarm` path appended, like Alpine's; the official host serves no Arch tree, so
+         * its probe fails and pacman skips it, and the four listed serve the same tree over https,
+         * so the packages' signatures are the only check that matters.
+         */
+        ARCH(
+            "Arch Linux ARM",
+            Download(
+                listOf(
+                    "https://github.com/lukintrees/appine/releases/download/" +
+                        "arch-rootfs-20261126/archlinuxarm-aarch64-minimal.tar.gz",
+                ),
+                "28a904b668ddd05de20deff533eb181df3e02b38888e5fb868111663fdd151e9",
+                90_074_215,
+            ),
+            "/etc/pacman.d/mirrorlist",
+            "aarch64/core/core.db",
+        ),
+        ;
+
+        fun address(mirror: Mirror): String = when (this) {
+            ALPINE -> "https://${mirror.alpineHost}/alpine"
+            DEBIAN -> mirror.debianHost
+            ARCH -> "https://${mirror.alpineHost}/archlinuxarm"
+        }
 
         val mirrors: List<String> get() = Mirror.entries.map(::address)
     }
@@ -166,7 +194,26 @@ internal object Rootfs {
     private const val KEY_DISTRO = "distro"
 
     /**
-     * The store's read-write lock. The kernel must be the only user of the store when it opens it;
+     * The registry of installed rootfses: `DISTRO:DIR` pairs separated by commas, where DIR is a
+     * store's directory under filesDir. One entry per distro and per directory. The store imported
+     * before the registry existed keeps its directory [LEGACY_DIR]; new ones are named after their
+     * distro.
+     */
+    private const val KEY_STORES = "stores"
+
+    /** The distro of the store the app runs and shows; null while no store is registered active. */
+    private const val KEY_ACTIVE = "active"
+
+    /** The store's directory before the registry existed, kept as the first registry entry's. */
+    private const val LEGACY_DIR = "rootfs"
+
+    /**
+     * One installed rootfs: [distro] is what its store holds, [dir] the store's directory under
+     * filesDir.
+     */
+    data class Installed(val distro: Distro, val dir: String)
+
+    /** The store's read-write lock. The kernel must be the only user of the store when it opens it;
      * only then does it do the boot cleanup (emptying `/dev/shm` and `/run`, deleting objects that
      * were not committed last time); the DocumentsProvider may open the store separately at any
      * time on binder threads, holding the read lock each time, and starting the kernel or deleting
@@ -177,7 +224,7 @@ internal object Rootfs {
     var generation = 0L
         private set
 
-    fun store(context: Context): File = File(context.filesDir, "rootfs")
+    fun store(context: Context): File = File(context.filesDir, active(context)?.dir ?: LEGACY_DIR)
 
     /** The store has been imported and configured. */
     fun isReady(context: Context): Boolean = isReady(store(context))
@@ -187,11 +234,89 @@ internal object Rootfs {
     private fun prefs(context: Context) = context.getSharedPreferences("rootfs", Context.MODE_PRIVATE)
 
     /**
+     * The installed rootfses in registry order. On first use the registry is migrated from the
+     * single-store record: a ready [LEGACY_DIR] becomes an entry for its recorded distro
+     * ([importing]) and is marked active; nothing is moved.
+     */
+    @Synchronized
+    fun stores(context: Context): List<Installed> {
+        val raw = prefs(context).getString(KEY_STORES, null) ?: return migrate(context)
+        val list = parseStores(raw)
+        // An empty registry with a ready legacy store means the migration never ran (or the
+        // registry was cleared): migrate again.
+        if (list.isEmpty() && isReady(File(context.filesDir, LEGACY_DIR))) return migrate(context)
+        return list
+    }
+
+    internal fun parseStores(raw: String): List<Installed> = raw.split(',').mapNotNull { entry ->
+        val parts = entry.split(':')
+        if (parts.size != 2) return@mapNotNull null
+        val distro = Distro.entries.firstOrNull { it.name == parts[0] } ?: return@mapNotNull null
+        if (parts[1].isEmpty()) return@mapNotNull null
+        Installed(distro, parts[1])
+    }
+
+    internal fun serializeStores(list: List<Installed>) =
+        list.joinToString(",") { "${it.distro.name}:${it.dir}" }
+
+    private fun migrate(context: Context): List<Installed> {
+        val distro = importing(context)
+        val list = if (isReady(File(context.filesDir, LEGACY_DIR))) {
+            listOf(Installed(distro, LEGACY_DIR))
+        } else {
+            emptyList()
+        }
+        persist(context, list, list.firstOrNull()?.distro?.name)
+        return list
+    }
+
+    @SuppressLint("ApplySharedPref") // The registry must be consistent before the next read
+    private fun persist(context: Context, list: List<Installed>, active: String?) {
+        prefs(context).edit(commit = true) {
+            putString(KEY_STORES, serializeStores(list))
+            if (active == null) remove(KEY_ACTIVE) else putString(KEY_ACTIVE, active)
+        }
+    }
+
+    /** The store the app runs and shows, null while no registered store is ready. */
+    fun active(context: Context): Installed? {
+        val name = prefs(context).getString(KEY_ACTIVE, null) ?: return null
+        return stores(context).firstOrNull { it.distro.name == name }
+    }
+
+    /** Whether [distro] has an installed, ready store (which need not be the active one). */
+    fun isInstalled(context: Context, distro: Distro): Boolean =
+        stores(context).any { it.distro == distro && isReady(File(context.filesDir, it.dir)) }
+
+    /**
+     * The store directory of [distro]: its registry entry's, or the one a new import of it would
+     * use.
+     */
+    fun dir(context: Context, distro: Distro): File = File(
+        context.filesDir,
+        stores(context).firstOrNull { it.distro == distro }?.dir ?: dirName(distro),
+    )
+
+    private fun dirName(distro: Distro) = "rootfs-" + distro.name.lowercase()
+
+    /**
+     * Makes [distro]'s store the app's active one, registering it under its directory if it is not
+     * registered yet. The store need not exist yet: [prepare] imports into [dir]. [dir] overrides
+     * the directory (a backup import swaps into a store whose directory the registry does not know
+     * yet).
+     */
+    @Synchronized
+    fun activate(context: Context, distro: Distro, dir: String? = null) {
+        val d = dir ?: stores(context).firstOrNull { it.distro == distro }?.dir ?: dirName(distro)
+        persist(context, stores(context).filter { it.dir != d } + Installed(distro, d), distro.name)
+    }
+
+    /**
      * The distro installed in the app's store, null while there is no store. Recorded at import
      * (the record [importing] reads); stores imported before round 190 have no record and count as
      * Alpine (the app had not been released yet, so only development installs have such stores).
      */
-    fun installed(context: Context): Distro? = if (isReady(context)) importing(context) else null
+    fun installed(context: Context): Distro? = if (isReady(context)) active(context)?.distro else null
 
     /**
      * The distro to import when the app's store is missing: the one an import was last started for
@@ -300,6 +425,7 @@ internal object Rootfs {
             val distro = when (distroName) {
                 "alpine" -> Distro.ALPINE
                 "debian" -> Distro.DEBIAN
+                "arch" -> Distro.ARCH
                 else -> throw BackupError(BackupFailure.INVALID_ARCHIVE, "unknown backup distro: $distroName")
             }
             if (isCancelled()) throw Cancelled()
@@ -309,7 +435,14 @@ internal object Rootfs {
                 tmp = tmp,
                 store = store,
                 old = old,
-                onSwapped = { if (store == store(context)) commitDistro(context, distro) },
+                onSwapped = {
+                    if (store == store(context)) {
+                        commitDistro(context, distro)
+                        // The backup may hold another distro than the store it replaced: point the
+                        // registry at what is now in the directory, under its real name.
+                        activate(context, distro, store.name)
+                    }
+                },
                 retireOld = { deleteInBackground(it, "old rootfs ${it.path}") },
             )
             return distro
@@ -414,31 +547,36 @@ internal object Rootfs {
     }
 
     /**
-     * Imports [distro] into store [store] (by default the one the app uses). It is first imported
-     * into a temporary directory and renamed when done, so a kill midway means starting over next
-     * time, with the same distro ([importing]). The tarball to download stays in the cache
-     * directory once verified ([download]) and is deleted only once the store is in place, so
-     * retrying a failed or killed import needs no new download. Blocks; call it on a background
-     * thread.
+     * Imports [distro] into store [store] (by default the app's store for it, [dir]) and registers
+     * it in the registry as the active store. It is first imported into a temporary directory and
+     * renamed when done, so a kill midway means starting over next time, with the same distro
+     * ([importing]). The tarball to download stays in the cache directory once verified ([download])
+     * and is deleted only once the store is in place, so retrying a failed or killed import needs no
+     * new download. Blocks; call it on a background thread.
      */
     @Throws(IOException::class)
     fun prepare(
         context: Context,
         distro: Distro,
         progress: (Long, Long) -> Unit = { _, _ -> },
-        store: File = store(context),
+        store: File = dir(context, distro),
         startMirrorProbes: (Distro) -> Map<String, Future<Double?>> = { emptyMap() },
     ) {
         recoverSwap(store)
-        if (isReady(store)) return
+        if (isReady(store)) {
+            // A ready store of the app re-registers itself, so a cleared registry heals on the
+            // next import or switch
+            if (store == dir(context, distro)) activate(context, distro)
+            return
+        }
         awaitCleanup()
         store.parentFile?.let { parent ->
             for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
         }
         // The next launch resumes this distro if the app is killed before the store is in place,
-        // and once the store is there, the record is its own. Only the app's own store has one (the
-        // instrumentation tests import into others)
-        if (store == store(context)) commitDistro(context, distro)
+        // and once the store is there, the record is its own. Only the app's own store for the
+        // distro has one (the instrumentation tests import into others)
+        if (store == dir(context, distro)) commitDistro(context, distro)
         val tmp = File(store.parentFile, "${store.name}.tmp")
         tmp.deleteRecursively()
         val tarball = tarball(context, distro)
@@ -467,6 +605,7 @@ internal object Rootfs {
         Native.syncRootfs(tmp.path)
         if (!tmp.renameTo(store)) throw IOException("cannot move the rootfs into place")
         syncDir(store.parentFile!!)
+        if (store == dir(context, distro)) activate(context, distro)
         tarball.delete()
     }
 
@@ -485,22 +624,37 @@ internal object Rootfs {
     @Throws(IOException::class)
     private fun configure(context: Context, access: StoreAccess, distro: Distro) {
         write(access, "/etc/hostname", "localhost\n")
-        if (distro == Distro.ALPINE) {
-            write(access, "/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n", overwrite = false)
-            useBash(context, access)
-            cachePackages(context, access, "procps")
-            cachePackages(context, access, "bubblewrap")
-        } else {
-            // Debian's has no hosts, and resolv.conf points at 1.1.1.1. DNS must go through the
-            // kernel layer's stub (the kernel/net map) for the system's Private DNS and VPNs to
-            // take effect
-            write(access, "/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")
-            write(access, "/etc/resolv.conf", "nameserver 127.0.0.53\n")
+        when (distro) {
+            Distro.ALPINE -> {
+                write(access, "/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost\n", overwrite = false)
+                useBash(context, access)
+                cachePackages(context, access, "procps")
+                cachePackages(context, access, "bubblewrap")
+            }
+            Distro.ARCH -> {
+                // The rootfs ships a hosts file, and its resolv.conf was copied from the build
+                // host. DNS must go through the kernel layer's stub (the kernel/net map) for the
+                // system's Private DNS and VPNs to take effect
+                write(
+                    access, "/etc/hosts",
+                    "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n",
+                    overwrite = false,
+                )
+                write(access, "/etc/resolv.conf", "nameserver 127.0.0.53\n")
+            }
+            Distro.DEBIAN -> {
+                // Debian's has no hosts, and resolv.conf points at 1.1.1.1. DNS must go through the
+                // kernel layer's stub (the kernel/net map) for the system's Private DNS and VPNs to
+                // take effect
+                write(access, "/etc/hosts", "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")
+                write(access, "/etc/resolv.conf", "nameserver 127.0.0.53\n")
+            }
         }
         writeProfile(access, distro) { asset(context, it) }
-        val (packages, install) = when (distro) {
-            Distro.ALPINE -> "apk" to "apk add"
-            Distro.DEBIAN -> "apt" to "apt install"
+        val (packages, refresh, search, install) = when (distro) {
+            Distro.ALPINE -> listOf("apk", "apk update", "apk search", "apk add")
+            Distro.DEBIAN -> listOf("apt", "apt update", "apt search", "apt install")
+            Distro.ARCH -> listOf("pacman", "pacman -Sy", "pacman -Ss", "pacman -S")
         }
         write(
             access, "/etc/motd",
@@ -509,13 +663,13 @@ internal object Rootfs {
             ${distro.label}, running on Android.
 
             Working with packages:
-            - Update index:     $packages update
-            - Search packages:  $packages search <package>
+            - Update index:     $refresh
+            - Search packages:  $search <package>
             - Install packages: $install <package>
             - Show help:        $packages --help
 
             For example, install Codex:
-            $packages update
+            $refresh
             $install nodejs npm
             npm install -g @openai/codex
 
@@ -546,7 +700,13 @@ internal object Rootfs {
                 Components: main
                 Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
 
-                """.trimIndent()
+            """.trimIndent()
+        // The rootfs has the Arch Linux ARM keyring and ca-certificates, so https everywhere; `$arch`
+        // and `$repo` are pacman's own variables, expanded by it. Every mirror is written, the
+        // selected one first: pacman tries them in order
+        Distro.ARCH ->
+            (listOf(address) + mirrors.filter { it != address })
+                .joinToString("") { "Server = $it/${'$'}arch/${'$'}repo\n" }
         }
     }
 
@@ -705,8 +865,9 @@ internal object Rootfs {
      * `/etc/bash/appine.sh` on Alpine, whose `/etc/bash/bashrc` reads every `.sh` file in
      * `/etc/bash` in every interactive bash (a login one too, through
      * `/etc/profile.d/00-bashrc.sh`): bash's prompt marks for a nested bash, which reads no
-     * profile. On Debian, [ensureShellRcHooks] appends [DEBIAN_BASH_HOOK] to `/etc/bash.bashrc`
-     * once per store.
+     * profile. On Debian and Arch, [ensureShellRcHooks] appends [DEBIAN_BASH_HOOK] to
+     * `/etc/bash.bashrc` once per store: bash reads that file in every interactive shell, a nested
+     * one directly and a login one through `/etc/profile`.
      */
     private const val BASH_HOOK = """# Written by Appine beside /etc/profile.d/appine.sh, and replaced together with it: Alpine's
 # /etc/bash/bashrc reads this file in every interactive bash, so a nested bash (bash, su without
@@ -725,8 +886,9 @@ if [[ -o interactive ]] && [[ -r /etc/profile.d/appine.zshrc ]]; then . /etc/pro
     /**
      * `/etc/appine/zsh/.zshenv`, pointed to via `ZDOTDIR` by `login.sh` for login `zsh` sessions.
      * Unsets `ZDOTDIR` immediately so user startup files and child processes never see it, sources
-     * `~/.zshenv`, and on Debian (where `/etc/zsh/zprofile` does not read `/etc/profile`) sources
-     * `/etc/profile.d/appine.sh` in sh emulation for interactive login shells.
+     * `~/.zshenv`, and on a system whose `/etc/zsh/zprofile` does not read `/etc/profile` (Debian's
+     * does not; Alpine's and Arch's do) sources `/etc/profile.d/appine.sh` in sh emulation for
+     * interactive login shells.
      */
     private const val ZSHENV = """# Written by Appine beside /etc/profile.d/appine.sh, and replaced together with it.
 'builtin' 'unset' 'ZDOTDIR'
@@ -736,7 +898,7 @@ if [[ -o interactive ]] && [[ -r /etc/profile.d/appine.zshrc ]]; then . /etc/pro
 } always {
     if [[ -o 'interactive' ]]; then
         if [[ -o 'login' ]]; then
-            if [[ ! -f /etc/alpine-release ]] && [[ -r /etc/profile.d/appine.sh ]]; then
+            if [[ ! -f /etc/alpine-release ]] && [[ ! -f /etc/arch-release ]] && [[ -r /etc/profile.d/appine.sh ]]; then
                 'builtin' 'emulate' 'sh' '-c' '. /etc/profile.d/appine.sh'
             fi
         elif [[ -r /etc/profile.d/appine.zshrc ]]; then
@@ -770,7 +932,7 @@ if [[ -o interactive ]] && [[ -r /etc/profile.d/appine.zshrc ]]; then . /etc/pro
 
     /**
      * Installs interactive rc hooks once per store when the shell's own system rc file is present,
-     * so nested non-login bash (Debian) and zsh (Alpine/Debian, once zsh is installed) receive
+     * so nested non-login bash (Debian, Arch) and zsh (any distro, once zsh is installed) receive
      * prompt marks and titles without conflicting with package installation or re-adding hooks a
      * user removed.
      */
@@ -780,7 +942,7 @@ if [[ -o interactive ]] && [[ -r /etc/profile.d/appine.zshrc ]]; then . /etc/pro
         distro: Distro,
         onFailure: (String, IOException) -> Unit = FAIL_FAST,
     ) {
-        if (distro == Distro.DEBIAN && readMarker(access, DEBIAN_BASHRC_HOOK_DONE, onFailure) == false) {
+        if (distro != Distro.ALPINE && readMarker(access, DEBIAN_BASHRC_HOOK_DONE, onFailure) == false) {
             runSetupStep("/etc/bash.bashrc", onFailure) {
                 appendRcHook(access, "/etc/bash.bashrc", DEBIAN_BASHRC_HOOK_DONE, "/etc/profile.d/appine.bashrc", DEBIAN_BASH_HOOK)
             }
@@ -1031,11 +1193,14 @@ esac
         return mirror
     }
 
-    /** Starts throughput probes for an import. Debian lists host names and probes them over HTTPS. */
+    /**
+     * Starts throughput probes for an import. Debian lists host names and probes them over https;
+     * Alpine and Arch list full base URLs.
+     */
     fun probeMirrors(distro: Distro): Map<String, Future<Double?>> {
         val mirrors = distro.mirrors
         val urls = mirrors.map { mirror ->
-            val base = if (distro == Distro.ALPINE) mirror else "https://$mirror"
+            val base = if (distro == Distro.DEBIAN) "https://$mirror" else mirror
             "$base/${distro.probe}"
         }
         return mirrors.zip(startProbes(urls)).toMap()
@@ -1762,8 +1927,28 @@ netns = "host"
      * store directory still exists afterward.
      */
     @Throws(IOException::class)
-    fun reset(context: Context) {
-        val dir = store(context)
+    fun reset(context: Context) = retire(context, store(context))
+
+    /**
+     * Removes [distro]'s store and its registry entry. The kernel must not be running it: the
+     * service only offers this for rootfses that are not the active one.
+     */
+    @Throws(IOException::class)
+    fun remove(context: Context, distro: Distro) {
+        val entry = stores(context).firstOrNull { it.distro == distro } ?: return
+        retire(context, File(context.filesDir, entry.dir))
+        unregister(context, distro)
+    }
+
+    @Synchronized
+    private fun unregister(context: Context, distro: Distro) {
+        val list = stores(context).filter { it.distro != distro }
+        val name = prefs(context).getString(KEY_ACTIVE, null)
+        persist(context, list, if (name == distro.name) list.firstOrNull()?.distro?.name else name)
+    }
+
+    @Throws(IOException::class)
+    private fun retire(context: Context, dir: File) {
         val parent = dir.parentFile ?: throw IOException("store has no parent directory")
         val toRetire = access.write {
             generation++

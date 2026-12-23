@@ -124,6 +124,7 @@
     <string name="settings_group_system">システム</string>
 
     <string name="settings_distro">ディストリビューション</string>
+    <string name="distro_installed">インストール済み</string>
     <string name="switch_title">%1$sに切り替えますか？</string>
     <string name="switch_message">すべてのセッションが終了し、/rootを含むrootfs内のすべてのファイルが削除されます。その後、%1$sがインポートされます。</string>
     <string name="switch_message_download">まず%1$s（%2$d MB）をダウンロードします。その間は現在のシステムを引き続き使用できます。完了後、すべてのセッションが終了し、/rootを含むrootfs内のすべてのファイルが削除されます。</string>
@@ -134,6 +135,7 @@
     <string name="keep_downloading">ダウンロードを続行</string>
     <string name="download_failed">%1$sをダウンロードできません：%2$s</string>
     <string name="switch_failed">%1$sを準備できません：%2$s\n\n代わりに%3$sを使用します。</string>
+    <string name="switch_message_installed">%1$sはすでにインストールされています：すべてのセッションが終了し、該システムの使用になります。現在のrootfsとそのファイルは保持されます。</string>
 
     <string name="settings_package_source">パッケージの取得元</string>
     <string name="mirror_official">公式ミラー</string>
@@ -150,6 +152,12 @@
     <string name="settings_reset">rootfsをリセット</string>
     <string name="reset_summary">すべてのファイルを削除してrootfsを再初期化</string>
     <string name="reset_title">rootfsをリセットしますか？</string>
+    <string name="settings_remove_rootfs">rootfsを削除</string>
+    <string name="remove_summary">実行中でないインストール済みrootfsを削除します</string>
+    <string name="remove_title">%1$sを削除しますか？</string>
+    <string name="remove_message">%1$sのすべてのファイルが削除されます。実行中のシステムは影響を受けません。</string>
+    <string name="remove_confirm">削除</string>
+    <string name="remove_failed">%1$sを削除できません：%2$s</string>
 
     <string name="settings_login">ログインアカウント</string>
     <string name="login_auto_choice">自動（一般ユーザーを優先）</string>
