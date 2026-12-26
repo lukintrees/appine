@@ -1,7 +1,7 @@
 # android/gpu Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/gpu.md` for the paired decision history (not yet created; pre-split decisions from before the split are D33, the GpuService portion of D34, the GPU/mapper portion of D45, the decoder/worker/renderer parts of D57, and D56, D58–D60, D65–D67 in `.agents/decisions/android/native.md`).
+> See `.agents/decisions/android/gpu.md` for the paired decision history (pre-split decisions from before the split are D33, the GpuService portion of D34, the GPU/mapper portion of D45, the decoder/worker/renderer parts of D57, and D56, D58–D60, D65–D67 in `.agents/decisions/android/native.md`).
 >
 > Verified: 2026-12-24 (split & full refresh: direct source inspection across gpu.rs, hosts/android/gpu/, and GpuService.kt; 14 adversarial claims independently verified — 12 confirmed, 1 partial and 1 refuted patched)
 >

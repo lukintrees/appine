@@ -3,41 +3,41 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/harness/cli.md` for the paired decision history (pre-split decisions D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41 stay in `.agents/decisions/harness.md`).
 >
-> Verified: 2026-12-16 (full mapping, 10 claims independently verified; 9 confirmed, 1 partial patched)
->
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `guest.rs` adds Tier 3 `SIGSEGV` `SA_NODEFER` fault-exit test with invalid `clear_child_tid`)
+> Verified: 2026-12-27 (full refresh: 12 claims independently verified — 11 confirmed, 1 partial patched, 0 refuted)
 
 ## Responsibilities
 
-Owns `hosts/cli/` and `tests/guest/`: `appine-run` CLI frontend (flag parsing, `--import`/`--export`, raw terminal/`SIGWINCH`/stop signaling, optional Android interactive-shell DNS preload, exit/Tier-1 `--stats`), 58 guest test sources (`tests/guest/*.{S,c,h}`), and 8 aarch64-Linux cargo integration suites (`audio`, `bench`, `display`, `gpu`, `guest`, `rootfs`, `wayland`, `wayland_apps`).
+Owns `hosts/cli/` and `tests/guest/`: the `appine-run` CLI frontend (option parsing, `--tier 0|1|2|3` and `--native-guest`, `--import`/`--export`, raw PTY/`SIGWINCH`/stop signaling, optional Android interactive-shell DNS preload, exit status mapping, and Tier-1/2/3 `--stats`), 58 guest test sources (`tests/guest/*.{S,c,h}`: 7 `.S`, 50 `.c`, 1 `.h`), and 8 Linux/aarch64 cargo integration suites (`audio`, `bench`, `display`, `gpu`, `guest`, `rootfs`, `wayland`, `wayland_apps`; 144 `#[test]` functions total) plus 1 unit test in `hosts/cli/src/main.rs`.
 
 ## Key types
 
-- `RunOptions`, `Terminal`, `RunReport`, `RunError`, `ExitStatus`, `DbtStats`, `Tier` — kernel launch/exit/stats types from `appine_kernel`.
-- `Interactive` (`hosts/cli/tests/rootfs.rs`) — PTY-backed `appine-run --pty /bin/sh -i` test driver (`appine$ `, 30 s deadlines, kill-on-drop).
-- `PacedNullAudioBackend` / `PacedNullStream` (`audio.rs`) — wall-clock-paced test `AudioBackend` verifying playback/capture stream lifecycle, permission gating, frame count, and peak amplitude.
-- `TestDisplayBackend` / `TestDisplayConn` (`display.rs`) — mock `DisplayBackend` testing `HostFd` (`PinnedMemfd`, `Memfd`, `Pipe`) and `eventfd` wakes.
-- `Live`, `FakeRenderer`, `FakeContext`, `FakeResource`, `FakeBuffer`, `Memory` (`gpu.rs`) — mock `Renderer`/`Context`/`SharedBuffer`/`Mapping` counting live resources and buffers across `Machine` teardown.
-- `TestSink`, `ConsoleCapture`, `GuestProc`, `WaylandSession` (`wayland.rs`, `wayland_apps.rs`) — headless `appine_wayland::Compositor` E2E harnesses.
+- `RunOptions`, `Terminal`, `RunReport`, `RunError`, `ExitStatus`, `DbtStats`, `Tier` — kernel configuration, lifecycle, exit, and stats types from `appine_kernel` (`Tier::{Interpreter, Dbt, DirectArena, Native}`).
+- `RawMode` (`appine_hal`) — RAII terminal guard entered on stdin tty (`fd 0`) and dropped before post-run diagnostics/stats output.
+- `Interactive` (`hosts/cli/tests/rootfs.rs`) — PTY-backed `appine-run --pty -- /bin/sh -i` test driver (`appine$ `, 30 s deadlines, kill-on-drop).
+- `PacedNullAudioBackend` / `PacedNullStream` / `StreamStats` (`hosts/cli/tests/audio.rs`) — 2 ms wall-clock-paced test `AudioBackend` verifying playback/capture `SharedRing` lifecycle, permission gating, frame counts, and peak amplitude.
+- `TestDisplayBackend` / `BackendHandle` / `TestDisplayConn` (`hosts/cli/tests/display.rs`) — scripted `DisplayBackend` testing `HostFd` (`PinnedMemfd`, `Memfd`, `Pipe`) and nonblocking `eventfd` wakes.
+- `Live`, `FakeRenderer`, `FakeContext`, `FakeResource`, `FakeBuffer`, `Memory` (`hosts/cli/tests/gpu.rs`) — mock `Renderer`/`Context`/`SharedBuffer`/`Mapping` tracking live resources/buffers across `Machine` teardown.
+- `TestSink`, `ConsoleCapture`, `GuestProc`, `WaylandSession` (`hosts/cli/tests/{wayland,wayland_apps}.rs`) — headless `appine_wayland::Compositor` E2E harnesses (`wayland.rs` and `wayland_apps.rs` each define their own `TestSink` mock).
 
 ## Public entry points
 
-- Binary `appine-run [options] [--] <program> [args...]`, `--rootfs <dir> --import <tar.gz>`, `--rootfs <dir> --export <tar.gz>` (`--tier 0|1|2|3`, `--native-guest <path>` valid only with `--tier 3`, `--env`, `--pty`/`--no-pty`, `--memory-limit`, `--low-port-offset`, `--always-map-low-ports`, `--init`, `--stats`, `-h`/`--help`, `--version` printing AGPLv3+ notice).
-- Tests (`cargo test -p appine-run`): 1 unit test in `hosts/cli/src/main.rs` plus 8 `linux`/`aarch64`-gated suites (`audio` 5, `bench` 1, `display` 2, `gpu` 2, `guest` 54, `rootfs` 75, `wayland` 1, `wayland_apps` 4).
+- Binary `appine-run [options] [--] <program> [args...]`, `appine-run --rootfs <dir> --import <tar.gz>`, `appine-run --rootfs <dir> --export <tar.gz>`:
+  - Options: `--tier 0|1|2|3` (selecting `Interpreter`, `Dbt`, `DirectArena`, `Native`), `--native-guest <path>` (valid only with `--tier 3`, non-empty), `--rootfs <dir>`, `--import <tar.gz>`, `--export <tar.gz>`, `--env NAME=VALUE`, `--memory-limit <n>` (`none` or `K`/`M`/`G` binary shifts), `--low-port-offset <n>`, `--init`, `--always-map-low-ports`, `--pty`, `--no-pty`, `--stats`, `-h`/`--help`, `--version` (prints AGPLv3+ notice).
+- Tests (`cargo test -p appine-run`): 1 unit test in `hosts/cli/src/main.rs` (`dns_preload_requires_an_interactive_shell`) plus 8 `#[cfg(all(target_os = "linux", target_arch = "aarch64"))]` integration suites (`audio` 5, `bench` 1, `display` 2, `gpu` 2, `guest` 54, `rootfs` 75, `wayland` 1, `wayland_apps` 4).
 
 ## Data flow / lifecycle
 
 ### CLI execution (`hosts/cli/src/main.rs`)
 
-- Option parsing stops at `--`, non-UTF-8, or non-`-` arg (`--opt=val` allowed; flags reject `=value` with exit 2). `--import`/`--export` are mutually exclusive and require `--rootfs` (`import_rootfs` + `sync_store`; `export_rootfs` unlinking target on error).
-- Enables PTY via `pty.unwrap_or(isatty(0) && isatty(1))`, entering `RawMode::enter(0)` if stdin tty, setting window fd (`1` else `0`), installing `sigwinch_notifier` + `stop_notifier`, and on Android launching `"dns-preload"` (`preload_android_resolver`) for interactive shells (`sh|ash|bash|dash|zsh|ksh|fish` unless `APPINE_PRELOAD_ANDROID_DNS=0`).
-- Runs `appine_kernel::run`, drops `RawMode`, joins `"dns-preload"`, prints `--stats` (`DbtStats` labeled `tier 1`, `tier 2`, or `tier 3 (dbt fallback)` incl. `fast_loops`/`traces`) to stderr, and exits (`NotFound`/`ENOENT` -> 127, `Rootfs` -> 1, other `RunError` -> 126 with `--native-guest` path noted on `TierUnavailable`, `Signaled` -> `128 + sig`).
+- Option parsing stops at `--`, non-UTF-8 arg, or non-`-` arg (`--opt=val` splits only on `--`-prefixed options; value-less flags reject `=value` with exit 2). `--import` and `--export` are mutually exclusive, require `--rootfs`, and exit `0`/`1` before checking trailing positional args (`import_rootfs` + `sync_store` mapping `EEXIST`; `export_rootfs` unlinking partial output on error).
+- Requires `<program>` (else exit 2), enables PTY via `pty.unwrap_or(isatty(0) && isatty(1))`, enters `RawMode::enter(0)` on tty stdin (warning on error), sets `Terminal` size/resize (`sigwinch_notifier`), sets `stop_notifier`, and on Android spawns `"dns-preload"` (`preload_android_resolver`) for recognized interactive shells (`sh|ash|bash|dash|zsh|ksh|fish` without `-c`/script) unless `APPINE_PRELOAD_ANDROID_DNS=0`.
+- Runs `appine_kernel::run`, drops `RawMode`, joins `"dns-preload"` on Android, prints `--stats` (`DbtStats` incl. `fast_loops` and `traces`, labeled `"tier 1"`, `"tier 2"`, or `"tier 3 (dbt fallback)"`) to stderr when `report.dbt_stats` is present, and exits (`Io(NotFound)`/`Exec(ENOENT)` -> 127, `Rootfs` -> 1, other `RunError` -> 126 noting `--native-guest` on `TierUnavailable`, `Exited(c)` -> `c as u8`, `Signaled` -> `(128 + sig) as u8`).
 
 ### Cargo integration suites (`hosts/cli/tests/*.rs`)
 
-- `guest.rs` (54): compiles `tests/guest/*.S` (`cc -nostdlib -static -no-pie`) and `*.c` (`musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`), testing Tier 0/1/3 flags (`--native-guest` validation, `tier3_native_exec_runs_below_256gib_with_getpid_and_fork`, `tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps`, and `tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent` sharing `compile_freestanding_pie`/`build_native_guest_helper` to build `core/kernel/native_guest/{guest.c,guest_asm.S}` with `$CC`/`cc`/`clang` and verify `< 256 GiB` execution, `getpid`/`getppid`, native `fork`+`wait`, concurrent `ExecMemfdCache`/tracked-unmap fork ordering, `SA_NODEFER` `fault_recover_pc` survival on `CLONE_VM` child faults, and `APPINE_NATIVE_EXEC=0` DBT fallback), ELF/faults, `churn`/`posix`/`threads`/`net*`/`jit` (`DC CVAP`/`DC CVADP` faults), stdio, `store_relatime`, `overlay_*`, `ptrace_fuse`, `fuse_mm_fixes`, and debug-assertion hooks (`bugs`, `clockjump`, `sockfilter`, `bkl_watchdog_*`, `bkl_stall_reaches_the_host`).
-- `rootfs.rs` (75): shares an imported Alpine store covering busybox, `uname` (`6.12.0-appine`), coredumps, `waits`/`tiocsti`/`linux612`/sysctls/`dmesg`/`ioprio`/`traffic`/`reflink`/`crashlog`, `Machine` multi-console/password/`--init`/low-ports/OOM/`browse_changing` + `hostclone`, backup `--export`/`--import`, Tier 1 code-cache sharing, PTY `Interactive`, and `APPINE_NETWORK_TESTS=1`.
-- `audio.rs` (5), `display.rs` (2), `gpu.rs` (2: `prime_is_absent_with_the_dmabuf_switch_off`, `prime_and_dma_bufs_with_the_dmabuf_switch_on`, compiling `tests/guest/prime.c` statically with `musl-gcc` on Tier 0 and Tier 1 against `Machine::start_with_devices` with `FakeRenderer`'s `dmabuf` switch off/on and asserting zero kills and zero leaked `Live::resources`/`Live::buffers`), `wayland.rs` (1), `wayland_apps.rs` (4, `APPINE_REQUIRE_WAYLAND_APPS=1` for `weston-simple-shm`, `wl-copy`/`wl-paste`, `foot`, and rootful `Xwayland` with embedded `appine-x11.sh`), and `bench.rs` (1, comparing `appine_bench::PROGRAMS` across native/Tier 0/1).
+- `guest.rs` (54 tests; consumes 44 files in `tests/guest/` = 7 `.S`, 36 `.c`, `sockfilter.h`): builds `.S` via `$CC`/`cc -nostdlib -static -no-pie` and `.c` via `musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`, covering CLI/ELF validation (3, incl. `--tier=7`, `--native-guest` pairing, missing helper exit 126, missing program exit 127, hand-crafted doomed ELF exit 126), Tier 3 native execution (3: `tier3_native_exec_runs_below_256gib_with_getpid_and_fork`, `tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps`, `tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent`, building `core/kernel/native_guest/{guest.c,guest_asm.S}` via `build_native_guest_helper` / `FREESTANDING_PIE_FLAGS` and testing `APPINE_NATIVE_EXEC=0` DBT fallback), `.S` tests (7), host-path C tests (4), custom CLI C tests (9: limits, stack, cowspin, cowprot, posix, jit, stdinreadv, hoststdio, `deleted_held_file_releases_share_on_close`), empty-rootfs regressions (20, incl. overlay, ptrace, FUSE, store relatime), direct `Machine` console EOF test (1), and `cfg!(debug_assertions)` fault-injection/watchdog tests (7, incl. self-reexec `APPINE_TEST_HOOKS=1` `Machine` tests).
+- `rootfs.rs` (75 tests; 10 `.c` files): shares one `OnceLock` imported Alpine store (`APPINE_ROOTFS_TARBALL` or newest `target/rootfs/alpine-minirootfs-*-aarch64.tar.gz`) covering busybox, `uname` (`6.12.0-appine`), coredumps, syscalls/sysctls/`dmesg`/reflink/crashlog, `Machine` multi-console/password/`--init`/low-ports/OOM/`browse_changing` + `hostclone`, backup `--export`/`--import`, Tier 1 code-cache sharing, PTY `Interactive`, and `APPINE_NETWORK_TESTS=1` (60 Tier 0+1, 3 Tier 0, 9 Tier 1, 1 omitted-`--tier` `--pty`, 2 no-guest).
+- `audio.rs` (5 tests: 4 offline Tier 0+1, 1 networked Tier 1), `display.rs` (2 tests, Tier 0+1), `gpu.rs` (2 tests, Tier 0+1: `dmabuf` switch off/on asserting 0 kills and 0 leaked `Live` resources/buffers), `wayland.rs` (1 test, Tier 0+1), `wayland_apps.rs` (4 tests gated on `APPINE_REQUIRE_WAYLAND_APPS=1` sharing `STORE_LOCK`-serialized `.stamp`-cached store with embedded `appine-x11.sh`: `weston-simple-shm` & `wl-copy`/`wl-paste` Tier 0+1, `foot` & rootful `Xwayland` Tier 1), and `bench.rs` (1 test comparing native vs Tier 0/1 across `appine_bench::PROGRAMS`).
 
 ## Dependencies (inbound / outbound)
 
@@ -52,12 +52,13 @@ Owns `hosts/cli/` and `tests/guest/`: `appine-run` CLI frontend (flag parsing, `
 ## Invariants and gotchas
 
 - `default = ["borrow-check"]` enables borrow checking in release `appine-run` builds used by difftest/LTP/surveys.
-- Missing `musl-gcc` / rootfs skips tests unless `APPINE_REQUIRE_MUSL=1` / `APPINE_REQUIRE_ROOTFS=1`; `wayland_apps` requires `APPINE_REQUIRE_WAYLAND_APPS=1`; networked tests require `APPINE_NETWORK_TESTS=1`; debug hook tests return silently without `debug_assertions`.
-- Parallel guest/audio/display/gpu/wayland compiles write to PID+counter temp paths and atomically rename before execution; `ConsoleCapture::drop` closes console before joining reader thread to avoid unwind deadlocks.
+- Missing `musl-gcc` / rootfs skips tests unless `APPINE_REQUIRE_MUSL=1` / `APPINE_REQUIRE_ROOTFS=1` (`audio.rs` network test and `wayland_apps.rs` panic directly if enabled without a tarball); Tier 3 tests skip if no C compiler (`$CC`/`cc`/`clang`) is found; `wayland_apps` requires `APPINE_REQUIRE_WAYLAND_APPS=1`; networked tests require `APPINE_NETWORK_TESTS=1`; debug-hook tests return silently when `!cfg!(debug_assertions)`.
+- None of the 8 cargo integration suites execute `--tier 2` / `Tier::DirectArena`, and Tier 3 (`--tier 3`) is covered only by CLI option validation and the 3 `tier3_*` tests in `guest.rs`.
+- `ConsoleCapture::drop` closes the console before joining the reader thread to avoid unwind deadlocks, and parallel guest compilers in `guest.rs`, `audio.rs`, `display.rs`, `gpu.rs`, and `wayland.rs` write to PID+counter temp paths and atomically rename before execution (whereas `rootfs.rs`'s `build_static` compiles directly to `rootfs-<name>` without temp-path rename); `wayland_apps.rs` serializes shared store mutation under `STORE_LOCK`.
 
 ## Open questions
 
-- Should `--import` install `stop_notifier` handlers?
+- Should `--import` / `--export` install `stop_notifier` handlers or reject trailing positional args, and should Tier 2 (`--tier 2`) be added to `TIERS` where 4 KiB host pages apply?
 
 ## To verify
 
