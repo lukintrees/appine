@@ -14,7 +14,7 @@ mod cred;
 mod display_tests;
 pub(crate) mod fast;
 mod fs;
-mod gpu;
+pub(crate) mod gpu;
 #[cfg(test)]
 mod gpu_tests;
 pub(crate) use gpu::RenderFile;
@@ -178,6 +178,8 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
         return signal::deliver(cx, cpu, restart_syscall);
     }
     let mut a: [u64; 6] = cpu.state().x[..6].try_into().unwrap();
+    let entry_pc = cpu.state().pc;
+    let entry_sp = cpu.state().sp;
     // In a new pid namespace: pids in the arguments are translated to global numbers, and pids
     // returned are translated back
     let pid_ns = {
@@ -616,6 +618,10 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             }
         };
         if result == Err(Errno::FUSE_RETRY) {
+            if let Err(err) = cx.invalidate_native_inline_io() {
+                let _ = cx.take_native_flush_fault();
+                break Err(err);
+            }
             retries += 1;
             if retries > FUSE_RETRIES {
                 break Err(Errno::EIO);
@@ -689,6 +695,8 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
             }
         }
     }
+    let mut result = result;
+    finalize_native_inline_io(cx, cpu, entry_pc, entry_sp, exit_stop, &mut result);
     debug::trace_syscall(started, cx.tid(), nr, &a, &result);
     cpu.state_mut().x[0] = match result {
         Ok(v) => v,
@@ -708,6 +716,61 @@ pub(crate) fn dispatch(cx: &mut Cx<'_>, cpu: &mut Cpu) -> Flow {
     crate::ptrace::syscall_stepped(cx);
     // Handle pending signals and syscall restarts before returning to user space, as on Linux
     signal::deliver(cx, cpu, true)
+}
+
+fn is_restart_errno(err: Errno) -> bool {
+    matches!(
+        err,
+        Errno::ERESTARTSYS
+            | Errno::ERESTARTNOINTR
+            | Errno::ERESTARTNOHAND
+            | Errno::ERESTART_RESTARTBLOCK
+    )
+}
+
+/// Propagates any sticky native inline flush fault and flushes remaining staged inline writes
+/// before ptrace stops, signal delivery, or PC/SP redirects so guest memory reflects them in order.
+fn finalize_native_inline_io(
+    cx: &Cx<'_>,
+    cpu: &Cpu,
+    entry_pc: u64,
+    entry_sp: u64,
+    exit_stop: bool,
+    result: &mut SysResult,
+) {
+    if !cx.task.native_inline_active.get() {
+        return;
+    }
+    let flush_overrides = |res: &SysResult| {
+        res.is_ok() || matches!(*res, Err(e) if e == Errno::EINTR || is_restart_errno(e))
+    };
+    if let Some(err) = cx.take_native_flush_fault()
+        && flush_overrides(result)
+    {
+        *result = Err(err);
+    }
+    if !cx.has_native_staged_out() {
+        return;
+    }
+    let may_redirect_or_stop = exit_stop
+        || cx.task.stepping.load(Ordering::Relaxed)
+        || crate::ptrace::traced(cx.task)
+        || cpu.state().pc != entry_pc
+        || cpu.state().sp != entry_sp
+        || cx.task.killed.get()
+        || cx.task.stop_pending.get()
+        || cx.task.pending.borrow().set() != 0
+        || {
+            let g = cx.t.group.borrow();
+            g.stopped || g.frozen || g.pending.set() != 0
+        }
+        || matches!(*result, Err(e) if is_restart_errno(e));
+    if may_redirect_or_stop && let Err(err) = cx.flush_native_inline_out() {
+        let _ = cx.take_native_flush_fault();
+        if flush_overrides(result) {
+            *result = Err(err);
+        }
+    }
 }
 
 /// Thread-local dirty bits for [`post_syscall_sweeps`] producers that run inside `Drop` without
