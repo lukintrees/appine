@@ -3269,6 +3269,10 @@ mod tests {
                 addr: futex_addr,
                 shared: false,
             };
+            // Re-enter guest mode before spawning the waker so it cannot observe the false
+            // in_guest and stale nanosleep KernelEntry left by step 2.
+            cx.task.sync.entry.leave();
+            cx.task.sync.in_guest.store(true, Ordering::SeqCst);
             let shared_waker = shared.clone();
             let sync_waker = cx.task.sync.clone();
             let waker = std::thread::spawn(move || {
@@ -3288,7 +3292,6 @@ mod tests {
                 (entry, woken)
             });
 
-            cx.task.sync.in_guest.store(true, Ordering::SeqCst);
             cpu.state_mut().sp = 0x8000;
             cpu.state_mut().pc = 0x5004;
             let futex_args = [
