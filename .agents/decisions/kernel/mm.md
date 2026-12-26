@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mm"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D17 were seeded by hand from the retired design
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D17 were seeded by hand from the retired design
 > doc §5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -206,6 +206,54 @@
 - **Tradeoffs**: Adds slight nesting for per-variant mapping and label selection to keep access, execute, and grows-down validation synchronized.
 - **Watch out**: Preserve `file_mnt = None` for `DmaBuf` while keeping `Some(f.mnt)` for non-pseudo `Render` and `AlsaPcm` mappings.
 - **Source**: 9c63d02b
+
+### D74: Direct Arena retained slabs evict before `mprotect(PROT_NONE)` and keep live VMAs disjoint
+
+- **What**: Order `ArenaLease::retain_slab` to evict excess retained entries before `mprotect(PROT_NONE)` and `mirrored` removal (keeping `retained` tracked in `mirror_fd` until `mprotect` succeeds and forgetting owners on poisoned-slot `Drop`), evict overlapping retained slabs via `Mm::arena_evict_retained` across `install_vma`, `place_moved_vma`, `extend_down`, `grow_tail`, and `grow_heap`, restrict `peek_retained_exact` to `READ | WRITE`, and centralize eviction and munmap retention in `ArenaLease::{finish_evict_retained, remove_mirrored}` and `Mm::try_retain_munmap_slab`.
+- **Why**: Out-of-order `retain_slab` error paths could leave untracked `PROT_NONE` `MAP_SHARED` arena mappings or stale retained entries pinned under live VMAs and `graveyard` regions, while inline eviction and munmap logic duplicated slab management across `direct_arena.rs` and `mm.rs`.
+- **Tradeoffs**: Rare `retain_slab` `mprotect` failures can evict unrelated retained entries first, poisoned arena slots leak small owner metadata on teardown, and `ArenaLease` and `Mm` carry three extra private helpers.
+- **Watch out**: Any future VMA installation or growth path bypassing `install_vma` or `place_moved_vma` must call `arena_evict_retained` to keep live VMAs disjoint from `ArenaLease::retained`.
+- **Source**: bb7d4665, 850529e1
+
+### D75: Native `mmap` and `munmap` align to dynamic host page sizes while DBT stays on 4 KiB
+
+- **What**: Select `crate::native::host_page_size()` for `mmap` offset and memlock alignment and `munmap` `native_unmap` lengths in `syscall/mem.rs` when `cx.task.native_exec.get()` is true, leaving DBT tasks on 4 KiB `PAGE_SIZE`.
+- **Why**: Validating and trimming `Mm::native_maps` with 4 KiB `PAGE_SIZE` drifted from the 16 KiB host mappings created and unmapped by `guest.c` on 16 KiB Android kernels.
+- **Tradeoffs**: Adds a `native_exec` page-size branch alongside the existing native paths in `mmap` and `munmap`.
+- **Watch out**: Any future native memory syscall added to `syscall/mem.rs` must use `native::host_page_size()` rather than `appine_engine::PAGE_SIZE` when mirroring host VMAs.
+- **Source**: f3f7aafe
+
+### D76: Native VMA release, forced writes, `/proc/<pid>/maps` overlay, and RO `MAP_SHARED` FD reopen enforce strict isolation
+
+- **What**: Clear `Mm::native_maps` in `Mm::release`, route `write_force` and `write_kernel` through `native_pid`, harden `native_label_for` (`..=start`) and `filter_and_overlay_proc_maps` (splitting merged VMAs, hiding merged `SIGRET_STUB_VA`, and masking unlabeled host `off`/`dev`/`ino`), reject unpopulated FUSE `fuse_fill` mappings with `ENODEV`, and reopen `/proc/self/fd` `O_RDONLY` (or use a sparse RO memfd for `/dev/zero`) for RO or sealed `MAP_SHARED` native mappings.
+- **Why**: Native VMA metadata previously leaked across `Mm::release`, forced writes bypassed `native_pid`, `/proc/<pid>/maps` overlay mishandled merged VMAs and unlabeled host metadata, and native `mmap` could expose writable FDs to RO/sealed `MAP_SHARED` mappings or stale unpopulated FUSE pages.
+- **Tradeoffs**: Reopening RO `MAP_SHARED` descriptors through `/proc/self/fd` adds one host syscall on that path, and unpopulated FUSE native mappings fail cleanly with `ENODEV` instead of serving zero pages.
+- **Watch out**: Host environments that restrict `/proc/self/fd` reopens fall back or fail closed on RO `MAP_SHARED` rather than handing a writable descriptor to the native helper.
+- **Source**: 5fbcb237
+
+### D77: Native `stage_map_fd` uses named `MapFdArgs` and passes `scan_fast_svc` eligibility from `syscall::mem::mmap`
+
+- **What**: Compute `scan_fast_svc` once in `syscall/mem.rs::mmap` (`(prot & prot::EXEC) != 0 && !shared_map && native::should_scan_fast_svc_lib(...)`, `false` for pinned GPU/ALSA and read-only `/dev/zero` mappings) and pass all `NativeThread::stage_map_fd` call-site parameters via named `crate::native::MapFdArgs`.
+- **Why**: `kernel/native` needs to know whether a private executable file mapping is a libc/ld-linux library eligible for Fast-SVC rewriting without re-parsing guest labels, and three 12-argument positional `stage_map_fd` calls risked swapped booleans.
+- **Tradeoffs**: Makes the three `stage_map_fd` call sites slightly taller in `syscall/mem.rs` in exchange for compile-time field safety and a single Fast-SVC eligibility check.
+- **Watch out**: Executable shared libraries mapped without a guest path label skip Fast-SVC rewriting and rely on `seccomp-bpf` trapping instead.
+- **Source**: 7bc39396, 86095e2b
+
+### D78: Native `Mm` spawn/fork setup centralizes on `Mm` and `/dev/zero` memfd sizing uses `File::set_len`
+
+- **What**: Centralize native `Mm` construction and cloning in `Mm::from_native_spawn` and `Mm::fork_native` (replacing `Mm::clone_native_meta_from`) in `mm.rs`, and replace the `unsafe` `libc::ftruncate` `EINTR` loop in `syscall/mem.rs` with `mfd.set_len(aligned)` after checking `libc::off_t::try_from(aligned)`.
+- **Why**: `Machine::spawn`, `syscall/proc.rs::exec`, and `do_clone` duplicated native `Mm` field setup, and `syscall/mem.rs` carried an unnecessary raw `unsafe` `libc::ftruncate` loop.
+- **Tradeoffs**: Removes the last `unsafe` block from `syscall/mem.rs` with no runtime overhead.
+- **Watch out**: Keep the `libc::off_t::try_from(aligned)` pre-check so `off_t` overflows continue returning `ENOMEM` while `File::set_len` handles `EINTR` retries.
+- **Source**: 9702ecdc
+
+### D79: Writable `MAP_SHARED` regular-file mappings register `HostWriterState` through typed `OvlMapHoldKind` and `make_ovl_map_hold`
+
+- **What**: Classify writable overlay/tmpfs holds in `syscall/mem.rs::mmap` with `OvlMapHoldKind::{Persistent, Tmpfs(u64)}` and share `make_ovl_map_hold` across both native (`native_alloc_ovl_hold`) and DBT (`set_ovl_writable`) paths, passing the store's shared `HostWriterState` into `OvlWritableMapHold::for_regular` whenever `tmpfs_dev.is_none()`.
+- **Why**: Writable `MAP_SHARED` persistent-store mappings in one `Machine` can modify host backing bytes without touching another `Machine`'s BKL or `OverlayStatCache`, and both native and DBT paths previously duplicated `Option<Option<u64>>` hold construction.
+- **Tradeoffs**: Adds a minor local enum and helper plus a cheap `HostWriterState` clone on writable `MAP_SHARED` regular-file `mmap`.
+- **Watch out**: Release relies on `OvlWritableMapHold::drop` calling `HostWriterState::leave` on VMA unmap, `Mm::release`, or native `RPC_RELEASE_HOLD`.
+- **Source**: 254f0694, f29e6ad7
 
 ## Superseded
 

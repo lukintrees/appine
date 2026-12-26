@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/store"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D9 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D9 were seeded by hand from the retired design doc
 > §8.1 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -152,6 +152,14 @@
 - **Tradeoffs**: Adds a third sweep bit and `EVICTABLE_INODES` counter maintenance across `Store::set_sweep_bit` transitions and `Drop for Store`.
 - **Watch out**: Every new mutation inserting into `pending_release` or `linkable_tmpfiles` must go through `set_sweep_bit` and arm `SWEEP_INODE_DIRTY` to keep `EVICTABLE_INODES` and edge sweeps synchronized.
 - **Source**: 363206a6
+
+### D37: `HostWriterState::bump` invalidates peer `OverlayStatCache` entries on multi-user commits, object edits, and truncations
+
+- **What**: Add `HostWriterState::bump()` (advancing only the packed epoch) and invoke it in `Store::commit` and `Store::object_modified` whenever `active_users() > 1`, plus unconditionally in `Store::truncate_host_object`.
+- **Why**: `OverlayStatCache` previously tracked only `host_opened`/`host_closed`, allowing shared-store SQLite commits (`write_file*`, peer `Machine`s), peer host-object mutations, and failed truncating `browse::open_write` calls to leave live caches stale.
+- **Tradeoffs**: Single-connection `Machine`s (`active_users == 1`) pay zero extra invalidations during deferred `commit_due()`, whereas multi-connection stores invalidate peer `OverlayStatCache`s on every commit or object write.
+- **Watch out**: Cross-OS-process mutations to the same store directory still rely on `Store::meta.commits` rather than the in-process `HOST_WRITER_STATES` registry (Appine keeps all `Machine`s and `browse` handles in one host process).
+- **Source**: 254f0694
 
 ## Superseded
 

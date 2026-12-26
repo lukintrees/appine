@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: wayland"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 
 ## Active
 
@@ -134,8 +134,49 @@
 - **Watch out**: Removing `pub fn FrameUploads::add` assumes no external crate or host caller depends on it (verified workspace-wide).
 - **Source**: 9c63d02b
 
+### D17: `.agents/maps/wayland.md` stays a single condensed map rather than splitting across protocol and rendering
+
+- **What**: Keep `wayland` as one single-file module map (full-refreshed and tightened in place from `34,171 B` to `29,506 B` / `64.0%` with 16/16 claims confirmed) rather than splitting protocol and compositor/rendering into child maps.
+- **Why**: Internal `core/wayland` subsystems co-change at 71%–100%, so splitting would force routine protocol changes to consult multiple maps while in-place tightening recovers single-read headroom.
+- **Tradeoffs**: Condenses per-request detail in `.agents/maps/wayland.md` to recover ~4.7 KB of headroom instead of introducing child maps.
+- **Watch out**: Additional Wayland protocol extensions may push `.agents/maps/wayland.md` back toward the 75%–80% single-read budget band.
+- **Source**: 00d2f8df
+
+### D18: `wl_output.mode` clamps non-zero `refresh_mhz` to `i32::MAX` through shared `OutputConfig::with_refresh_mhz` and `send_output_mode_event`
+
+- **What**: Clamp non-zero `refresh_mhz` to `i32::MAX as u32` in `OutputConfig::with_refresh_mhz`, `CompositorState::new`, `set_output`, `set_output_refresh_mhz`, and shared `ClientState::send_output_mode_event`, covered by `decode_output_modes`, `TestClient::bind_output`, and `output_refresh_rate_set_output_preservation_v1_and_clamping` in `core/wayland/tests/compositor.rs`.
+- **Why**: Public Rust callers passing `refresh_mhz > i32::MAX` previously produced negative `wl_output.mode` wire values, while `set_output`/`set_output_refresh_mhz` and `EVT_MODE` encoding duplicated clamping and event serialization.
+- **Tradeoffs**: Implausibly large `refresh_mhz` values clamp silently to `i32::MAX` (~2.14 MHz) instead of returning an error, matching existing non-fallible output setters.
+- **Watch out**: Keep any new `wl_output.mode` emitters or constructors routed through `OutputConfig::with_refresh_mhz` and `send_output_mode_event` so wire values stay positive and `refresh_ns` math remains overflow-free.
+- **Source**: 51a62378, 051fd4ef
+
+### D19: Output rotation compositor tests reuse `decode_output_modes` and stay grouped with `wl_output` tests
+
+- **What**: `output_rotation_updates_wl_output_mode_and_toplevel_configure` sits directly after `output_refresh_rate_set_output_preservation_v1_and_clamping` in `core/wayland/tests/compositor.rs`, reusing `decode_output_modes` and looping over both portrait and landscape dimensions with `MODE_FLAGS`.
+- **Why**: Keeping `wl_output` tests grouped and sharing `decode_output_modes` removes duplicated inline decoders and copy-pasted portrait/landscape assertion blocks.
+- **Tradeoffs**: Uses a compact loop-driven test structure with identical protocol coverage.
+- **Watch out**: Keep new `wl_output` tests grouped alongside `output_refresh_rate_*` and `output_rotation_*` using `decode_output_modes` so mode-event assertions stay consistent.
+- **Source**: e2494a45, 95e33df9
+
+### D20: `CompositorState::touch_down` hides the cursor via `set_cursor_visible(false)` without clearing `pointer_focus`
+
+- **What**: `CompositorState::touch_down` merges `self.set_cursor_visible(false)` after its finite-coordinate guard (leaving `pointer_focus` untouched), covered across fallback cursors, non-finite inputs, `pointer_motion_delta` restore, and `wl_pointer.set_cursor` layers in `touch_down_hides_cursor_and_requests_frame`.
+- **Why**: Centralizing cursor-visibility transitions in `set_cursor_visible` removes duplicate state handling and closes test gaps around client cursor layers and non-finite touch coordinates.
+- **Tradeoffs**: Leaving `pointer_focus` intact means a caller issuing `pointer_button` or `pointer_axis_frame` after `touch_down` without a prior `pointer_motion` keeps the cursor hidden.
+- **Watch out**: Host frontends must emit `pointer_motion` (or `pointer_motion_delta`) before mouse button or wheel input if they expect the cursor to reappear after touch input.
+- **Source**: 2cd8b814
+
+### D21: `Compositor::has_vsync_work()` uses a shared zero-alloc `visit_visible_surfaces` visitor, `appine_hal::gettid()`, and `PresentTime::as_nanos()`
+
+- **What**: `Compositor::has_vsync_work()` checks pending presentation feedback and visible frame callbacks under a single state lock via a shared const-generic `visit_visible_surfaces<SORT_POPUPS>` visitor (`SORT_POPUPS = true` for `visible_surface_keys()`, `false` for zero-allocation `has_pending_frame_callbacks()`), captures `worker_tid` with `appine_hal::gettid()`, and exposes saturating `PresentTime::as_nanos()`.
+- **Why**: Per-VSync host queries must avoid repeated state-lock acquisitions, per-tick `Vec` allocations, raw `SYS_gettid` syscalls, duplicated visible-surface traversal logic, and manual sec/nsec math, while `worker_tid()` tests need bounded polling to avoid startup races.
+- **Tradeoffs**: Uses a const-generic `visit_visible_surfaces` helper inside `state/scene_build.rs` so `visible_surface_keys()` preserves popup sorting while `has_pending_frame_callbacks()` avoids heap allocations.
+- **Watch out**: Future changes to visible-surface rules (such as new window layers or visibility predicates) must stay centralized in `visit_visible_surfaces` so scene keys and VSync work checks remain synchronized.
+- **Source**: 11984331, 6130b0d9
+
 ## Superseded
 
 - ~~Advertising minimal no-op `wl_data_device_manager` (v3) without `wl_data_offer` or clipboard bridging (`de5bb148`)~~ → replaced by **D2** in 23a6ba8d (2026-12-13, no SUPERSEDES declared)
 - ~~Answering the newest queued `wp_presentation_feedback` per surface as `presented` without tracking superseding non-feedback or cached sync-subsurface commits (`380577fb`)~~ → replaced by **D12** in 2e32f806 (2026-12-23, no SUPERSEDES declared)
 - ~~Keeping pointer constraints active across window switches/unmaps, warping `cursor_position_hint` directly on any unlock, raising unknown-lifetime errors on the constraint manager, and continuing relative motion after `wl_pointer.release` (`a6e5dbc8`)~~ → replaced by **D13** in 5b595468 (2026-12-23, no SUPERSEDES declared)
+- ~~Duplicated visible-surface traversal helpers in `state/scene_build.rs` alongside `visible_surface_keys()` (`11984331`)~~ → replaced by **D21** in 6130b0d9 (2026-12-26)

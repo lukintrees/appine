@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/hostmem"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on kernel/hostmem made before it was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D2, D3, D12, D14, D15, D17, D30, D45, D47 and the host-backing parts of D4, D18, D20, D27, D33 and D38.
 
@@ -63,6 +63,22 @@
 - **Tradeoffs**: Extends `release_unmapped` to run deferred stream closures synchronously immediately after BKL unlock.
 - **Watch out**: A stalled `audioserver` during stream close still blocks the exiting guest's host thread after BKL release, although other guest threads continue running.
 - **Source**: becaa503
+
+### D8: Direct Arena selection follows `Tier::DirectArena` and `host_page_eligible()` without runtime toggle overrides
+
+- **What**: Remove `parse_toggle`, `android_prop_toggle`, `host_env_toggle`, `enabled_for_envp`, and `enabled_global` from `direct_arena.rs`, expose `host_page_eligible()` and `is_supported()`, and add `SharedMemory::new_with_arena(len, direct_arena)` driven solely by the kernel's `Tier`.
+- **Why**: Probing `debug.appine.direct_arena` via `__system_property_get` triggered SELinux denial log noise on unrooted Android devices, and process-global `APPINE_DIRECT_ARENA` toggles conflicted with per-kernel `Tier` selection.
+- **Tradeoffs**: Per-process zero-restart `APPINE_DIRECT_ARENA=0|1` toggling inside one guest session is removed in favor of switching kernels between `--tier 1` and `--tier 2`.
+- **Watch out**: SysV shared memory created under Tier 1 lacks `memfd` backing and cannot be mirrored if a kernel ever changed tiers mid-flight, which is prevented because `Tier` stays fixed per `Kernel`.
+- **Source**: 2ef5f4ed
+
+### D9: Pooled memfd slab allocation factors `MemfdSlabPool::alloc_existing` and `alloc_dedicated_memfd`
+
+- **What**: Extract `MemfdSlabPool::alloc_existing` and `alloc_dedicated_memfd` in `direct_arena.rs` to deduplicate `alloc_memfd_region_pooled` chunk scans and fallback unmaps, standardize imported `NonNull` usage, and import `MemfdAlloc` and `MemfdSlabLease` in `mm.rs`.
+- **Why**: `alloc_memfd_region_pooled` previously duplicated slab-pool chunk-scan lookup and race-fallback unmap cleanup loops inline.
+- **Tradeoffs**: Adds two internal slab-pool helper functions in `direct_arena.rs` with no behavior change.
+- **Watch out**: Preserve the slab pool locking order and race-fallback unmap cleanup if `alloc_existing` or `alloc_dedicated_memfd` is refactored further.
+- **Source**: 850529e1
 
 ## Superseded
 

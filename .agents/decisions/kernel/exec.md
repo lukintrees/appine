@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/exec"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on execve and the ELF loader made before kernel/exec was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D7, D17, D31, D41, D43, D46 and D51.
 
@@ -134,6 +134,62 @@
 - **Tradeoffs**: Libraries with `max_align > LEAF_SPAN` (over 2 MiB) are excluded so 2 MiB-aligned canonical slots never require upward realignment by glibc.
 - **Watch out**: Non-standard linkers whose alignment slack differs from `+ max_align` or `+ max_align - PAGE_SIZE` miss `canonical_library_reserve_key` and fall back to `find_free`.
 - **Source**: 06556564
+
+### D17: Production ELF loaders accept explicit `direct_arena: bool` from the kernel's selected `Tier`
+
+- **What**: Pass `direct_arena: bool` into `loader::load_prepared` from `execve` and host spawns (gating `loader::load` and later `loader::load_with_arena` under `#[cfg(test)]` per D20) instead of checking `enabled_for_envp` globally.
+- **Why**: Enabling Direct Arena layouts unconditionally via `enabled_for_envp` altered address-space layouts even when the kernel was configured for Tier 0 or Tier 1.
+- **Tradeoffs**: Test callers continue using `load` with `direct_arena = false` while every production loader call must explicitly forward `tier.uses_direct_arena()`.
+- **Watch out**: Ensure any new loader entry point forwards `tier.uses_direct_arena()` rather than defaulting to `false`.
+- **Source**: 2ef5f4ed
+
+### D18: Uncompressed APK native helpers launch via `/system/bin/linker64` and sanitize inherited state at startup
+
+- **What**: Resolve `<apk>!/...` helper paths in `native.rs` as `HelperLaunch::AndroidLinker` (verifying APK `R_OK` and `/system/bin/linker64` `X_OK`) alongside `HelperLaunch::Direct`, and make `guest.c` close FDs `>= 5`, reset signals `1..64` to `SIG_DFL`, clear signal masks, and unmap `[64 KiB, 256 GiB)` at startup.
+- **Why**: With `jniLibs.useLegacyPackaging = false`, `dladdr` resolves `<apk>!/lib/<abi>/libappine.so` rather than an extracted file, and `/system/bin/linker64` installs `debuggerd` handlers and opens `ZipArchiveCache` FDs before `_start`.
+- **Tradeoffs**: Adds `/system/bin/linker64` startup overhead per native helper spawn and maintains both `AndroidLinker` and `Direct` launch variants.
+- **Watch out**: Monitor Android Bionic `linker64` CLI and SELinux `system_linker_exec` changes across OS releases, relying on `spawn_and_load`'s DBT fallback on launch failure.
+- **Source**: b06dc000
+
+### D19: Native execution detects host `AT_PAGESZ` dynamically and rejects incompatible 4 KiB-only ELFs before spawn
+
+- **What**: Read host `AT_PAGESZ` dynamically in `guest.c` (keeping `THREAD_CTX_HEADER_SIZE = 4096` distinct from `g_page_size`), propagate `native::host_page_size()` through `ShmMapping::create`, guest `AT_PAGESZ`, and `/proc/<pid>/maps` `SIGRET_STUB_VA` filtering, and validate `(vaddr ^ offset) % host_page == 0`, non-overlapping differing-protection segments, and `PT_GNU_RELRO` alignment in `Prepared::plan_native_with_page_size`.
+- **Why**: Hardcoding 4 KiB pages broke 64 KiB-aligned ELFs on `mmap`/`mprotect`/`brk` and leaked `SIGRET_STUB_VA` on 16 KiB Android kernels.
+- **Tradeoffs**: Native guests on 16 KiB hosts observe `AT_PAGESZ = 16384` (unlike DBT's 4096), and 4 KiB-only main/interpreter ELFs fall back to DBT before helper spawn.
+- **Watch out**: A 64 KiB-aligned native binary that later `dlopen`s a 4 KiB-aligned third-party `.so` cannot fall back to DBT after `execve`.
+- **Source**: f3f7aafe
+
+### D20: Tier 3 helper discovery uses explicit `resolve_helper_launch` gated on `Tier::Native` instead of `APPINE_NATIVE_HELPER`
+
+- **What**: Remove the `APPINE_NATIVE_HELPER` environment variable and process-wide `OnceLock`, resolve explicit `override_path` without `dladdr` fallback in `resolve_helper_launch`, export `native_supported()`, gate `reserve_for_exec` on `Tier::Native`, and mark unused `loader::{ReadInterp, load_with_arena}` `#[cfg(test)]`.
+- **Why**: Process-wide `APPINE_NATIVE_HELPER` caching silently fell back to DBT on bad paths and ignored the machine's selected `Tier`.
+- **Tradeoffs**: Host tooling must pass `--native-guest` rather than injecting a helper path via `APPINE_NATIVE_HELPER`.
+- **Watch out**: External scripts previously relying on `APPINE_NATIVE_HELPER` must migrate to `--tier 3 --native-guest <path>`.
+- **Source**: d6b72c7a
+
+### D21: `NativeElfPlan` validates full 16 KiB/overlap/bounds invariants up front and `execve` refreshes IDs and drops `NativeProc` unlocked
+
+- **What**: Harden `NativeElfPlan` checks in `loader.rs` (`relro_start`/`relro_end` allowing standard AArch64 RELRO at `PT_LOAD` start, `ET_EXEC` interpreter overlap, `main_end <= MMAP_FLOOR`, and `checked_add`), and update `syscall/proc.rs::exec` to seed IDs from `new_cred`, refresh all six IDs under BKL post-spawn, kick if interrupted, and drop old/failed `NativeProc` inside `cx.unlocked`.
+- **Why**: Earlier validation missed misaligned `relro_start`, overflow, overlapping same-protection segments, `ET_EXEC` interpreter overlap, and `MMAP_FLOOR` `brk` bounds, while `execve` seeded stale credentials and dropped `NativeProc` under the BKL.
+- **Tradeoffs**: Rejects marginal or non-16 KiB-compatible ELF layouts earlier (falling back to Tier 1 DBT) rather than attempting best-effort native mapping.
+- **Watch out**: Monitor `loader::tests` for exotic linker scripts with unusual `PT_GNU_RELRO` or overlapping `PT_LOAD` layouts that may fall back to DBT.
+- **Source**: 5fbcb237
+
+### D22: `NativeLoadSeg` carries an explicit `is_interp` flag for Fast-SVC segment filtering
+
+- **What**: Add `is_interp: bool` to `NativeLoadSeg` in `loader.rs` and populate it in `Prepared::plan_native_with_page_size`.
+- **Why**: `native::spawn_and_load` needs to distinguish `PT_INTERP` dynamic-linker segments from main executable segments when deciding which segments undergo load-time Fast-SVC scanning.
+- **Tradeoffs**: Adds one boolean field to the internal `NativeLoadSeg` plan struct.
+- **Watch out**: Keep future segment-push sites in `plan_native_with_page_size` tagging `is_interp` accurately.
+- **Source**: 7bc39396
+
+### D23: `loader::build_stack` shares `build_native_stack` serialization and `exec`/`check_native_page_size` factor repeated helpers
+
+- **What**: Have `loader::build_stack` delegate `argv`/`envp`/`auxv` serialization to `build_native_stack` (writing the serialized image in one `mm.write_kernel` call after `map_stack`), precompute `Vec<SegRange>` once in `Elf::check_native_page_size`, share test ELF helpers, and extract `native_ids_for`, `drop_spawned_unlocked`, and `label_range` in `syscall/proc.rs`.
+- **Why**: `build_stack` duplicated ~65 lines of stack layout logic from `build_native_stack`, `check_native_page_size` recomputed biased ranges inside nested loops, and `exec`/`label_image` repeated native ID, unlocked-drop, and labeling boilerplate.
+- **Tradeoffs**: `build_stack` writes up to 46 B of zero alignment padding onto already-zeroed stack pages in its single `write_kernel` call.
+- **Watch out**: Keep `build_native_stack` alignment and auxv invariants valid for both DBT and native execution paths.
+- **Source**: 9702ecdc
 
 ## Superseded
 

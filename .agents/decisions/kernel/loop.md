@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/loop"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Loop-device decisions made before kernel/loop was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D21.
 
@@ -46,3 +46,11 @@
 - **Tradeoffs**: Couples `Loops::sysfs_read` directly to kernel `Errno` values rather than `Option`.
 - **Watch out**: None known; `pseudo::content` is the sole caller.
 - **Source**: efe5bddb
+
+### D6: `loopdev::add_node` invalidates `OverlayStatCache` when dynamically creating `/dev/loop<N>`
+
+- **What**: Call `cx.shared.invalidate_ovl_stat()` inside `loopdev::add_node` when `vfs.store().mknod` succeeds in creating `/dev/loop<N>` on `DEV_MOUNT`.
+- **Why**: `openat(O_RDONLY)` is whitelisted by `is_non_fs_mutating_syscall`, yet opening an unused loop minor `(7, N)` dynamically materialized a new device node via `mknod` without invalidating `OverlayStatCache`.
+- **Tradeoffs**: Incurs zero hot-path cost on normal `openat(O_RDONLY)` and invalidates only when a brand-new loop device node is created.
+- **Watch out**: Any future `O_RDONLY`-whitelisted open path that mutates store or `DEV_MOUNT` entries must similarly invalidate `OverlayStatCache`.
+- **Source**: 254f0694

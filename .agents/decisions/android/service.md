@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/service"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D6 were seeded by hand from the retired design
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D6 were seeded by hand from the retired design
 > doc §11.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -201,6 +201,22 @@
 - **Watch out**: Toggling `gpu_dmabuf` while `Vulkan GPU` is enabled shares the same kernel restart lifecycle and session teardown as `setGpu` and `setGui`.
 - **Source**: 9a7d20f6, 9c63d02b
 
+### D50: `Settings.normalizeTier` gates experimental Tier 2 on 4 KiB pages and Tier 3 on `Native.isNativeSupported()`
+
+- **What**: Extend `KEY_TIER` (default `1`) with `tier2SupportedForPageSize` (`pageSize == 4096L`), `isTier2Supported()`, lazy `LinkageError`-safe `isTier3Supported()` (via `Native.isNativeSupported()`), and `normalizeTier(value, tier2Supported, tier3Supported = true)` threaded through `tier` and `setTier` with pure `SharedPreferences` overloads tested in `TierSettingsTest`.
+- **Why**: Persisted preferences must default to Tier 1 and normalize unsupported or stale Tier 2 (on 16 KiB/64 KiB hosts) and Tier 3 values cleanly without advertising unavailable modes.
+- **Tradeoffs**: Restored Tier 2 or Tier 3 preferences on unsupported hardware silently normalize to Tier 1 without a migration banner, and defaulting `tier3Supported = true` on overloads preserves source compatibility for existing callers.
+- **Watch out**: New callers invoking `normalizeTier` without passing `isTier3Supported()` omit the Tier 3 capability check (as noted for `TerminalService.tierChangeTarget` in the service map), while `Native.start` still falls back to Tier 1 DBT if unsupported.
+- **Source**: 2ef5f4ed, d6b72c7a, 5fbcb237
+
+### D51: `ServiceLifecycle.isIdle` and `TerminalService.isIdle` expose asynchronous teardown completion
+
+- **What**: Add `ServiceLifecycle.isIdle` (reused by `canExport`/`canImport`) and `internal val TerminalService.isIdle` (`machine == 0L && lifecycle.isIdle`), covered by `TerminalServiceLifecycleTest.isIdleTracksActiveLifecycleTransitions`.
+- **Why**: `TerminalService.exitAll()` zeroes `machine` synchronously in `detach()` before `Native.shutdown()` completes on `appine-worker`, leaving callers no way to observe when shutdown has finished.
+- **Tradeoffs**: Adds a small internal read-only getter on `TerminalService` for same-module and instrumentation lifecycle checks.
+- **Watch out**: Keep `isIdle` aligned with the transition flags used by backup gating whenever new asynchronous service states are added.
+- **Source**: 984a1f99
+
 ## Superseded
 
 - ~~A `Session` interface in the service, with `createSession` building a `TermuxSession` or a `VtSession` by `VtNative.available` (6ffb912)~~ → narrowed to `VtSession` only by android/terminal **D8** in b38d29c (2026-11-04)
@@ -227,3 +243,4 @@
 - ~~Unconditional foreground `compressAll()` on `onTrimMemory` and undelayed minute `periodicSave` (D40 in 2f321b12)~~ → replaced by **D40** in 870c9810 (2026-12-05)
 - ~~Reporting 0–100% streaming progress without a finalizing phase and placing `ACTION_CANCEL_BACKUP` after Exit all on ongoing notification id 1 (7c8c57c9)~~ → replaced by **D44** in 0e8b2b24 (2026-12-09, implicit refinement)
 - ~~Per-field 2 s JNI polling without `pollInFlight`, unconditional `changed_dirs` tracking, and resolving `"auto"` tab login at first save (D5 in part)~~ → replaced by **D5** and **D46** in 0dbe5b03 (2026-12-12, implicit refinement)
+- ~~Accepting Tier 3 unconditionally in `Settings.normalizeTier` regardless of host support (d6b72c7a)~~ → replaced by **D50** in 5fbcb237 (2026-12-26, implicit refinement)

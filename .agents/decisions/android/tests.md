@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -186,11 +186,11 @@
 
 ### D23: `DisplayTest` verifies Wayland rendering, input/IME, clipboard, scaling, privacy, and rootful Xwayland end to end
 
-- **What**: `DisplayTest` checks default-off state, lazy `appine-gles` lifecycle, `profile.sh`/`appine-x11` setup, `SettingsActivity` toggles, `PixelCopy` rendering of `weston-simple-shm` and `foot` on Alpine (`network=true`) and Debian (`guiDebian=true`), live `foot` hardware keys/`zwp_text_input_v3` IME/extra keys/touchpad/Direct Touch, bidirectional clipboard/manual scaling/multi-window switcher/Privacy Mode, rootful `Xwayland`, and teardown waiting for `machine == 0L` and thread reclamation.
+- **What**: `DisplayTest` checks default-off state, lazy `appine-gles` lifecycle, `profile.sh`/`appine-x11` setup, `SettingsActivity` toggles, `PixelCopy` rendering of `weston-simple-shm` and `foot` on Alpine (`network=true`) and Debian (`guiDebian=true`), live `foot` hardware keys/`zwp_text_input_v3` IME/extra keys/touchpad/Direct Touch, bidirectional clipboard/manual scaling/multi-window switcher/Privacy Mode, rootful `Xwayland`, and teardown waiting for `TerminalService.isIdle` (D28) and thread reclamation.
 - **Why**: Real Wayland client rendering, input/IME routing, clipboard/privacy hardening, rootful X11 integration, and 4 KiB/16 KiB-page behavior cannot be established solely by headless Rust or JVM unit tests.
 - **Tradeoffs**: Network-gated cases install Alpine/Debian packages on first run, share the app store for live `TerminalService` flows, and drive synthetic Android input events rather than physical peripherals or Gboard UI.
 - **Watch out**: `debianFootAndWestonRenderPixels` switches the real app store to Debian (requiring Alpine switch-back afterward), mirror slowness or Alpine `Xwayland` package splits can disrupt runs, and physical mobile GPU drivers remain untested until real-device runs.
-- **Source**: de5bb148, 9de424ff, 23a6ba8d
+- **Source**: de5bb148, 9de424ff, 23a6ba8d, 984a1f99
 
 ### D24: Heavy desktop `DisplayTest` cases run under `guiHeavy=true` with optional `guestProxy` and `axis_stop` coverage
 
@@ -215,3 +215,24 @@
 - **Tradeoffs**: Offline `AudioTest` adapts to the device's current grant state rather than toggling permissions via shell instrumentation, so end-to-end `arecord` capture still requires a `pm grant` run.
 - **Watch out**: The updated `AudioTest` was compile- and lint-checked only (`compileDebugAndroidTestKotlin`, `lintDebug`) and still needs physical-device execution.
 - **Source**: 4a106a98
+
+### D27: `NativeExecTest` and `TierSettingsTest` verify Tier 3 in-APK native execution, 16 KiB `AT_PAGESZ`, and Tier 1 isolation
+
+- **What**: `NativeExecTest` (using shared `checkedExec` and `NATIVE_ET_DYN_BASE_PREFIX` helpers with `try/finally` console cleanup and `Locale.ROOT` hex formatting) verifies zero extracted `.so` files in `nativeLibraryDir`, Tier 3 direct `Native.spawn` and shell execution (`APPINE_NATIVE_EXEC=1`/`0`/`auto`, Fast-SVC and `SIGSYS`), `< 256 GiB` `ET_DYN` mappings hiding `linker64`/APK/stub, strict forked child PID/PPID/mapping checks, host-matching native `AT_PAGESZ` versus DBT 4 KiB, an allocating `busybox awk` stress workload, and Tier 1 staying in DBT even with `APPINE_NATIVE_EXEC=1`, while `TierSettingsTest` covers Tier 3 normalization, UI helpers, and diagnostics formatting.
+- **Why**: Seamless DBT fallback would let ordinary tests pass if in-APK `linker64` launch, 16 KiB page sizing, native `fork`, or Tier 1/Tier 3 separation regressed.
+- **Tradeoffs**: Adds an isolated-store Alpine instrumentation test (~1 s on device) with two `Native.start`/`stop` cycles and depends on `busybox od` and `awk` remaining in the bundled Alpine rootfs fixture.
+- **Watch out**: Hardened `NativeExecTest` passed on both a 4 KiB Android 16 phone (`SM-S9110`) and a 16 KiB Android 17 emulator (`Qenix_16K_API_37`), though the `9702ecdc` helper refactor was compile- and lint-checked only.
+- **Source**: b06dc000, f3f7aafe, d6b72c7a, 5fbcb237, 9702ecdc
+
+### D28: Live-service instrumentation teardown waits for `TerminalService.isIdle` before unbinding
+
+- **What**: `DisplayTest.withBoundService` and `GpuTest.toggleRestartsKernel` poll `s.isIdle` for up to 35 s (above `SHUTDOWN_TIMEOUT = 30 s`) after `s.exitAll()` before calling `unbindService`.
+- **Why**: `exitAll()` zeroes `machine` synchronously before asynchronous OpenRC shutdown finishes on `appine-worker`, causing early unbinds to overlap teardown with subsequent tests.
+- **Tradeoffs**: Teardown blocks until full guest shutdown completes (~1–2 s normally) rather than returning immediately after `detach()`.
+- **Watch out**: Back-to-back `DisplayTest` cases passed 3/3 on Samsung `SM-S9110`, while `GpuTest.toggleRestartsKernel` was compile- and lint-checked without on-device execution in that pass.
+- **Source**: 984a1f99
+
+## Superseded
+
+- ~~Running `NativeExecTest` native checks under Tier 1 before Tier 3 existed (b06dc000)~~ → replaced by **D27** in d6b72c7a (2026-12-26, implicit refinement)
+- ~~Waiting only for `machine == 0L` in `DisplayTest.withBoundService` teardown (D23 in part, de5bb148) and unbinding without an idle wait in `GpuTest.toggleRestartsKernel` (D4 in part, b605a0a3)~~ → replaced by **D28** in 984a1f99 (2026-12-26, implicit refinement)

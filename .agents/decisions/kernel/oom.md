@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/oom"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on memory accounting and the OOM killer made before kernel/oom was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D26, D29, D32, D35 and D44.
 
@@ -86,3 +86,11 @@
 - **Tradeoffs**: Enlarges `FileResidency`'s 1 s cache from 1024 to 4096 spans and holds its mutex across the BKL-serialized VMA walk.
 - **Watch out**: Non-zero host swap immediately disables the `exact_swap_pages` short-circuit on the next `host_swap_bytes()` read, and the 1 s `FileResidency` TTL can lag newly faulted or evicted file pages in `resident_split`/`resident_pages`.
 - **Source**: 363206a6
+
+### D11: `oom::reclaim_dbt_memory` clears native `ExecMemfdCache` under root and `memory.high` pressure
+
+- **What**: Call `crate::native::clear_exec_cache()` inside `oom::reclaim_dbt_memory()` for both root memory-limit pressure and `handle_memory_high` before selecting an OOM victim.
+- **Why**: Cached `ExecMemfdCache` shmem pages contribute to host `RssShmem` footprint and should be reclaimed alongside `dbt_pool` and written code views to avoid preventable OOM kills.
+- **Tradeoffs**: Subsequent native spawns briefly experience `ExecMemfdCache` misses after a memory-pressure reclaim pass.
+- **Watch out**: Keep `EXEC_CACHE` as a leaf mutex that never acquires the BKL so calling `clear_exec_cache()` under the BKL cannot deadlock.
+- **Source**: d5d4ff0a

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/files"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on open files made before kernel/files was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D5, D11, D17, D22, D24, D26, D27, D29, D33, D34, D41, D44, D45, the owner half of D25, the `open_pseudo` half of D19 and the file I/O halves of D36 and D37; the pre-split fd reservation decision is D55.
 
@@ -29,151 +29,35 @@
 - **D18** — Store/overlay and FUSE share `open_char_device` and `open_fifo`, `OpenFile::node()` maps `fuse::id_of(ino)` (requiring store inodes `< 2^62`), non-handle FUSE opens pin via `pin_fuse_path()`, and `open_fuse_snapshot`/`encode_fuse_snapshot_stat` serve deleted FUSE `/proc/<pid>/exe` (7b505898, 263e23bc)
 - **D19** — Plain `openat(O_CREAT)` without `RESOLVE_*` resolves parents in one walk (falling back for non-`O_EXCL` symlinks), defers `display_path` until success (overrides must set `display_set = true`), and reads guest paths into a 256-byte stack-inline `PathBytes` buffer (99a9b186)
 
+> Full text of D20–D36: `git show 3aa7faaa4f73c60b387ed94d875cd8b3057a4a7f:.agents/decisions/kernel/files.md`
+
+- **D20** — `openat2` and non-`O_PATH` `openat` reject `O_CREAT|O_DIRECTORY` with `EINVAL` before copying the path (legacy `openat(O_PATH)` ignores creation flags), and tmpfs accepts `O_DIRECT` on named regular files and `O_TMPFILE` opens (9123f950)
+- **D21** — `F_DUPFD_QUERY` compares open descriptions using the low 32 bits of the argument as the second fd, and `F_CREATED_QUERY` reads a shared `OpenFile` creation bit set by every named-file creation backend while leaving tmpfiles, memfds, and independent reopens clear (9123f950)
+- **D22** — `fsopen` and `fspick` publish an `O_RDWR` mode-0600 `FileKind::FsContext` (`anon_inode:[fscontext]`, handled in all exhaustive `FileKind` matches) whose empty log returns `ENODATA`, writes return `EINVAL`, seeks return `ESPIPE`, and AIO has no iterator (fa4ebff0)
+- **D23** — `name_to_handle_at` with `AT_HANDLE_MNT_ID_UNIQUE` (combinable with `AT_HANDLE_FID`) writes the 64-bit little-endian unique mount ID instead of the 4-byte legacy mount ID (fa4ebff0)
+- **D24** — Leader pidfds follow the group to its current leader across worker exec (`leader_group`), non-leader pidfds require the original task at its recorded TID (`task`), PID-lifetime operations use `target_pid`, and ioctl dispatch clones the pidfd before releasing the file borrow (b184f51c)
+- **D25** — Procfs (`PROCMAP_QUERY` with opener creds, `PAGEMAP_SCAN` with open-time weak `Mm`) and epoll ioctls clone their handles and release the `OpenFile` borrow before calling `pseudo.rs` or accessing guest memory (d72bdef7, 12dc46be, 3dbd72b8)
+- **D26** — `memfd_create` enforces the caller's PID-namespace `vm.memfd_noexec` policy (deferring sysctl read generation): defaulting to `MFD_NOEXEC_SEAL` (mode 0666 with `F_SEAL_EXEC`) at scopes 1–2 and rejecting explicit `MFD_EXEC` with `EACCES` before copying the name at scope 2 (c3903020)
+- **D27** — `open_by_handle_at` records a connected parent and name (arbitrary connected alias for hard links) via an indexed dentry lookup and passes them to open and `O_TRUNC` inotify delivery (0483e1a0)
+- **D28** — `open_pseudo` dispatches via `SysctlKind` to match IPC sysctl ownership against namespace-root UID/GID and grant network sysctl owner access for `CAP_NET_ADMIN` in the pinned or active network namespace's owning user namespace (3dbd72b8)
+- **D29** — Descriptor publication captures `OpenFile::f_cred` once (including reserved-slot fills via `record_opener`) and preserves it across `dup` and `pidfd_getfd` for `linkat(AT_EMPTY_PATH)` opener checks (44857822)
+- **D30** — `FdTable::next_fd` maintains a guaranteed lower bound on the lowest free slot across all install, reserve, close, and copy transitions (clamping in `copy_slots`), and `OpenFile::store_dir` shares `StoreDirEntries` snapshots cleared alongside `entries` on `lseek(0)` (0dbe5b03)
+- **D31** — Virtual ALSA control, PCM playback, and system timer devices (`116:{0,16,33}`) run in-process via `SharedRing`/`AudioCard` behind host-agnostic `AudioBackend`/`AudioStream` traits with all host calls off-BKL (capture added in D37) (becaa503)
+- **D32** — ALSA boolean mixer controls (`Master Playback Switch` and future boolean controls) validate `(0..=1).contains(&v)` strictly and return `EINVAL` for out-of-range values (93db6c92)
+- **D33** — `FileKind::HostOwned(OwnedFd)` owns host-bridged `SCM_RIGHTS` fds (closed on drop, duplicated via `appine_hal::dup_owned` on `/proc/self/fd` reopen, requiring non-blocking host pipes for off-BKL `POLLOUT` waits) and must be handled in all exhaustive `FileKind` matches (7ed6797e)
+- **D34** — `FdTable::pipe_epoch` snapshots fast inet sockets (`FastInetFd` for fds `< 1024`, excluding `hup_after` pipes), and every path mutating `OpenFile::flags` (`O_NONBLOCK` or `O_ASYNC`) must call `OpenFile::sync_fast_flags()` (a956e6b7)
+- **D35** — `memfd_create` allocates RAM-backed host memfds through `Store::create_memfd` while preserving `OpenFile::pseudo = true`, `Kernel::seals`, `/proc/self/fd` reopens, and `Opened` tracking so `evict_unlinked_tmpfs` reclaims ephemeral inodes and seals on final close and unmap (3a3fe189)
+- **D36** — `openat` and `openat2` route through `install_opened_fd` to record read-only non-pseudo `FileKind::Regular` opens in `Task::last_ro_regular_fd` for glibc canonical library placement (best-effort; overwritten by any intervening read-only regular open) (06556564)
+
 ## Active (full detail)
 
 ### D1: kernel/files owns fd tables, open descriptions, opening and control
 
-- **What**: kernel/files covers `gpu.rs`, `syscall/gpu.rs`, `audio.rs`, `syscall/audio*`, `fd.rs` except eventfd/timerfd and fast-pipe slots, the Opening, closing, duplicating section of `syscall/fs.rs` (excluding `write_at`, `clone_range`, clone/dedupe ioctl arms, overlay, lock and pipe code) and shared helpers `executing` and `open_for_write`, after splitting data I/O, size changes, syncing and object sharing into `kernel/fileio` and independently refreshing `.agents/maps/kernel/files.md` (`f4140be4`).
-- **Why**: `kernel/files.md` reached 79.9% of a single read while combining open-file lifecycle and control with file data I/O, size changes, syncing and object sharing, and later accumulated 28.8% line drift across Linux 6.12, ALSA, display, and host-memfd additions.
-- **Tradeoffs**: Changes spanning `OpenFile` fields (`pos_busy`, `cow`, `retired`), `O_TRUNC` or `FICLONE` ioctl dispatch now read both `kernel/files` and `kernel/fileio`, pre-split decisions remain in `.agents/decisions/kernel/files.md` and `.agents/decisions/kernel/vfs.md`, and the `2026-12-16` refresh heavily compacted dispatch tables.
-- **Watch out**: Open-file changes must stay aligned with `kernel/fileio` (`OpenFile` borrow-across-BKL-release rules, `O_TRUNC` unsharing/truncation hooks, clone ioctl dispatch), `kernel/vfs` (resolution, mount flags, tmpfs accounting), `kernel/cgroup` (device checks and observation), `kernel/procfs` (synthetic opens), and the one open question recorded in `kernel/files.md`.
-- **Source**: ce193253; 20137e4c; cf029f9a; d053be24; 39e55b4b; 4fcd3e13; f4140be4
-
-### D20: Open validates creation flags before path lookup and accepts direct I/O on tmpfs
-
-- **What**: `openat2` and non-`O_PATH` `openat` reject `O_CREAT|O_DIRECTORY` with `EINVAL` before copying the path, and tmpfs accepts `O_DIRECT` on named regular files and `O_TMPFILE` opens.
-- **Why**: Linux changed both open-time checks after 6.1.
-- **Tradeoffs**: Differential tests against kernels older than 6.6 can still see the earlier tmpfs error.
-- **Watch out**: Legacy `openat(O_PATH)` ignores creation flags.
-- **Source**: 9123f950
-
-### D21: fcntl can query description identity and named-file creation
-
-- **What**: `F_DUPFD_QUERY` compares open descriptions using the low 32 bits of the argument as the second fd, and `F_CREATED_QUERY` reports whether this description created a named file.
-- **Why**: Linux exposes both queries on ordinary and `O_PATH` descriptors.
-- **Tradeoffs**: Each `OpenFile` carries a creation bit that duplicates share and independent reopens start with clear.
-- **Watch out**: Every named-file creation backend must set the bit on success, while tmpfiles and memfds leave it clear.
-- **Source**: 9123f950
-
-### D22: Filesystem contexts have their own open file description kind
-
-- **What**: `fsopen` and `fspick` publish an `O_RDWR`, mode-0600 `FileKind::FsContext` displayed as `anon_inode:[fscontext]`.
-- **Why**: Mount configuration needs a descriptor that carries the context and lets callers read its diagnostic log.
-- **Tradeoffs**: Every exhaustive `FileKind` match must handle filesystem contexts.
-- **Watch out**: An empty log returns `ENODATA`, writes return `EINVAL`, seeks return `ESPIPE`, and the descriptor has no AIO iterator.
-- **Source**: fa4ebff0
-
-### D23: File handles can report a 64-bit unique mount ID
-
-- **What**: With `AT_HANDLE_MNT_ID_UNIQUE`, `name_to_handle_at` writes the mount's 64-bit unique ID in little-endian order.
-- **Why**: Linux 6.12 lets callers request a mount identifier that survives reuse of the legacy number.
-- **Tradeoffs**: The flag determines the size of the mount-ID output, which defaults to four bytes.
-- **Watch out**: Callers can combine the unique-ID flag with `AT_HANDLE_FID`.
-- **Source**: fa4ebff0
-
-### D24: Pidfds preserve leader and thread identity across exec and TID reuse
-
-- **What**: A leader pidfd follows the verified group to its current leader after a worker execs, while a nonleader pidfd requires the original task at the recorded TID.
-- **Why**: Thread-scoped pidfds and namespace ioctls must keep identifying the intended target as tasks exit or take over leadership.
-- **Tradeoffs**: Pidfds retain a TID, weak task reference and thread-scope flag, and ioctl dispatch clones the pidfd before releasing the file borrow.
-- **Watch out**: Use `leader_group` for leader-only operations, `task` for a live task and `target_pid` for PID-lifetime operations.
-- **Source**: b184f51c
-
-### D25: Procfs and epoll ioctl handlers run after releasing the file borrow
-
-- **What**: Dispatch `PROCMAP_QUERY` on maps with the opener's credentials, `PAGEMAP_SCAN` on pagemap with its open-time weak `Mm`, and epoll ioctls with the cloned epoll reference.
-- **Why**: Each handler needs its descriptor's state and may access guest memory after dispatch.
-- **Tradeoffs**: Dispatch clones the relevant reference before leaving the `OpenFile` borrow.
-- **Watch out**: New procfs ioctl arms must release the borrow before calling into `pseudo.rs`.
-- **Source**: d72bdef7, 12dc46be, 3dbd72b8
-
-### D26: Memfd execution policy follows the caller's PID namespace
-
-- **What**: After validating flags, `memfd_create` defaults to `MFD_NOEXEC_SEAL` at scopes 1 and 2 and rejects explicit `MFD_EXEC` at scope 2 before copying the name.
-- **Why**: Both creation and the first read of an inherited `vm.memfd_noexec` descriptor must see the caller's effective PID-namespace policy.
-- **Tradeoffs**: The sysctl descriptor defers content generation until read time.
-- **Watch out**: At scope 2 explicit execution yields `EACCES` even with a bad name pointer, and at either restricted scope omitting execution flags yields mode 0666 with `F_SEAL_EXEC`.
-- **Source**: c3903020
-
-### D27: Handle opens retain a connected dentry for parent watches
-
-- **What**: `open_by_handle_at` records a connected parent and name when available and passes them to open-event delivery.
-- **Why**: Parent-directory watchers otherwise miss opens by handle and the modification caused by `O_TRUNC`.
-- **Tradeoffs**: Each handle open adds one indexed dentry lookup.
-- **Watch out**: A handle identifies the inode, so a hard-linked file can report any connected alias.
-- **Source**: 0483e1a0
-
-### D28: Sysctl open permissions follow the IPC or network namespace
-
-- **What**: `open_pseudo` matches IPC sysctl ownership against the namespace-root UID and GID and grants network sysctl owner access for `CAP_NET_ADMIN` in the network namespace's owning user namespace.
-- **Why**: A single sysctl permission rule cannot express both tables' ownership checks.
-- **Tradeoffs**: The open path uses `SysctlKind` to select the permission check.
-- **Watch out**: Use the pinned network namespace owner when present and the active network namespace owner otherwise.
-- **Source**: 3dbd72b8
-
-### D29: Descriptor publication records the opener credentials once
-
-- **What**: Capture `OpenFile::f_cred` when publishing a new fd, including reserved-slot fills, and preserve it across `dup` and `pidfd_getfd`.
-- **Why**: `linkat(AT_EMPTY_PATH)` compares the caller's credentials with those of the original opener.
-- **Tradeoffs**: Each path that publishes a newly created description through a reserved slot must call `record_opener`.
-- **Watch out**: A missing credential record forces the capability check even for the original opener.
-- **Source**: 44857822
-
-### D30: `FdTable::next_fd` tracks a lowest-free lower bound and `OpenFile::store_dir` shares directory snapshots
-
-- **What**: Maintain `FdTable::next_fd` as a guaranteed lower bound on the lowest free slot across all install, reserve, close, and copy transitions (clamping to the earliest parent reservation in `copy_slots`), and store shared `Option<StoreDirEntries>` snapshots on `OpenFile` (cleared alongside `entries` on `lseek` to 0).
-- **Why**: Scanning linearly from fd 0 on every allocation and cloning `Vec<DirEntry>` into `FileKind::Directory` added hot-path overhead on fd-heavy and directory-heavy workloads.
-- **Tradeoffs**: Every future slot-mutating helper on `FdTable` must preserve the `next_fd` lower-bound invariant.
-- **Watch out**: Failing to retreat `next_fd` on a close or unreserve path skips lower free slots and breaks POSIX lowest-fd allocation.
-- **Source**: 0dbe5b03
-
-### D31: Virtual ALSA playback devices run in-process behind host-agnostic audio backend traits
-
-- **What**: Implement virtual ALSA control, PCM playback, and system timer devices (`116:{0,16,33}`) in `core/kernel/src/audio.rs` (`SharedRing`/`RingState` atomic ring transfer, 16-slot `AudioCard`, software Master volume/mute, control event queues) and `core/kernel/src/syscall/audio/{control,hw_params,pcm,timer}.rs`, keeping all `AudioBackend`/`AudioStream` host calls off the BKL.
-- **Why**: Standard Linux audio clients (`aplay`, `mpv`, `ffmpeg`, PulseAudio, PipeWire) expect aarch64 ALSA character-device ioctls and lock-free ring transfer without custom guest plugins.
-- **Tradeoffs**: Keeps an in-kernel HW-parameter interval solver and 6-format converter while deferring capture (`pcmC0D0c`) behind an extensible `Direction` model.
-- **Watch out**: Real-world `alsa-lib`, `mpv`, PulseAudio, and PipeWire workloads on physical hardware may exercise additional ioctl edge cases or HW-parameter combinations beyond current tests.
-- **Source**: becaa503
-
-### D32: ALSA boolean mixer controls enforce strict `0..=1` validation
-
-- **What**: Validate `(0..=1).contains(&v)` for `Master Playback Switch` (`SNDRV_CTL_ELEM_TYPE_BOOLEAN`) in `core/kernel/src/syscall/audio/control.rs` and return `Errno::EINVAL` for out-of-range values.
-- **Why**: Linux ALSA `mixer-test` conformance requires boolean controls to reject values outside `0..=1` instead of coercing arbitrary non-zero integers.
-- **Tradeoffs**: Non-conforming guest callers writing values such as `2` or `-1` now receive `EINVAL` instead of toggling mute state.
-- **Watch out**: Future boolean ALSA controls must apply the same strict `0..=1` range check.
-- **Source**: 93db6c92
-
-### D33: `FileKind::HostOwned(OwnedFd)` owns host-bridged `SCM_RIGHTS` descriptors and supports off-BKL pipe writes
-
-- **What**: Add `FileKind::HostOwned(OwnedFd)` and `FileKind::host_raw_fd()` in `fd.rs` to unify shared host-fd handling across `pseudo.rs`, `syscall/fs.rs`, and `syscall/poll.rs`, duplicating via `appine_hal::dup_owned` on `/proc/self/fd` reopen, waiting on `POLLOUT` off-BKL for blocking host pipe writes, and closing the host fd automatically on `OpenFile` drop.
-- **Why**: Host-supplied `SCM_RIGHTS` descriptors such as Wayland XKB keymap memfds and clipboard pipes must be owned and closed on drop rather than borrowed like host stdio in `FileKind::Host(i32)`.
-- **Tradeoffs**: Adds another `FileKind` variant that all exhaustive matches across `fd.rs`, `stub.rs`, `syscall/mem.rs`, `syscall/fs.rs`, `syscall/poll.rs`, and `pseudo.rs` must handle.
-- **Watch out**: Blocking writes on a `HostOwned` host pipe rely on non-blocking host fds (`pipe_nonblock()`) so a full pipe returns `EAGAIN` under the BKL and waits off-BKL rather than stalling the BKL.
-- **Source**: 7ed6797e
-
-### D34: `FdTable::pipe_epoch` snapshots fast inet sockets and mirrors `O_NONBLOCK`/`O_ASYNC` flags
-
-- **What**: Extend `is_fast_fd` to `Socket::Inet` with `FastInetFd` (`Weak<FastInet>`) and `FdTable::fast_inets()`, exclude `hup_after.is_some()` pipes from `FastPipeFd`, and invoke `sync_kind_fast_flags` / `OpenFile::sync_fast_flags` at `OpenFile::with_path`, `F_SETFL`, `FIONBIO`, and `FIOASYNC`.
-- **Why**: Per-thread BKL-free `Fast` snapshots need consistent visibility of inet socket lifecycle changes and `O_NONBLOCK`/`O_ASYNC` updates without acquiring the BKL on hot socket paths.
-- **Tradeoffs**: Inet socket installs and closes now bump `pipe_epoch` and refresh `pipes`, `ttys`, and `inets` together on the next BKL exit, while fds `>= 1024` stay on the BKL path.
-- **Watch out**: Any new path mutating `OpenFile::flags` (`O_NONBLOCK` or `O_ASYNC`) must call `OpenFile::sync_fast_flags()`.
-- **Source**: a956e6b7
-
-### D35: `memfd_create` allocates RAM-backed host memfds through `Store::create_memfd`
-
-- **What**: Route `memfd_create` through `Store::create_memfd` while preserving `OpenFile::pseudo = true`, `Kernel::seals`, `/proc/self/fd` reopens, and `Opened` tracking so `evict_unlinked_tmpfs` reclaims ephemeral inodes and seals once closed and unmapped.
-- **Why**: RAM-backed memfds avoid SQLite and disk I/O while keeping regular-file stat, xattr, `/proc/self/fd`, and seal handling unified with the store.
-- **Tradeoffs**: Relies on `evict_unlinked_tmpfs` to reclaim both `EphemeralInode` metadata and `Kernel::seals` entries.
-- **Watch out**: Any future memfd creation path bypassing `Opened` registration would skip `EPHEMERAL_CLOSED` reclamation until process exit.
-- **Source**: 3a3fe189
-
-### D36: `openat` and `openat2` record read-only regular opens in `Task::last_ro_regular_fd` via `install_opened_fd`
-
-- **What**: Route `openat` and `openat2` through `install_opened_fd` in `syscall/fs.rs` to record `(fd, ino)` in `Task::last_ro_regular_fd` before calling `cx.install_fd` only for read-only (`readable && !writable`), non-pseudo `FileKind::Regular` opens, avoiding extra `Rc::clone` overhead and leaving the hint intact on non-regular or writable opens.
-- **Why**: Capturing the hint at `openat`/`openat2` matches glibc opening shared libraries via `O_RDONLY | O_CLOEXEC` right before header inspection and segment reservation without adding overhead to hot `read()` or `fstat()` paths.
-- **Tradeoffs**: Shared libraries opened via non-standard paths such as `open_by_handle_at` or `O_RDWR` do not populate `last_ro_regular_fd` and fall back to `find_free`.
-- **Watch out**: If a dynamic linker opens an unrelated read-only regular file between opening a `.so` and issuing its `mmap(0x822)` reservation, `last_ro_regular_fd` will point to the later file and miss canonical placement for that library.
-- **Source**: 06556564
+- **What**: kernel/files covers `gpu.rs`, `dmabuf.rs`, `syscall/gpu.rs`, `audio.rs`, `syscall/audio*`, `fd.rs` except eventfd/timerfd and fast-pipe slots, the Opening, closing, duplicating section of `syscall/fs.rs` (excluding `write_at`, `clone_range`, clone/dedupe ioctl arms, overlay, lock and pipe code) and shared helpers `executing` and `open_for_write`, after splitting data I/O, size changes, syncing and object sharing into `kernel/fileio` and refreshing `.agents/maps/kernel/files.md` in place (`f4140be4`, `00d2f8df`, repointing Venus host-side references to `android/gpu`).
+- **Why**: `kernel/files.md` reached 79.9% of a single read before the `kernel/fileio` split and later accumulated 28.8% (`f4140be4`) and 75.6% (`00d2f8df`) drift across ALSA capture, dma-buf/PRIME/sync_file, and Mesa 26.2 render-node ioctl changes, while staying at 41.2% of budget without splitting GPU or audio out.
+- **Tradeoffs**: Changes spanning `OpenFile` fields (`pos_busy`, `cow`, `retired`), `O_TRUNC`, or `FICLONE` ioctl dispatch read both `kernel/files` and `kernel/fileio`, pre-split decisions remain in `.agents/decisions/kernel/files.md` and `.agents/decisions/kernel/vfs.md`, and `fd.rs`, `gpu.rs`/`dmabuf.rs`, and `audio.rs` stay combined in one map while under half the single-read budget.
+- **Watch out**: Open-file changes must stay aligned with `kernel/fileio` (`OpenFile` borrow-across-BKL-release rules, `O_TRUNC` unsharing/truncation hooks, clone ioctl dispatch), `kernel/vfs` (resolution, mount flags, tmpfs accounting), `kernel/cgroup` (device checks and observation), `kernel/procfs` (synthetic opens), and `android/gpu` (Venus host side), and continued GPU/dma-buf growth could eventually warrant splitting GPU/dma-buf out if the map approaches 80%.
+- **Source**: ce193253; 20137e4c; cf029f9a; d053be24; 39e55b4b; 4fcd3e13; f4140be4; 00d2f8df
 
 ### D37: Virtual ALSA capture PCM `pcmC0D0c` shares card 0 and direction-parameterized ring and PCM paths
 
@@ -262,6 +146,22 @@
 - **Tradeoffs**: Exposes a narrow `#[cfg(test)]`-only `RenderFile::set_next_id` setter to exercise `u32::MAX` handle exhaustion directly without opening private fields outside `gpu.rs`.
 - **Watch out**: Any future change to `RenderFile::next_id` handle-allocation semantics must stay consistent with `set_next_id` in unit tests.
 - **Source**: 61ac6013
+
+### D48: Zero-copy `Mapping::backing_fd` enforces host-page alignment/size contracts and `SharedRing` seals its memfd
+
+- **What**: Align `SharedRing::new` `mapped_len` to `appine_hal::page_size().max(4096)` on a memfd created with `MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL` (`EINVAL` fallback without `MFD_NOEXEC_SEAL`), `EINTR`-retried `ftruncate`, and verified `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, while enforcing `Mapping::backing_fd`'s 16 KiB host-page contract via `gpu::valid_backing_fd`/`valid_backing_fd_for_page` (`fstat` with `lseek(SEEK_END)` fallback for dma-bufs) and `DmaBuf::mapping`'s validated `Window` wrapper.
+- **Why**: Zero-copy GPU, dma-buf, and ALSA ring `Mapping::backing_fd` exports lacked host-page alignment and backing-size validation on 16 KiB hosts, and `SharedRing` memfds were previously unsealed against shrink, grow, or execute changes.
+- **Tradeoffs**: Sub-host-page GPU and dma-buf windows decline zero-copy FD export and fall back to standard mapping semantics.
+- **Watch out**: Any future `Mapping` implementation exporting a backing fd must honor `valid_backing_fd` or risk host `SIGBUS` or over-mapping on 16 KiB Android devices.
+- **Source**: 5fbcb237
+
+### D49: `gpu::submit` preallocates GEM handle buffers and shares stack-threshold constants with `gpu_tests` boundary coverage
+
+- **What**: Replace `Result`-collected handle mapping in `syscall/gpu.rs::submit()` with a `Vec::with_capacity(handles)` loop, expose `pub(super) const STACK_CMD_LEN: usize = 512` and `STACK_HANDLES: usize = 16` from `syscall/gpu.rs`, and cover `read_user_small` stack boundaries and heap fallbacks across `RESOURCE_CREATE_BLOB` and `VIRTGPU_EXECBUFFER` in `gpu_tests.rs::submit_and_create_handle_stack_and_heap_sized_payloads`.
+- **Why**: Collecting resolved GEM handles risked intermediate `Vec` reallocations, `read_user_small`'s stack-to-heap boundary lacked end-to-end ioctl test coverage, and hardcoding threshold literals in `gpu_tests.rs` risked silent drift from `syscall/gpu.rs`.
+- **Tradeoffs**: Exposes two internal tuning constants at `pub(super)` visibility within `syscall` and exercises `read_user_small` indirectly through ioctl framing.
+- **Watch out**: Raising `STACK_CMD_LEN` or `STACK_HANDLES` significantly could push `cmd_addr` plus `ids_addr` past the single test page in `gpu_tests.rs`, causing an immediate test failure rather than silently dropping heap-branch coverage.
+- **Source**: 1bec8bac, 93ffda40
 
 ## Superseded
 

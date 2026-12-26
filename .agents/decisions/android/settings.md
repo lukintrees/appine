@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/settings"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on android/settings made before it was split from android/setup keep their `android/setup` tags and live in `.agents/decisions/android/setup.md`: D10–D12, D21–D23, D25, D26, D28, D31–D33, D35, D36, D38, D41, and the Settings halves of D1, D3, D9, D14 and D15.
 
@@ -88,6 +88,15 @@
 - **Watch out**: The refactor was verified with `compileDebugKotlin` and `testDebugUnitTest` only, leaving `lintDebug` and on-device UI checks pending.
 - **Source**: 9c63d02b
 
+### D11: Execution mode picker dynamically gates experimental Tier 2 and Tier 3 options by host support
+
+- **What**: Drive `SettingsFragment.onTier()` and `render()` through testable `tierOptions(tier2Supported, tier3Supported = true)`, `tierLabelRes`, `tierSummaryRes`, and `tierRestartMessageRes` helpers using `Settings.isTier2Supported()` and `Settings.isTier3Supported()`, showing `tier_2_enable_message` or `tier_3_enable_message` before restarting into experimental tiers.
+- **Why**: Users on capable hosts should be able to opt into experimental Tier 2 or Tier 3 with clear compatibility warnings, while unsupported devices should not display unavailable execution modes.
+- **Tradeoffs**: Unsupported devices hide unavailable tiers without explaining why they are absent, and 4 KiB Tier 3-capable hosts present four choices (`1, 2, 3, 0`) in the dialog.
+- **Watch out**: On-device dialog layout and experimental warning phrasing across all five locales have been lint- and unit-tested (`TierSettingsTest`), not visually inspected on hardware.
+- **Source**: 2ef5f4ed, d6b72c7a, 5fbcb237
+
 ## Superseded
 
 - ~~Ordering `settings_gui` after `gpu` (`tier, gpu, gui, export`) in Debugging (de5bb148)~~ → replaced by **D8** in 15cc0def (2026-12-14, implicit refinement)
+- ~~Showing Tier 3 unconditionally in `SettingsFragment.tierOptions` regardless of `Settings.isTier3Supported()` (d6b72c7a)~~ → replaced by **D11** in 5fbcb237 (2026-12-26, implicit refinement)

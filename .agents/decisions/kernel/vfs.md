@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/vfs"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D14 were seeded by hand from the retired design
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D14 were seeded by hand from the retired design
 > doc §8.2–§8.3 and §11.1 and the round records in `docs/rounds/`, so their sources cite rounds;
 > later entries cite commits.
 
@@ -213,6 +213,14 @@
 - **Tradeoffs**: Live unlinked tmpfs block counts refresh lazily on `statfs` or remount rather than on every syscall sweep, and `dead_store_inodes` still walks task tables when a syscall overflows 16 releases or matches a candidate.
 - **Watch out**: Borrow conflicts inside `evict_unlinked_tmpfs_inner` must keep re-arming `VFS_INODE_SWEEP`/`SWEEP_INODE_DIRTY` and `EPHEMERAL_CLOSED`, and `Vfs::clear_sweep_bit` plus `Drop for Vfs` must keep `EVICTABLE_INODES` balanced.
 - **Source**: 363206a6
+
+### D80: `*at` lookup helpers deduplicate overlay tracking behind `native_exec` and `readlinkat` uses `NATIVE_INLINE_OUT_MAX`
+
+- **What**: Unify `lookup_at_or_fd`/`lookup_at_or_fd_tracked` and `resolve_at`/`resolve_at_tracked` through private `lookup_at_or_fd_inner` and `resolve_at_inner` helpers that enable `pure_ovl` tracking only when `cx.task.native_exec.get()` is true, and replace hardcoded `512` in `readlinkat` with `crate::native::NATIVE_INLINE_OUT_MAX` in `core/kernel/src/syscall/fs.rs`.
+- **Why**: `syscall/fs.rs` duplicated `AT_EMPTY_PATH` and `start_dir`/`cx.vfs()` resolution across tracked and untracked variants, tracked `pure_ovl` unnecessarily for DBT tasks, and hardcoded the native inline output buffer cap.
+- **Tradeoffs**: Adds two thin private `*_inner` helpers to remove duplication and skip redundant overlay-walk tracking on DBT tasks.
+- **Watch out**: Keep `pure_ovl` tracking enabled whenever `cx.task.native_exec.get()` holds so native `OverlayStatCache` population stays exact.
+- **Source**: f29e6ad7
 
 ## Superseded
 

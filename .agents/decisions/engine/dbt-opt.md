@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-opt"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on engine/dbt-opt made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D6, D18, D26–D28, and the fast-loop parts of D4, D7, D15 and D21.
 
@@ -119,6 +119,22 @@
 - **Tradeoffs**: Adds one integer parameter to the internal `dbt_trace_invalidate_locked` hook across `engine/dbt-cache` and `engine/dbt-opt`.
 - **Watch out**: Keep `trace_meta::tag` synchronized with `m->block->tag` across every trace publication and compaction move.
 - **Source**: a29abb26
+
+### D15: Direct Arena fast loops enforce compile-time fixup capacity assertions and factor range-check/addend helpers
+
+- **What**: `dbt_loop.c` and `dbt_internal.h` add `_Static_assert`s binding `ARENA_FAST_FIXUP_MAX <= 65536`, `MAX_BLOCK_FAST_FIXUPS <= 255`, and `FAST_LOOP_MAX_PINS <= ARENA_FAST_FIXUP_MAX_PINS` (fixing the `< 8 GiB` register-stride comment), define `FAST_LOOP_MAX_DA_MEMS` (64), and extract `emit_fast_load_addend`, `register_fast_da_fixups`, `emit_fast_da_stride_mul`, `emit_fast_da_in_bounds`, and `emit_fast_da_range_check`.
+- **Why**: Cross-header Direct Arena fixup-table limits previously relied only on runtime checks, while `emit_fast_loop` and `emit_fast_epilogue` repeated `da_base` addend loading, a 70-line inline range check, and a magic snapshot-capacity literal.
+- **Tradeoffs**: Raising any asserted fixup-table limit requires widening `borrow_mask` or `da_fixup_idx`, and introduces five small static helpers in `dbt_loop.c`.
+- **Watch out**: Keep the extracted Direct Arena helpers emitting bit-identical ARM64 instruction sequences and synchronized with `guard.c`'s fixup decoding.
+- **Source**: bb7d4665, 850529e1
+
+### D16: Direct Arena trace hoisting uses `APPINE_DIRECT_ARENA_BITS`, a unified `da_extra_ok_out` loop, and shared pre-header base helpers
+
+- **What**: `dbt_trace.c` uses `APPINE_DIRECT_ARENA_BITS` in `emit_trace_hoist_preheader_direct_arena`, guards slot selection with `if (nplans)` so `da_extra_ok_out` scans in a single loop in `trace_plan_hoist`, and extracts `emit_trace_hoist_sp_check` and `emit_trace_hoist_base` shared across both soft-MMU and Direct Arena pre-header emitters.
+- **Why**: Hardcoded shift constant `35` drifted from `APPINE_DIRECT_ARENA_BITS`, and `trace_plan_hoist` plus the two pre-header emitters duplicated `da_extra_ok_out` scanning and TPIDR/SP/stolen/`M_REG` base-loading logic.
+- **Tradeoffs**: Keeps soft-MMU and Direct Arena pre-header entry functions separate for readability while factoring shared base-loading code without altering emitted instructions.
+- **Watch out**: Keep `emit_trace_hoist_sp_check` and `emit_trace_hoist_base` strictly NZCV-free and aligned with both soft-MMU and Direct Arena pre-header contracts.
+- **Source**: e15b0232, 512cbbaa
 
 ## Superseded
 

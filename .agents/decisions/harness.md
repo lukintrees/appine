@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D8 were seeded by hand from the design doc §13.3
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D8 were seeded by hand from the design doc §13.3
 > and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Constraint index (compressed active decisions)
@@ -211,6 +211,14 @@
 - **Tradeoffs**: Slightly extends the Android CI Gradle step in exchange for catching JVM unit-test regressions automatically.
 - **Watch out**: None noted (`testDebugUnitTest` completes locally in under a second).
 - **Source**: 9c63d02b
+
+### D53: Standalone `tests/wlcs/integration/` adapter covers `HostFd::DmaBuf` as `unreachable!` and is linted in `ci.yml`
+
+- **What**: Keep `tests/wlcs/integration/` as a standalone Cargo workspace, handle `HostFd::DmaBuf(_)` with `unreachable!` in `unwrap_host_fd`, and check `tests/wlcs/integration/Cargo.toml` in `.github/workflows/ci.yml` with `cargo fmt --check` and `cargo clippy --target-dir target --all-targets --locked -- -D warnings`.
+- **Why**: Changes to `appine-kernel` or `appine-wayland` could previously break the standalone `appine-wlcs` adapter silently until nightly `full.yml` ran.
+- **Tradeoffs**: `ci.yml` checks compilation, lints, formatting, and lockfile consistency rather than running WLCS tests on every push, and `tests/wlcs/integration/Cargo.lock` stays separate from the root lockfile.
+- **Watch out**: Root dependency upgrades fail `ci.yml`'s `--locked` check until `tests/wlcs/integration/Cargo.lock` is updated, and `unwrap_host_fd` will panic if the compositor ever sends `HostFd::DmaBuf` server-to-client.
+- **Source**: eefddbaa
 
 ## Superseded
 

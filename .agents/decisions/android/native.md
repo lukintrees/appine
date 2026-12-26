@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/native"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024). D1–D4 were seeded by hand from the retired design
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D4 were seeded by hand from the retired design
 > doc §11 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -63,6 +63,24 @@
 - **D45** — `Native.pollBatch`/`setTrackChangedDirs` batch service polling with `restore_kills` rollback, JNI guards reject negative `uid`/`gid` and return 0 on 0-length `read`, `GpuConnection` checks `transact` and `!closed`, and forward GPU probing routes non-zero UUIDs (`cpu_type < 32`) into `appine_mapper_create` (0dbe5b03)
 - **D47** — Rootfs import exposes only file-path `importRootfs` and whole-fd `importRootfsFd` JNI entry points without a byte-range `importRootfsAsset` symbol (fcdbaa3d, a1fcba86)
 
+> Full text of D46, D48–D53, D56–D60, D65–D67: `git show 3aa7faaa4f73c60b387ed94d875cd8b3057a4a7f:.agents/decisions/android/native.md`
+
+- **D46** — `AndroidAudioBackend`/`AndroidAudioStream` (`hosts/android/src/audio.rs`) use shared NDK `libaaudio` FFI (float-first with `i16` fallback, adaptive latency, `Condvar` reconnect) wired unconditionally in `Native.start` and stop with `requestStop` alone without `requestFlush`, with OEM SRC/Bluetooth/16 KiB-page behavior still needing physical-device checks (becaa503, 314b2709)
+- **D48** — `AndroidDisplay` (`hosts/android/src/display.rs`) spawns `appine-gles` lazily on `displayAttachSurface`, joins it synchronously on detach/shutdown, uses `SIGBUS`-proof `pread` for unsealed `wl_shm` pools, and swizzles BGRA in GLES 3.0 shaders (de5bb148)
+- **D49** — Display input and IME JNI translate coordinates natively via `px_to_logical`, send atomic dual-axis `displayPointerAxis` and `displayPointerAxisStop` frames in matching lifecycle order, and forward IME state via `DisplayListener.onImeState` (9de424ff, 6c2037fc)
+- **D50** — `Native.displaySetClipboard` (nullable to clear) and `DisplayListener.onGuestClipboard` bridge UTF-8 clipboards up to 1 MiB, requiring matching JNI signatures across `display.rs`, `Native.kt`, and `proguard-rules.pro` (23a6ba8d)
+- **D51** — Auto HiDPI scaling targets a 540 px minimum logical edge snapped down to `0.25` increments (`>= 1.0`, yielding `2.0x` on 1080p phones), with compact screens relying on manual scale overrides (d61dc77c)
+- **D52** — `GlRenderer` uses `eglSwapInterval(0)` under `Choreographer` pacing, eager pre-VSync `GL_UNPACK_ROW_LENGTH = 0` uploads, lazy 2-slot ping-pong textures on `>= 75%` updates, overdraw culling with `glInvalidateFramebuffer`, and no-op swap skipping (physical Adreno/Mali/16 KiB checks pending) (5c5ec746, d6fe729e)
+- **D53** — Non-SHM `SurfaceBuffer` layers (including 1×1 single-pixel buffers) upload through `GlRenderer`'s `scratch` texture path scaled by the layer quad (6e03a293)
+- **D56** — On qualifying forward-route hosts without native dma-buf/DRM modifier extensions, Venus emulates linear dma-buf images and exportable BLOB buffers over decoder-owned AHBs via `dmabuf.c`/`dmabuf_ahb.c` (pre-split `android/gpu`; vendor gralloc linearity still needs hardware checks) (38b529d4, a4408022, 9c63d02b)
+- **D57** — GPU dma-buf emulation is gated on `Native.start(..., dmabuf)` (`gpu != 0 && dmabuf != 0`, removing `gpu::dmabuf_switch`) and disabled end-to-end on reverse-route GPUs where `ctx->appine_allocator != NULL` (partial pre-split `android/gpu`; Mali hardware verification pending) (38b529d4, 9a7d20f6, a4408022, 9c63d02b)
+- **D58** — Emulated `R8G8B8A8_SRGB`/`B8G8R8A8_SRGB` dma-buf images allocate mutable UNORM host AHB images with explicit view format lists (capped at 64 entries), so image-level ops (`vkCmdBlitImage`/`vkCmdClearColorImage`) skip sRGB conversion (pre-split `android/gpu`) (38b529d4)
+- **D59** — `:venus` `worker.c` enforces strict per-request fd counts (only `GPU_IMPORT` carries 1 fd; mismatches close fds and drop the connection) and forwards `GPU_CREATE` flags or permits `GPU_IMPORT` only on forward-route dma-buf (pre-split `android/gpu`; keep `worker_test.c`/`client.c` cmsg buffers aligned) (f25b5362, a4408022, 9c63d02b)
+- **D60** — Shareable PRIME blobs receive their AHB once into `AhbBuffer`, map it via `appine_gpu_map_ahb` only when `MAPPABLE` and coherent, and retire decoder resources separately via `ContextResource` (pre-split `android/gpu`; `mapper.c` maps BLOB AHBs only, so image-AHB `MAPPABLE | SHAREABLE` fails with `EIO`) (f25b5362)
+- **D65** — Failed dma-buf export allocations (`VkExportMemoryAllocateInfo` with `handleTypes != 0`) retain a `VK_NULL_HANDLE` zombie (`mem->appine_error`) refused by export/bind/destroy paths so async Venus `vkFreeMemory` does not kill the context, while non-export failures stay fatal (pre-split `android/gpu`) (68f79735, a4408022)
+- **D66** — When an AHB's `memoryTypeBits` excludes the guest's memory type in `vkr_appine_dmabuf_allocate`, the decoder remaps to the lowest allowed type matching both guest-view and host flags on the same heap without checking later buffer `memoryTypeBits` (pre-split `android/gpu`) (47cd9ae2)
+- **D67** — `android-blob.patch` initializes queue families before memory properties, filters host-visible types by `appine_probe_ahb_blob_memory_types()` only when coherent types survive (else `~0u`), zero-initializes reverse masks, and adds `decoder_test.c` scenarios with `-Werror` (pre-split `android/gpu`) (a828400f)
+
 ## Active (full detail)
 
 ### D1: Kernels cross JNI as handles into a table
@@ -79,12 +97,12 @@
 - **Watch out**: Gradle chooses the newest fetched artifacts while release-sources follows fetch-rootfs pins, so stale local packages can mismatch the archive; fixed aports assumptions and whole-workspace vendoring remain recorded gaps, and the full archive was not generated for the procps or bubblewrap additions.
 - **Source**: rounds 192 (`192-license`), 200 (`200-release-sources`); b38d29c; d9e1f0c (gaps recorded); 172be7c; 7aa817af; 410ef192; 20137e4c; 0815b3e4; d053be24; 39e55b4b
 
-### D5: Runtime JNI is separate from Android packaging and instrumentation
-- **What**: android/native owns runtime JNI, kernel handles, application initialization and the guest browser entry point, while build configuration and release packaging belong to android/build and instrumentation source to android/tests.
-- **Why**: Separating independently maintained subsystems makes the oversized parent map practical to read and maintain.
-- **Tradeoffs**: Cross-boundary work follows child maps, historical decisions keep their original parent tags and stable IDs, and the `2026-12-16` full refresh (`f4140be4`) kept JNI, GPU, audio, and display native backends in one concise map while deferring further splits.
-- **Watch out**: The full refresh d9e1f0c recorded open debts: the release build is signed with the debug key and unminified, lib.rs's array loops never delete local references, and the release source bundles have gaps (D4) that matter for AGPL compliance once the APK ships; both risks recorded at the first mapping are fixed (D1, D15); these pre-split qualifications remain discoverable through the child maps and are not resolved by the ownership split; `f4140be4` verified 15 claims with three confirmed bugs and three device-dependent residuals recorded, leaving `audio.rs` and `display.rs` as split candidates if native backends expand further.
-- **Source**: 12c4afa, 16ac7a2; d9e1f0c (bug list); ef7a803 (versionName 1.0.0, unrecorded); 67d40c70 (version correction); f61072f3; bd580227; 9c6c51a7; 9015b244, 8a17e4a9, 81f60bef; d053be24; 60790c14; 39e55b4b; f4140be4
+### D5: Runtime JNI is separate from Android packaging, instrumentation, and Venus GPU
+- **What**: `android/native` owns runtime JNI (`lib.rs`, `Native.kt`, `MainApplication.kt`), `open-url.c`, in-process AAudio (`audio.rs`, `MicrophonePermission.kt`), and lazy EGL/GLES 3.0 Wayland display (`display.rs`, `display/*.rs`), while packaging belongs to `android/build`, instrumentation to `android/tests`, and Venus GPU/virglrenderer/AHB dma-buf emulation to `android/gpu`.
+- **Why**: Separating independently maintained subsystems kept `android/native.md` within the single-read budget after Venus GPU/dma-buf grew to ~64.5% of the map with zero non-sweeping co-change.
+- **Tradeoffs**: Cross-boundary work touching `Native.start` GPU/dma-buf wiring or `AndroidRenderer` ↔ `AndroidDisplay` AHB import reads both `android/native` and `android/gpu`, while historical pre-split decisions stay in `.agents/decisions/android/native.md`.
+- **Watch out**: Keep `display/import.rs` AHB format/layout expectations aligned with `android/gpu`'s AHB allocation rules; pre-split open debts (d9e1f0c) and hardware-dependent residuals remain under child maps and `To verify`.
+- **Source**: 12c4afa, 16ac7a2; d9e1f0c (bug list); ef7a803 (versionName 1.0.0, unrecorded); 67d40c70 (version correction); f61072f3; bd580227; 9c6c51a7; 9015b244, 8a17e4a9, 81f60bef; d053be24; 60790c14; 39e55b4b; f4140be4; 00d2f8df
 
 ### D6: libghostty-vt 1.0.0 is built offline with Zig into every Android library and shipped with its notices and sources
 - **What**: `scripts/fetch-ghostty` downloads libghostty-vt-1.0.0.tar.gz and its `-deps` tarball with pinned sha256s and runs no Zig; for Android targets build.rs runs `zig build -Demit-lib-vt -Dcpu=baseline -Doptimize=ReleaseFast --system <src>-deps` (Zig 0.17.0) with a global cache of its own in the source (`.zig-global-cache`), adds the Wuffs C directory found by pkg/wuffs's `build.zig.zon` hash to vt.c's include path, and links libghostty-vt.a, vt.c and the system's libjnigraphics into libappine.so; the notices list libghostty-vt 1.0.0, uucode (with the Unicode and Hoehrmann licences), simdutf, Highway, Wuffs, translate-c 2.0.0, Zig's compiler_rt and JetBrains Mono from copies in `android/licenses`.
@@ -107,62 +125,6 @@
 - **Watch out**: A new JNI function written without `guarded!` aborts again on a panic, and `return` inside a guarded body returns only from the body.
 - **Source**: be72f31
 
-### D46: An in-process NDK AAudio backend handles virtual ALSA playback without post-stop flushing
-
-- **What**: `AndroidAudioBackend` and `AndroidAudioStream` (`hosts/android/src/audio.rs`) use raw NDK `libaaudio` FFI (`AAUDIO_SHARING_MODE_SHARED`, float preferred with `i16` fallback, adaptive `NONE`/`LOW_LATENCY`, lock-free `Arc::new_cyclic` callback, `Box`-owned `CallbackCtx`, and `Condvar`-interruptible reconnect worker), are wired unconditionally in `Native.start`, and stop streams with `AAudioStream_requestStop` alone without calling `AAudioStream_requestFlush`.
-- **Why**: Android needs zero-permission in-process mixing of up to 16 guest substreams across route changes without AudioFocus takeover, and calling `AAudioStream_requestFlush` immediately after `requestStop` fails in AAudio's asynchronous `STOPPING` state on physical devices.
-- **Tradeoffs**: Maintains raw C FFI against API 26–28 AAudio symbols without grabbing AudioFocus or explicitly flushing legacy output buffers before `STOPPED`.
-- **Watch out**: OEM sample-rate conversion, Bluetooth reconnect timing, rapid `DROP`/`PREPARE`/`START` frame tails, and 16 KiB-page hardware still need physical-device validation.
-- **Source**: becaa503, 314b2709
-
-### D48: `AndroidDisplay` lazily hosts the GLES Wayland renderer and bridges compositor lifecycle via JNI
-
-- **What**: `AndroidDisplay` (`hosts/android/src/display.rs`) wraps `appine_wayland::WaylandCompositor`, spawns `appine-gles` only during `displayAttachSurface` and joins it synchronously on `displayDetachSurface` and machine shutdown so `EGLSurface`/`ANativeWindow` release before `surfaceDestroyed` returns, falls back to `SIGBUS`-proof `pread` for unsealed `wl_shm` fds, swizzles little-endian BGRA to RGBA in the GLES 3.0 fragment shader, and exposes display lifecycle JNI methods and `DisplayListener`.
-- **Why**: Wayland compositing onto an Android `Surface` must incur zero idle GPU overhead, avoid BKL contention, and handle unsealed `wl_shm` pools without installing a process-wide `SIGBUS` handler.
-- **Tradeoffs**: Re-entering `DisplayActivity` recreates the EGL context and re-uploads live textures once, while unsealed pools copy into a reusable scratch buffer.
-- **Watch out**: Physical Adreno, Mali, and PowerVR drivers may show surface-resize timing or `eglSwapBuffers` quirks not reproduced on SwiftShader emulators, and pixel-upload/VSync mechanics follow D52.
-- **Source**: de5bb148
-
-### D49: Display input and IME JNI translate coordinates natively and send atomic X/Y scroll frames with axis stops
-
-- **What**: `AndroidDisplay` converts physical view pixels and deltas to logical Wayland coordinates in `px_to_logical` using `compute_output_config`, exposes guarded pointer, touch, keyboard, and IME JNI methods—including atomic dual-axis `displayPointerAxis(dx, dy, discreteX, discreteY, source, timeMs)` and `displayPointerAxisStop` in matching lifecycle order—and forwards `zwp_text_input_v3` activation via `DisplayListener.onImeState`.
-- **Why**: Input translation must use the compositor's authoritative output scale, scroll events need atomic X/Y frames and `wl_pointer.axis_stop` delivery, and IME activation must reach Android without waiting on a 2 s poll timer.
-- **Tradeoffs**: Expands `Native.kt`/`lib.rs` (74 `@JvmStatic external` methods) and takes the short `metrics` mutex on pointer/touch calls.
-- **Watch out**: Keep all display input JNI handlers lock-short and keep parameter order synchronized across `Native.kt`, `lib.rs`, and `display.rs`.
-- **Source**: 9de424ff, 6c2037fc
-
-### D50: Display clipboard JNI bridges host offers and guest clipboard updates through `DisplayListener`
-
-- **What**: `Native.displaySetClipboard` (nullable `String` to clear/revoke host offers) and `DisplayListener.onGuestClipboard(String)` via `DisplayShared::with_listener` bridge host and guest Wayland UTF-8 clipboards.
-- **Why**: Guest clipboard updates should reach `TerminalService` immediately over the existing `DisplayListener` channel instead of polling or adding a separate listener class.
-- **Tradeoffs**: Guest clipboard text crosses JNI as a UTF-8 `jstring` (bounded to 1 MiB by `core/wayland`) on `appine-clip-rx`.
-- **Watch out**: Keep the `onGuestClipboard` JNI signature in `display.rs` aligned with `Native.kt` and `proguard-rules.pro`.
-- **Source**: 23a6ba8d
-
-### D51: Auto HiDPI output scaling targets a 540 px minimum logical edge snapped to 0.25 increments
-
-- **What**: `compute_output_config` raises Auto scaling's minimum logical edge from `480.0` to `540.0` and snaps Auto scale down to `0.25` steps (`floor(raw * 4) / 4`, clamped `>= 1.0`), yielding exact `2.0x` on 1080p phones while letting tablets follow native density.
-- **Why**: A `480 px` floor caused right-edge toolbar clipping in Firefox and 3x software downsampling overhead on 1080p phones.
-- **Tradeoffs**: UI elements render slightly smaller on 1080p phones than at `2.25x`, and `720 px`/`1440 px` screens step down to `1.25x`/`2.5x`.
-- **Watch out**: Users wanting larger UI on compact 1080p screens must choose a manual scale override from the floating display toolbar.
-- **Source**: d61dc77c
-
-### D52: GLES display compositing uses `eglSwapInterval(0)`, eager pre-VSync `GL_UNPACK_ROW_LENGTH = 0` uploads, 2-slot ping-pong, overdraw culling, and no-op swap skipping
-
-- **What**: `GlRenderer` sets `eglSwapInterval(0)` under `Choreographer` pacing, overrides `request_vsync()` without setting `dirty`, wakes `appine-gles` immediately on `request_frame()` for eager pre-VSync `prepare_snapshot()` and early `finish_frame_upload` buffer release, skips `glDrawArrays`/`eglSwapBuffers` when `PresentedScene` matches `last_presented`, culls occluded layers via `draw_plan_with` with `glInvalidateFramebuffer` on fullscreen-opaque frames, ping-pongs large (`>= 75%` area) updates onto a lazy second texture slot, and always uploads with `GL_UNPACK_ROW_LENGTH = 0` (expanding `>= 75%`-width tight-stride rects horizontally and packing narrow/padded rects into `scratch`).
-- **Why**: Post-VSync single-texture `GL_UNPACK_ROW_LENGTH != 0` uploads, `eglSwapInterval(1)` stalls, redundant clears, and callback-only swaps caused multi-frame latency and 8–24 ms upload stalls.
-- **Tradeoffs**: Actively full-frame-animating surfaces allocate a second GL texture slot lazily (~10 MiB VRAM at 1104×2340), narrow sub-rects copy briefly into `scratch`, and pacing relies on `Choreographer`/SurfaceFlinger rather than EGL swap interval.
-- **Watch out**: Verified on `Pixel_4a_API_34` (`-gpu host`) only; physical Adreno/Mali GPUs and 16 KiB-page devices still need runtime checks for `glInvalidateFramebuffer`, ping-pong VRAM pressure, and real-app pacing.
-- **Source**: 5c5ec746, d6fe729e
-
-### D53: Non-SHM `SurfaceBuffer` layers upload through `GlRenderer`'s `scratch` texture path
-
-- **What**: `GlRenderer::upload_layer` reads dimensions and pixels from `SurfaceBuffer`, using the zero-copy mapped path only when `as_shm()` returns `Some` and routing all other buffers (including 1×1 single-pixel buffers) through `scratch` into a sized texture scaled by the layer quad.
-- **Why**: `upload_layer` previously assumed every layer backed onto `wl_shm` via `as_shm`, which could not handle `wp_single_pixel_buffer_manager_v1` buffers.
-- **Tradeoffs**: A solid single-pixel layer still consumes a texture object and draw call rather than an untextured quad path.
-- **Watch out**: Risk is low because non-SHM buffers reuse the existing `scratch` upload path already exercised by unsealed `wl_shm` pools.
-- **Source**: 6e03a293
-
 ### D54: `appine-gles` drives `wp_presentation` feedback after swaps and rolls back `set_presenting` on spawn failure
 
 - **What**: `AndroidDisplay::attach_surface` enables `set_presenting(true)` (rolling back to `false` after dropping `shared.render` if `appine-gles` thread spawn fails), `stop_renderer` disables it, and the render thread composes on VSync while `presentation_pending()`, calling `frame_presented(snapshot.commit_seq, shown.then(PresentTime::now))` or discarding feedback when no EGL renderer exists.
@@ -178,46 +140,6 @@
 - **Tradeoffs**: Users must grant `RECORD_AUDIO` in Android settings, capture opens incur a brief JNI attach call, stopping an input stream does not freeze AAudio's internal FIFO like output pause, and distinct JNI failure stages log only once per process.
 - **Watch out**: Capture stops in the background without a microphone foreground-service type, `PermissionBridge`/`MicrophonePermission.granted()` signatures and R8 keep rules must stay aligned, and rapid capture `PAUSE(1)`/`PAUSE(0)` plus grant/revoke behavior still need physical-device and release-APK verification.
 - **Source**: 8855e4d1, aeab115c, 4a106a98, 8626c734
-
-### D56: Venus emulates linear dma-buf images and exportable buffers over decoder-owned AHBs on qualifying hosts
-
-- **What**: When enabled on a qualifying forward-route host (with `VK_ANDROID_external_memory_android_hardware_buffer`, `VK_KHR_external_memory_fd`, Vulkan 1.2 or 1.1 plus `VK_KHR_image_format_list`, and neither native dma-buf nor DRM modifier extension), the decoder advertises `VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier` (`DRM_FORMAT_MOD_LINEAR` only for six single-plane formats plus RGBA8/BGRA8 SRGB), backs modifier-list images with AHBs allocated at `vkCreateImage` (`GPU_SAMPLED_IMAGE | CPU_READ_OFTEN | CPU_WRITE_OFTEN` plus usage bits) and exportable buffers with overflow-checked page-rounded BLOB AHBs, answers requirements and plane-0 layouts from those AHBs (keeping all memory types on explicit-modifier UMA imports), validates cross-context image AHB sizes, guards NULL image handles and publish-before-init races, and isolates pure-C pNext/handle translation in `dmabuf.c` and NDK calls in `dmabuf_ahb.c`.
-- **Why**: Adreno hosts expose AHB external memory without Linux dma-buf or DRM format modifier extensions, preventing Venus guests from sharing rendered images with a Wayland compositor.
-- **Tradeoffs**: The decoder allocates an AHB before memory binding, CPU usage flags may disable compression or cost bandwidth, format features come from optimal tiling, and only single-plane `LINEAR` modifiers are supported.
-- **Watch out**: Vendor gralloc implementations may still pick non-linear layouts or incompatible strides, Vulkan 1.1 hosts without `VK_KHR_image_format_list` no longer qualify, and cross-context PRIME/gralloc behavior across Adreno generations still needs physical-device validation.
-- **Source**: 38b529d4, a4408022, 9c63d02b
-
-### D57: GPU dma-buf emulation is gated on `Native.start(..., dmabuf)` and disabled end-to-end on reverse-route GPUs
-
-- **What**: `Native.start` accepts `dmabuf: Boolean = false` (active only when `gpu != 0 && dmabuf != 0`, removing `gpu::dmabuf_switch`), `AndroidRenderer` computes `dmabuf = dmabuf && reverse.is_none()` to gate `GPU_OPEN.dmabuf` and `AndroidDisplay::new`, and the decoder/worker disable `appine_dmabuf` whenever `ctx->appine_allocator != NULL`.
-- **Why**: Reading `debug.appine.venus.dmabuf` via `__system_property_get` required adb and could silently fail on restricted Android builds, while reverse-route GPUs (such as Mali-G715) spoof `HOST_VISIBLE` onto `gpu_type` and cannot import-and-map worker-allocated AHBs.
-- **Tradeoffs**: Automated scripts can no longer toggle dma-buf via `setprop` alone without changing app preferences, and reverse-route GPUs stay on `wl_shm` even when the Settings toggle is enabled.
-- **Watch out**: Existing instrumentation callers with fewer `Native.start` arguments rely on Kotlin's default-parameter bridge, and Mali reverse-route runtime verification remains pending on physical hardware.
-- **Source**: 38b529d4, 9a7d20f6, a4408022, 9c63d02b
-
-### D58: Emulated SRGB dma-buf images use mutable UNORM host AHB images with explicit view format lists
-
-- **What**: Emulated `R8G8B8A8_SRGB` and `B8G8R8A8_SRGB` images allocate UNORM AHB host images with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and a `VkImageFormatListCreateInfo` combining UNORM, SRGB, and the guest's view formats (omitted when a mutable guest image supplies no list), and forward image format queries against that UNORM image.
-- **Why**: Android hardware buffers have no SRGB formats and Vulkan requires an AHB image's format to match its buffer (`VUID-VkMemoryAllocateInfo-pNext-02387`), yet Wayland WSI prefers `B8G8R8A8_SRGB`.
-- **Tradeoffs**: View format lists are capped at 64 entries and the host image's intrinsic format remains UNORM.
-- **Watch out**: Operations acting on the image's own format rather than a view (`vkCmdBlitImage`, `vkCmdClearColorImage`) skip sRGB conversion, and drivers may reject or slow mutable AHB images.
-- **Source**: 38b529d4
-
-### D59: The `:venus` worker enforces strict per-request fd counts and gates `GPU_CREATE` flags and `GPU_IMPORT` on forward-route dma-buf
-
-- **What**: `worker.c` receives up to two fds into `int in[2]`, closes all received fds and drops the connection on any fd-count mismatch (only `GPU_IMPORT` may carry exactly one fd), forwards `GPU_CREATE` `req.flags` only when `appine_dmabuf == 1 && !appine_allocator` (else `MAPPABLE`), and rejects `GPU_IMPORT` with `ENOTSUP` when disabled, `EIO` on 2 s AHB receive failure, or `EINVAL` on decoder refusal.
-- **Why**: Accepting fds from the guest-driven main process requires strict protocol validation (avoiding a 4-byte stack overflow under `-DNDEBUG` on 64-bit) while keeping switch-off and reverse-route blob creation identical to prior behavior.
-- **Tradeoffs**: The client collapses import failures other than `ENOMEM` and `ENODEV` into `EIO` for the main process.
-- **Watch out**: Keep `worker_test.c` and `client.c` control-message buffer initialization synchronized whenever worker request types or fd-carrying commands change.
-- **Source**: f25b5362, a4408022, 9c63d02b
-
-### D60: Shareable PRIME blobs receive their AHB once into `AhbBuffer` and retire decoder resources separately
-
-- **What**: `AndroidContext::create` receives a `SHAREABLE` blob's AHB once into `AhbBuffer` (`appine_gpu_receive_ahb`), maps it via `appine_gpu_map_ahb` only when `MAPPABLE` and coherent, releases the decoder resource separately through `ContextResource` on the retire thread, and exports the AHB to a socket for `appine_gpu_import`, while `MAPPABLE`-only blobs keep the existing single-mapping path.
-- **Why**: A shareable blob's AHB must outlive its originating decoder resource while guest dma-buf fds or other contexts reference it, without re-receiving the AHB.
-- **Tradeoffs**: Closing the last guest dma-buf file on the kernel thread can unmap the mapper's memory there.
-- **Watch out**: Unmapping under the kernel lock has unmeasured latency impact, and a `MAPPABLE | SHAREABLE` blob backed by an image AHB or non-coherent type fails with `EIO` because `mapper.c` maps only BLOB AHBs.
-- **Source**: f25b5362
 
 ### D61: GLES dma-buf presentation copies each imported `EGLImage` frame into the surface's ping-pong slot texture
 
@@ -251,29 +173,45 @@
 - **Watch out**: If Venus does not wait before commit on some drivers, frames will arrive late and surface in `fence_waits` counters.
 - **Source**: 1d0f939e
 
-### D65: Failed dma-buf export allocations retain a `VK_NULL_HANDLE` error object while non-export failures stay fatal
+### D68: `Native.start` maps Tier 2 to Direct Arena only when supported and falls back to Tier 1 on 16 KiB-page devices
 
-- **What**: When `vkr_appine_dmabuf_allocate` fails on an allocation with `VkExportMemoryAllocateInfo` (`handleTypes != 0`), it logs the failure and keeps a zombie object with `VK_NULL_HANDLE` and `appine_error` that `vkr_device_memory_export_blob` and bind/commitment/capture-address/sparse-bind/destroy paths refuse or clean up without calling the driver, while non-export failures still omit the object and log.
-- **Why**: Mesa's Venus sends `vkAllocateMemory` asynchronously without awaiting a reply, so export callers only observe failure on the subsequent blob creation and then issue `vkFreeMemory`, which would otherwise kill the context on a missing object ID.
-- **Tradeoffs**: Asynchronous export callers see `VK_ERROR_OUT_OF_DEVICE_MEMORY` from the blob rather than the driver's exact `VkResult` (logged only), synchronous callers may leak the zombie object until `vkDestroyDevice`, and failed cross-context imports without export still terminate the context on next use.
-- **Watch out**: Ensure every new `vkr_device_memory` dispatch path checks `mem->appine_error` before dereferencing or forwarding `VK_NULL_HANDLE` to the host driver.
-- **Source**: 68f79735, a4408022
+- **What**: `Java_io_github_mthli_appine_Native_start` maps `tier == 2` to `Tier::DirectArena` only when `appine_kernel::direct_arena_supported()` returns true, falling back to `Tier::Dbt` otherwise.
+- **Why**: Android needs Tier 2 launch support while staying crash-free on 16 KiB-page Google Play devices even if `tier == 2` is passed directly over JNI.
+- **Tradeoffs**: Direct JNI callers passing `tier = 2` on 16 KiB devices silently run Tier 1 rather than receiving an exception.
+- **Watch out**: Keep Settings UI gating aligned with `direct_arena_supported()` because JNI fallback is silent.
+- **Source**: 2ef5f4ed
 
-### D66: AHB imports in `vkr_appine_dmabuf_allocate` remap incompatible memory types to an equivalent guest-and-host type on the same heap
+### D69: `Native.displayAttachSurface` accepts `refreshMhz` atomically and routes output configuration through `SurfaceMetrics::output_config`
 
-- **What**: Whenever an AHB's `memoryTypeBits` excludes the guest's chosen memory type across image, BLOB export, or resource imports in `vkr_appine_dmabuf_allocate`, the decoder queries host memory properties and picks the lowest allowed type matching both guest-view and host flags on the same heap in both.
-- **Why**: Drivers such as Adreno 829 restrict BLOB AHBs to a subset of memory types (types 1 and 4 only), and matching only one side's flags could select a type with mismatched host-visible or cached properties.
-- **Tradeoffs**: Adds one `vkGetPhysicalDeviceMemoryProperties` query per remap and one `vkGetAndroidHardwareBufferPropertiesANDROID` query per allocation on this path.
-- **Watch out**: Drivers whose AHB types have no matching equivalent still fail, and the decoder does not verify the remapped host type against a later buffer's `memoryTypeBits` (`VUID-vkBindBufferMemory-memory-01035`).
-- **Source**: 47cd9ae2
+- **What**: `Native.displayAttachSurface` and `AndroidDisplay::attach_surface` take `refresh_mhz: jint` as a seventh argument, share `normalize_refresh_mhz` (`> 0` clamped to `1_000..=1_000_000` mHz) across `attach_surface` and `set_refresh_rate`, and construct `OutputConfig` uniformly through `SurfaceMetrics::output_config()` in `attach_surface`, `set_scale`, and `px_to_logical`.
+- **Why**: Passing refresh rate on initial attach avoids duplicate `wl_output.done` events, while shared clamping and `SurfaceMetrics::output_config()` prevent per-site drift.
+- **Tradeoffs**: Adds a seventh argument to `displayAttachSurface` (`#[allow(clippy::too_many_arguments)]`) and populates `refresh_mhz` on temporary `px_to_logical` configs at zero runtime cost.
+- **Watch out**: Every caller of `Native.displayAttachSurface` must supply `refreshMhz` (`0` preserves the existing `SurfaceMetrics.refresh_mhz`).
+- **Source**: 51a62378, 051fd4ef
 
-### D67: AHB BLOB memory-type filtering initializes queue families first, preserves coherent support, zero-initializes reverse masks, and adds C decoder tests
+### D70: `Native.start` maps Tier 3 to `Tier::Native` with APK `dladdr` discovery and exposes `Native.isNativeSupported()`
 
-- **What**: `android-blob.patch` initializes queue families before memory properties, gates `appine_probe_ahb_blob_memory_types()` on `coherent_mask != 0`, filters host-visible types inline only when `ahb_types & coherent_mask` is non-zero (falling back explicitly to `~0u` with `vkr_log` diagnostics), zero-initializes `appine_ahb_blob_memory_types` on the reverse route before UUID matching, adds `ahb_blob_memory_type_scenarios()` in `decoder_test.c`, and compiles `android_blob.c` with `-Wall -Wextra -Werror` in `hosts/android/gpu/tests/run`.
-- **Why**: Unconditional filtering could leave zero `HOST_VISIBLE | HOST_COHERENT` types on drivers with disjoint masks, reverse-route UUID mismatches previously left the mask at `~0u`, redundant queue-family queries and missing logs hindered diagnosis, and `android_blob.c` lacked C regression tests and `-Werror` enforcement.
-- **Tradeoffs**: Keeping forward-route filtering inline slightly lengthens `vkr_physical_device_init_memory_properties` to minimize `dmabuf.patch` hunk churn, and drivers with disjoint probe masks fall back to unfiltered properties rather than violating the Vulkan spec.
-- **Watch out**: Monitor physical Adreno 829 and non-Adreno hardware for drivers whose gralloc-allocated BLOB `memoryTypeBits` differs from Vulkan-exported BLOB `memoryTypeBits` or where temporary `VkDevice` creation adds noticeable startup latency.
-- **Source**: a828400f
+- **What**: `Java_io_github_mthli_appine_Native_start` maps `tier == 3` to `Tier::Native` with `native_guest: None` when `appine_kernel::native_supported()` holds (falling back to `Tier::Dbt`), and `Native.isNativeSupported(): Boolean` exposes a `guarded!` JNI probe delegating to `appine_kernel::native_supported()`.
+- **Why**: Android needs both runtime Tier 3 capability detection for Settings and JNI launch support using APK `dladdr` discovery without changing `Native.start`'s signature.
+- **Tradeoffs**: Adds one JNI entry point to `Native.kt` and silently falls back to Tier 1 if `tier == 3` is requested when `native_supported()` is false.
+- **Watch out**: Keep `Native.isNativeSupported()` lightweight and side-effect-free because `Settings.isTier3Supported()` caches it lazily, and rely on `NativeExecTest` to confirm Tier 3 runs natively.
+- **Source**: d6b72c7a, 5fbcb237
+
+### D71: EGL surface reattach and teardown guard GL calls on `has_current_context()` and wait on `EGLSyncKHR` fences without a current context
+
+- **What**: `GlRenderer` hoists its EGL adapter to module-level `struct EglWindow` (narrowing `EglWindowOps` bounds), checks `has_current_context()` (`self.surface != EGL_NO_SURFACE`) across `update_window`, `Drop`, `finish_imports`, `DmabufImport::destroy`, and `Imported::destroy`, waits up to 1 s per fence via `eglClientWaitSyncKHR` when no context is current, and locks down cross-window and failure ordering in `hosts/android/tests/surface_reattach.rs`.
+- **Why**: A failed `reattach_window_surface` unbinds the EGL context, which previously caused no-op GL cleanup calls and premature guest dma-buf release.
+- **Tradeoffs**: Context-less teardown can wait up to 1 s per unsignaled fence after a failed surface reattach, while normal reattaches avoid GPU stalls.
+- **Watch out**: Context-less `eglClientWaitSyncKHR` teardown and physical-device dma-buf reattach failure paths are verified by host state-machine tests and NDK clippy, not yet reproduced on physical hardware.
+- **Source**: e2494a45, 95e33df9
+
+### D72: Native display VSync tracks `PreVsyncWork` and missed VSyncs, ranks `:venus` ADPF TIDs, boosts compositor nice priority, and exposes API 36 workload hints
+
+- **What**: `display/vsync_phase.rs` tracks VSync phase (`record_vsync`, monotonic clamping, `presentation_pending()` gating for `wp_presentation`) and `VsyncPerfTracker` returning packed `VsyncTickOutcome` (`keep_armed`, `idle_cooldown`, `reported_work_ns`) from `Native.displayVsyncNanos`, `display.rs` separates `needs_present` from `imports_retrying` while accumulating `PreVsyncWork` and boosts `appine-gles`/`appine-wayland` to nice `-8`, `display/perf_tids.rs` scans `/proc/<venus_pid>/task` (ranking up to 4 `vkr-ring-*`/`appine-venus` threads by CPU tick delta and sorting the tail by TID), and `Native.displayPerfNotifyWorkload` dispatches API 36+ `increase`/`reset` hints via `OnceLock` `dlsym`.
+- **Why**: Combining real `PreVsyncWork` render timing with missed-VSync escalation on `imports_retrying` or stalled `has_vsync_work()`, stable `:venus` TID selection, and packed VSync outcomes avoids misclassifying low-FPS/typing cadences as deadline misses while capturing GPU-bound stalls.
+- **Tradeoffs**: Active `:venus` resyncs read `/proc/<venus_pid>/task` on the caller thread, accumulated pre-VSync work is capped at 1 s between swaps, and Tier 3 native-guest helpers stay outside the display ADPF session until dedicated `kernel/native` integration exists.
+- **Watch out**: Real-hardware PowerHAL response to `imports_retrying` escalation, API 36 `dlsym` workload hints, and `nice = -8` under OEM `RLIMIT_NICE` limits still require physical-device verification.
+- **Source**: 11984331, 6130b0d9, 6c6a266a
 
 ## Superseded
 
@@ -292,3 +230,6 @@
 - ~~Duplicate the APK descriptor and limit reads to the supplied range in `Native.importRootfsAsset` (fcdbaa3d)~~ → replaced by **D47** in a1fcba86 (2026-12-16)
 - ~~Checking `RECORD_AUDIO` via `dlopen`/`APermissionManager_checkPermission` (API 31+ only) in 8855e4d1~~ → replaced by **D55** in aeab115c (2026-12-24)
 - ~~Reading `debug.appine.venus.dmabuf` once in `Native.start` (38b529d4)~~ → replaced by **D57** in 9a7d20f6 (2026-12-24)
+- ~~Keeping the Venus GPU/virglrenderer backend inside `android/native` (D5 in f4140be4)~~ → replaced by **D5** in 00d2f8df (2026-12-24; scope only, pre-split GPU decisions remain here)
+- ~~Calling `PresentTime::now()` unconditionally for `wp_presentation` feedback after `render_snapshot` (D54 in part, 380577fb, 2e32f806)~~ → replaced by **D72** in 11984331 (2026-12-26)
+- ~~Per-VSync `Native.displayTakeWorkDurationNanos` drain and combined `DisplayShared::render_pending` flag (11984331)~~ → replaced by **D72** in 6c6a266a (2026-12-26)

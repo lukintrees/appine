@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/build"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on android/build made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D2–D7, D10, D12–D14, D20–D22, D24–D26, D28 and the dependency portion of D32.
 
@@ -208,6 +208,22 @@
 - **Watch out**: Renaming `granted()` or changing its signature without updating `proguard-rules.pro` will silently break JNI lookup in release builds.
 - **Source**: aeab115c
 
+### D26: `BuildNativeGuestTask` resolves NDK clang across host OSes and verifies ELF64 static-PIE invariants in Kotlin
+
+- **What**: `BuildNativeGuestTask` resolves `aarch64-linux-android30` clang via ordered OS-specific NDK prebuilt tags (`findClangCommand` using `Locale.ROOT`, preferring `clang.exe --target=...` with `.cmd` fallback on Windows), marks `sourceDir` `@PathSensitive(PathSensitivity.RELATIVE)`, and runs pure-Kotlin `verifyNativeGuestElf` (structured with named ELF64 constants, `RelocSection`, and `requireElf`/`fail`) to enforce LE AArch64 `ET_DYN`, `DF_1_PIE`, no `PT_INTERP`, 16 KiB `PT_LOAD` alignment, zero `DT_NEEDED`, and zero dynamic relocations.
+- **Why**: Hardcoding `linux-x86_64` broke macOS builds, and `libappine_native_guest.so` needed host-independent post-link verification of `/system/bin/linker64` and 16 KiB APK invariants without shelling out to `llvm-readelf`.
+- **Tradeoffs**: Maintains ~200 lines of pure-Kotlin ELF64 parsing inside `android/app/build.gradle.kts` and relies on `os.name` matching standard host tags.
+- **Watch out**: Future NDK host prebuilt tags require updating `findClangCommand`, linker regressions now fail the build immediately rather than falling back silently to DBT, and Windows/Linux host paths were not executed locally.
+- **Source**: 8d30e6bf, 5fbcb237, 9702ecdc
+
+### D27: `jniLibs.useLegacyPackaging = false` stores `libappine.so` and `libappine_native_guest.so` uncompressed and 16 KiB-aligned
+
+- **What**: `android/app/build.gradle.kts` keeps `jniLibs.useLegacyPackaging = false` so AGP stores both `libappine.so` and `libappine_native_guest.so` uncompressed (`ZIP_STORED`) at 16 KiB-aligned APK offsets for in-place `/system/bin/linker64` execution.
+- **Why**: Enabling legacy packaging solely to extract the 25 KiB helper forced the 13.93 MiB `libappine.so` to be compressed and extracted to disk at install time.
+- **Tradeoffs**: Increases APK file size slightly versus DEFLATE packaging while avoiding doubled post-install `.so` disk usage and preserving zero-copy APK memory mapping.
+- **Watch out**: Any build or repackaging step that breaks 16 KiB ZIP alignment or `DF_1_PIE` on `libappine_native_guest.so` causes `linker64` to reject mapping and fall back to DBT.
+- **Source**: b06dc000
+
 ## Superseded
 
 - ~~One --release Cargo profile for every APK in android/native D2~~ → replaced by **D5** in 7b3e57c5 (2026-11-17).
@@ -215,3 +231,4 @@
 - ~~Choosing APK inputs by the newest version in the cache (android/native D12)~~ → replaced by **D12** in d10f2973 (2026-11-24)
 - ~~`libghostty-vt` 1.0.0 pin and notices in android/native D6 (172be7cc)~~ → replaced by **D19** in 73fd1427 (2026-12-12)
 - ~~Exclude `tgz` from APK recompression for `AssetManager.openFd` (fcdbaa3d)~~ → replaced by **D22** in a1fcba86 (2026-12-16)
+- ~~Selecting `.cmd` directly on Windows in `BuildNativeGuestTask.findClang` (8d30e6bf)~~ → replaced by **D26** in 5fbcb237 (2026-12-26, implicit refinement)

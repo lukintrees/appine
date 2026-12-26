@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D18 were seeded by hand from the retired design
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D18 were seeded by hand from the retired design
 > doc §4 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -152,6 +152,14 @@
 - **Tradeoffs**: Adds one public constant and one interpreter test without changing C feature detection or Tier 0/1 behavior.
 - **Watch out**: On hosts lacking ECV only the undefined-instruction branch of `ecv_follows_the_feature_set` executes; verify the read branch on ECV-capable hardware.
 - **Source**: 31d9e0b2
+
+### D38: `try_recover_arena_sigsegv` unifies ucontext state restoration, reads memop guest PCs via `memcpy`, and preserves `excl_size` on `STEP_TIER0` handoffs
+
+- **What**: `core/engine/src/c/guard.c` extracts `save_arena_ucontext_state` to unify GPR/SP/NZCV/FPSIMD/PC restoration across `memop_ranges`, standard, and `ARENA_FAULT_FAST_LOOP` paths (applying `fx != NULL` pin/unshift fixups afterward), copies the 4-byte-aligned embedded guest PC at `dbt_site - 8` with `memcpy`, preserves `cpu->excl_size` on `memop_ranges` `APPINE_ARENA_RECOVER_STEP_TIER0` handoffs, and returns `APPINE_ARENA_RECOVER_NONE` directly when a matched `memop_ranges` entry fails `dbt_site` validation.
+- **Why**: Direct dereference of 4-byte-aligned `dbt_site - 8` caused C17 unaligned-pointer UB, clearing `excl_size` on memop `STEP_TIER0` handoffs diverged from Tier 0 architectural fault semantics, and three recovery paths duplicated async-signal-safe register restoration loops.
+- **Tradeoffs**: Returns `APPINE_ARENA_RECOVER_NONE` immediately on invalid `dbt_site` instead of falling through to binary search, with zero runtime cost (`memcpy` lowers to a single unaligned AArch64 load).
+- **Watch out**: Keep `save_arena_ucontext_state` strictly async-signal-safe and verify `LDXR`/`STXR` reservation preservation across `PROT_READ` self-copy memop recovery on Linux arm64.
+- **Source**: 850529e1, e15b0232, 512cbbaa
 
 ## Superseded
 

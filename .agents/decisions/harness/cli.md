@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-12-24 (HEAD = d6abf024)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -175,6 +175,38 @@
 - **Tradeoffs**: None.
 - **Watch out**: None.
 - **Source**: 9c63d02b
+
+### D22: `appine-run --tier 2` exposes Direct Arena (`Tier::DirectArena`) with tier-labeled `--stats` output
+
+- **What**: Accept `--tier 2` mapping to `Tier::DirectArena` in `hosts/cli/src/main.rs` and label `--stats` stderr output as `tier 1` or `tier 2`.
+- **Why**: `appine-run`, `scripts/ltp`, and `scripts/survey` already select execution modes via `--tier`, providing one uniform flag for Direct Arena testing and benchmarks.
+- **Tradeoffs**: Scripts hardcoding `0..=1` must opt in explicitly to exercise `--tier 2`.
+- **Watch out**: Log parsers grepping specifically for `appine-run: tier 1 statistics` will see `appine-run: tier 2 statistics` under `--tier 2`.
+- **Source**: 2ef5f4ed
+
+### D23: `appine-run --tier 3` and `--native-guest <path>` expose Tier 3 native execution with strict flag validation
+
+- **What**: Add `--tier 3` and `--native-guest <path>` to `hosts/cli/src/main.rs` (rejecting `--native-guest` on non-Tier-3 runs or empty paths with exit code 2, printing `tier 3 (dbt fallback)` in `--stats`, and documenting host requirements and `RunError::TierUnavailable` context) and verify all invalid flag forms and stderr output in `options_without_a_value_refuse_one`.
+- **Why**: Running Tier 3 from the CLI required an explicit tier selector, helper binary flag, accurate `--stats`/error diagnostics, and `MachineOptions::native_guest` test coverage.
+- **Tradeoffs**: Passing `--native-guest` without `--tier 3` fails immediately instead of auto-selecting Tier 3.
+- **Watch out**: Keep CLI help text, `--stats` labels, and option-validation assertions aligned as execution tiers evolve.
+- **Source**: d6b72c7a, 5fbcb237, 9702ecdc
+
+### D24: Live Tier 3 native-guest integration tests in `hosts/cli/tests/guest.rs` share `-Wall -Wextra -Werror` helper builds and freestanding PIE fixtures
+
+- **What**: Add `tier3_native_exec_runs_below_256gib_with_getpid_and_fork`, `tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps`, and `tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent` to `hosts/cli/tests/guest.rs`, sharing `TempPaths`, `compile_freestanding_pie`, `build_native_guest_helper` (`-Wall -Wextra -Werror`), and `create_empty_rootfs_tar` with `run_guest_in_empty_rootfs`.
+- **Why**: Rust unit tests alone cannot catch live C-helper (`libappine_native_guest.so`) regressions across fork/unmap `/proc/self/maps` races, `SA_NODEFER` `SIGSEGV` fault exits with invalid `clear_child_tid`, and `< 256 GiB` execution or DBT fallback.
+- **Tradeoffs**: Compiling the native helper and freestanding PIE guests adds roughly 1.8 s to `cargo test -p appine-run --test guest` on aarch64 Linux hosts and couples all Tier 3 tests to the production helper warning flags.
+- **Watch out**: All `tier3_*` tests require a host C compiler (`cc`/`clang`, present in `scripts/dev`) and skip gracefully when none is installed.
+- **Source**: 5fbcb237, 9702ecdc, d5d4ff0a, 86095e2b, 254f0694
+
+### D25: `thread_churn_keeps_the_host_heap_intact` runs `churn` inside an empty rootfs store to exercise `Rc<Vfs>` teardown
+
+- **What**: Delegate `thread_churn_keeps_the_host_heap_intact` in `hosts/cli/tests/guest.rs` to `run_guest_in_empty_rootfs("churn")`, keeping `Rc<Vfs>` active during the 5 s multi-process thread churn across Tier 0 and Tier 1 while asserting zero internal errors on stderr.
+- **Why**: Running `tests/guest/churn.c` without `--rootfs` left `TaskState::vfs` as `None` and missed the `Rc<Vfs>` off-BKL drop race in `task::exit`.
+- **Tradeoffs**: Adds ~0.1 s per tier to import an empty rootfs tarball instead of duplicating a second 10 s churn test.
+- **Watch out**: Keep `thread_churn_keeps_the_host_heap_intact` rootfs-backed so host-heap `Rc` teardown coverage stays a strict superset of rootfs-free churn.
+- **Source**: eb21c3fe
 
 ## Superseded
 
