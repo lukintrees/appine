@@ -560,7 +560,15 @@ fn type_ascii_keys(comp: &Compositor, text: &str, ts: &mut u32) {
     }
 }
 
-// ---- Test 1: weston-simple-shm (Tier 0 + Tier 1) ----
+fn tiers() -> &'static [Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[Tier::Interpreter, Tier::Dbt, Tier::DirectArena]
+    } else {
+        &[Tier::Interpreter, Tier::Dbt]
+    }
+}
+
+// ---- Test 1: weston-simple-shm (Tier 0 + Tier 1 + Tier 2) ----
 
 #[test]
 fn weston_simple_shm_renders_and_animates() {
@@ -568,7 +576,7 @@ fn weston_simple_shm_renders_and_animates() {
         return;
     };
 
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in tiers() {
         let session = WaylandSession::start(store, tier, OutputConfig::new(400, 300, 120));
         let proc = session.spawn_guiuser("exec weston-simple-shm");
 
@@ -638,7 +646,7 @@ fn weston_simple_shm_renders_and_animates() {
     }
 }
 
-// ---- Test 2: wl-copy + wl-paste clipboard round-trip (Tier 0 + Tier 1) ----
+// ---- Test 2: wl-copy + wl-paste clipboard round-trip (Tier 0 + Tier 1 + Tier 2) ----
 
 #[test]
 fn wl_clipboard_round_trip() {
@@ -646,7 +654,7 @@ fn wl_clipboard_round_trip() {
         return;
     };
 
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in tiers() {
         let session = WaylandSession::start(store, tier, OutputConfig::new(400, 300, 120));
 
         // 1. Host -> Guest.

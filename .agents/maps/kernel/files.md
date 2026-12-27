@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-24 (full refresh: direct source inspection across fd, gpu, dmabuf, audio, and syscall/fs; 13 adversarial claims independently verified — 11 confirmed, 2 partial patched)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `FdTable::ro_reg_epoch` and `FastRoReg` snapshots for BKL-free native `fstat`)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: StoreOpen::Reopened defers clone_or_reopen until after VFS open checks and writable opens re-back Direct Arena PrivateFile memfds)
 
 ## Responsibilities
 
@@ -45,7 +45,7 @@ Owns open file descriptions (`OpenFile`, `FileKind`), descriptor tables (`FdTabl
 ### Opening, memfd, magic links, handles and char devices
 
 - `openat2` validates `open_how` (`>= 24` B, zero tail, `RESOLVE_CACHED` rejects `O_CREAT|O_TRUNC|O_TMPFILE` -> `EAGAIN`); non-`O_PATH` `openat` and `openat2` reject `O_CREAT|O_DIRECTORY` (`EINVAL`) and record read-only (`readable && !writable`) non-pseudo `FileKind::Regular` opens in `Task::last_ro_regular_fd` via `install_opened_fd`. `open_path_with` uses a single-walk `O_CREAT` fast path for store parents, checks `may_create_in_sticky` on existing targets, and defers `display_path` until open succeeds. `open_create_target` creates in mqueue, FUSE, store, or overlay (`MAX_SYMLINKS = 40`). `open_tmpfile` supports store/tmpfs (`EOPNOTSUPP` on overlay/FUSE/pseudo after permission checks). `memfd_create` enforces `PidNs::memfd_noexec_scope()`, `<= 249` B name, and `Store::create_memfd` (ephemeral inode, `Kernel::seals` cleaned on `evict_unlinked_tmpfs*`).
-- `reopen` (`OpenFd`) and `reopen_exe` (`OpenExe`) reopen `MessageQueue`, `Regular` (`clone_or_reopen`), `Pipe`, `FuseSnapshot`, `Host`, and `HostOwned` (`appine_hal::dup_owned`); `OpenFd` memfd reopens clear `pseudo = false`. `open_store_with` checks `ELOOP`/`EISDIR`/`EROFS`/`NODEV`/`open_permission`/`bpf::check_device`/`O_NOATIME`/`O_DIRECT`/`ETXTBSY`/`break_leases`/CoW and dispatches `S_IFCHR` to `open_char_device`. `name_to_handle_at`/`open_by_handle_at` use 8 B store inode handles (`AT_HANDLE_MNT_ID_UNIQUE` writes 64-bit unique mount ID; `open_by_handle_at` requires `CAP_DAC_READ_SEARCH`).
+- `reopen` (`OpenFd`) and `reopen_exe` (`OpenExe`) reopen `MessageQueue`, `Regular` (`StoreOpen::Reopened { host, writable, memfd }`, deferring `clone_or_reopen` until after VFS open checks), `Pipe`, `FuseSnapshot`, `Host`, and `HostOwned` (`appine_hal::dup_owned`); `OpenFd` memfd reopens clear `pseudo = false`. `open_store_with` checks `ELOOP`/`EISDIR`/`EROFS`/`NODEV`/`open_permission`/`bpf::check_device`/`O_NOATIME`/`O_DIRECT`/`ETXTBSY`/`break_leases`/CoW, invokes `reback_private_file_memfds` on writable opens, and dispatches `S_IFCHR` to `open_char_device`. `name_to_handle_at`/`open_by_handle_at` use 8 B store inode handles (`AT_HANDLE_MNT_ID_UNIQUE` writes 64-bit unique mount ID; `open_by_handle_at` requires `CAP_DAC_READ_SEARCH`).
 - `open_char_device` routes `5:0..2` (`ctty`/`ptmx`), `136:*` (`pts`), `226:128` (`Render`), `116:{0,16,24,33}` (`Alsa*`), `10:229` (`FuseDev`), and `1:*`/`10:237` (`Device::from_rdev`). `executing` scans `mm.exe`; `open_for_write` checks FUSE writable page opens and non-pseudo writable files (`Regular`/`Fuse`).
 
 ### Virtual ALSA control, PCM playback/capture and timer
@@ -69,7 +69,7 @@ Owns open file descriptions (`OpenFile`, `FileKind`), descriptor tables (`FdTabl
 
 - `open_path_with` must perform no irreversible mutation before a fallible VFS walk that may return `FUSE_RETRY`.
 - `OpenFile` pins overlay `Hold`s and lower/retired `File`s until `Drop`; `FdTable::pipe_epoch` bumps on every fast-fd install/replace/close; `sync_fast_flags` tracks `O_NONBLOCK`/`O_ASYNC`; `FdTable::next_fd` must remain a guaranteed lower bound on the lowest free fd across all mutations.
-- `StoreOpen::Reopened` re-checks full open permissions; `/proc/<pid>/fd` memfd reopens clear `pseudo = false`.
+- `StoreOpen::Reopened` re-checks full open permissions before calling `clone_or_reopen` (so `EROFS`/`EACCES`/`ETXTBSY` take precedence on host filesystems like `virtiofs` that cannot reopen unlinked files via `/proc/self/fd`); `/proc/<pid>/fd` memfd reopens clear `pseudo = false`.
 - `gpu::ioctl` must pass each arm's canonical command constant to `Arg::new` and read/write structs only via `Arg::{get, put}`; `create` must check `file.next.get().checked_add(1)` for `ENOSPC` before submitting embedded commands and write handles via `copy_result` before mutating `handles`/`gems` (and `import` must re-check `handles` after `copy_result`).
 - `RenderFile` and `AlsaPcmFile` run all host backend calls off-BKL (`cx.unlocked` / `mm::defer_audio_close`); `SharedRing` uses atomic byte ops for concurrent guest/RT access (`hw_ptr` stored with `Release` after data writes/zeroing). `Kernel::seals` clears only when `evict_unlinked_tmpfs*` reclaims closed unmapped memfd inodes.
 

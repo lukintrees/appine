@@ -1316,13 +1316,15 @@ fn reopen(
         {
             check_overlay_write(cx, cred, vfs, (f.mnt, o), &vfs.store().attrs(ino)?, flags)?;
         }
-        // A held object needs a writable host handle only after copy-on-write.
-        let need_write = accmode != oflags::O_RDONLY && !writable && !vfs.store().held(ino)?;
-        let new = clone_or_reopen(host, need_write)?;
+        let cloned = host.try_clone().map_err(host_errno)?;
         let (mnt, memfd) = (f.mnt, f.pseudo);
         let key = f.ovl.map_or(ino, overlay::key);
         drop(f);
-        let how = StoreOpen::Reopened(new, memfd);
+        let how = StoreOpen::Reopened {
+            host: cloned,
+            writable,
+            memfd,
+        };
         return open_store_with(cx, cred, vfs, (mnt, ino), flags, how, key);
     }
     if let Some(Attrs::Anon(target)) = Attrs::anonymous(cx, &f) {
@@ -1435,20 +1437,23 @@ fn reopen_exe(
         return open_fuse_snapshot(cx, cred, vfs, f.mnt, snap, flags);
     }
     let (node, ino, host) = exe.backing(vfs)?;
-    let accmode = flags & oflags::O_ACCMODE;
     if let Node::Overlay(mnt, o) = node
         && writes_on_open(flags)
     {
         check_overlay_write(cx, cred, vfs, (mnt, o), &vfs.store().attrs(ino)?, flags)?;
     }
-    let new = clone_or_reopen(host, accmode != oflags::O_RDONLY)?;
+    let cloned = host.try_clone().map_err(host_errno)?;
     open_store_with(
         cx,
         cred,
         vfs,
         (node.mnt(), ino),
         flags,
-        StoreOpen::Reopened(new, false),
+        StoreOpen::Reopened {
+            host: cloned,
+            writable: false,
+            memfd: false,
+        },
         inotify::key_of(&node).unwrap_or(ino),
     )
 }
@@ -1667,9 +1672,15 @@ enum StoreOpen<'a> {
     /// Created by this open, through the given host handle: no checks.
     Created(std::fs::File, Option<&'a Node>),
     /// A file without a name reopened through `/proc/<pid>/fd` or `exe`, through the given host
-    /// handle (the store's own may be gone with its last name); a memfd (the bool) is on no mount
-    /// of the store and never read-only. Every check is made, as Linux reopens the file's dentry.
-    Reopened(std::fs::File, bool),
+    /// handle (the store's own may be gone with its last name); `writable` records whether `host`
+    /// already grants write access (reopening through `/proc/self/fd` is deferred until after VFS
+    /// checks so `EROFS`/`EACCES`/`ETXTBSY` take precedence on host filesystems that cannot reopen
+    /// unlinked files by fd), and `memfd` marks a memfd on no store mount (never read-only).
+    Reopened {
+        host: std::fs::File,
+        writable: bool,
+        memfd: bool,
+    },
 }
 
 impl<'a> StoreOpen<'a> {
@@ -1703,10 +1714,14 @@ fn open_store_with(
     how: StoreOpen<'_>,
     lock_ino: Ino,
 ) -> Result<FileKind, Errno> {
-    let (created, beside, check, memfd) = match how {
-        StoreOpen::Found(beside) => (None, beside, true, false),
-        StoreOpen::Created(f, beside) => (Some(f), beside, false, false),
-        StoreOpen::Reopened(f, memfd) => (Some(f), None, true, memfd),
+    let (created, reopened, beside, check, memfd) = match how {
+        StoreOpen::Found(beside) => (None, None, beside, true, false),
+        StoreOpen::Created(f, beside) => (Some(f), None, beside, false, false),
+        StoreOpen::Reopened {
+            host,
+            writable,
+            memfd,
+        } => (None, Some((host, writable)), None, true, memfd),
     };
     let store = vfs.store();
     let accmode = flags & oflags::O_ACCMODE;
@@ -1800,17 +1815,25 @@ fn open_store_with(
             // own; otherwise a description opened for writing gets a read-only handle on the
             // shared object, and its first change gives the file its own copy (prepare_write)
             let mut created = created;
+            let mut reopened = reopened;
             if flags & oflags::O_TRUNC != 0 && store.held(ino)? {
                 make_private(cx, ino, Some(0))?;
-                if created.is_some() {
+                if created.is_some() || reopened.is_some() {
                     created = Some(store.open_object(ino, accmode != oflags::O_RDONLY)?);
+                    reopened = None;
                 }
             }
             let cow = accmode != oflags::O_RDONLY && store.held(ino)?;
-            let file = match created {
-                Some(f) => f,
-                None => store.open_object(ino, accmode != oflags::O_RDONLY && !cow)?,
+            let file = match (created, reopened) {
+                (Some(f), _) => f,
+                (None, Some((host, writable))) => {
+                    clone_or_reopen(&host, accmode != oflags::O_RDONLY && !writable && !cow)?
+                }
+                (None, None) => store.open_object(ino, accmode != oflags::O_RDONLY && !cow)?,
             };
+            if write {
+                reback_private_file_memfds(cx.kr(), ino, Some(&file));
+            }
             // Even with O_RDONLY, as on Linux (do_open truncates whatever the access mode),
             // through a writable handle of its own then
             if flags & oflags::O_TRUNC != 0 {
@@ -11173,6 +11196,7 @@ pub(super) fn truncate(cx: &mut Cx<'_>, path: u64, len: i64) -> SysResult {
             make_private(cx, ino, Some(len))?;
             remove_privs(cx, ino)?;
             let host = object(ino)?;
+            reback_private_file_memfds(cx.kr(), ino, Some(&host));
             let tmpfs = tmpfs_size(&vfs, &node, ino, &host)?;
             truncate_regular(cx, &vfs, ino, &host, len, tmpfs)?;
             if inotify::active(cx.kr()) {
@@ -12881,6 +12905,27 @@ fn executing_overlay(cx: &Cx<'_>, o: OvlId, real: Ino) -> bool {
                     .and_then(|exe| exe.ovl.as_ref())
                     .is_some_and(|(_, id, _)| *id == o)
         })
+}
+
+/// Re-backs any Direct Arena `memfd`-backed `PrivateFile` VMAs of `ino` before a writable open or
+/// path truncation mutates the file, so untouched clean pages continue observing file writes.
+fn reback_private_file_memfds(k: &Kernel, ino: Ino, host_file: Option<&std::fs::File>) {
+    use std::os::fd::AsRawFd;
+    if !crate::mm::any_private_file_memfd() {
+        return;
+    }
+    let host_id = host_file
+        .and_then(|f| appine_hal::fstat(f.as_raw_fd()).ok())
+        .map(|s| (s.st_dev, s.st_ino));
+    let mut seen = std::collections::HashSet::new();
+    for task in k.tasks.values() {
+        let mm = task.res.borrow().mm.clone();
+        if seen.insert(Rc::as_ptr(&mm))
+            && let Ok(mut m) = mm.try_borrow_mut()
+        {
+            m.reback_private_file_memfds(ino, host_id);
+        }
+    }
 }
 
 /// Whether `ino` is open for write (executing it is ETXTBSY).

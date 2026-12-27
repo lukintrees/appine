@@ -531,6 +531,12 @@ pub(super) fn mmap(
             .is_none()
             .then(|| canonical_reserve_key(cx, addr, len, prot, flags, kind))
             .flatten();
+        let allow_private_memfd = !(kind == flags::MAP_PRIVATE
+            && prot & prot::WRITE != 0
+            && (file.is_some_and(|(_, _, may_write)| may_write)
+                || label
+                    .as_ref()
+                    .is_some_and(|(_, ino)| *ino != 0 && super::fs::open_for_write(cx, *ino))));
         cx.mm_mut().map_with_canonical_key(
             addr,
             len,
@@ -539,6 +545,7 @@ pub(super) fn mmap(
             file,
             file_source,
             reserve_key,
+            allow_private_memfd,
         )?
     };
     drop(mapping_object);
@@ -647,6 +654,8 @@ pub(super) fn mremap(
         crate::ipc::reap_shm(cx.k());
         // Refill from the moved mapping's retained description, even after unlink.
         for mut r in refill {
+            let allow_private_memfd =
+                !(r.flags.no_memfd_promote || r.ino != 0 && super::fs::open_for_write(cx, r.ino));
             let mut mm = cx.mm_mut();
             match &r.file {
                 Some(f) => {
@@ -657,7 +666,16 @@ pub(super) fn mremap(
                         .take()
                         .map(FileSource::Tmpfs)
                         .or(r.ephemeral.then_some(FileSource::Ephemeral));
-                    mm.map(r.start, r.len, r.prot, flags, src, file_source)?;
+                    mm.map_with_canonical_key(
+                        r.start,
+                        r.len,
+                        r.prot,
+                        flags,
+                        src,
+                        file_source,
+                        None,
+                        allow_private_memfd,
+                    )?;
                     mm.label(r.start, r.len, r.name.take(), r.ino);
                     if let Some(mnt) = r.mnt {
                         mm.set_mnt(r.start, r.len, mnt);
@@ -728,13 +746,17 @@ fn reread(cx: &mut Cx<'_>, rereads: Vec<crate::mm::Reread>) -> Result<(), Errno>
     let vfs = cx.vfs()?;
     for r in rereads {
         let mut buf = vec![0u8; r.len as usize];
-        if let Some(f) = (r.ino != 0)
+        let opened = (r.ino != 0)
             .then(|| vfs.store().open_object(r.ino, false).ok())
-            .flatten()
-        {
+            .flatten();
+        let fd = opened
+            .as_ref()
+            .map(AsRawFd::as_raw_fd)
+            .or_else(|| r.file.as_ref().map(AsRawFd::as_raw_fd));
+        if let Some(fd) = fd {
             let mut at = 0;
             while at < buf.len() {
-                match appine_hal::pread(f.as_raw_fd(), &mut buf[at..], r.offset + at as u64) {
+                match appine_hal::pread(fd, &mut buf[at..], r.offset + at as u64) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => at += n,
                 }

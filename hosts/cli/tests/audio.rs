@@ -2,8 +2,8 @@
 //! test-only wall-clock-paced null audio backend (`PacedNullAudioBackend`), requiring neither host
 //! sound hardware nor CLI options on `appine-run`.
 //!
-//! Offline cases build `tests/guest/audio.c` statically with `musl-gcc` and run across both Tier 0
-//! and Tier 1 in per-test empty stores. An optional networked Alpine case (`APPINE_NETWORK_TESTS=1`)
+//! Offline cases build `tests/guest/audio.c` statically with `musl-gcc` and run across Tier 0,
+//! Tier 1, and (on 4 KiB-page hosts) Tier 2 in per-test empty stores. An optional networked Alpine case (`APPINE_NETWORK_TESTS=1`)
 //! exercises real `alsa-utils` (`aplay`, `amixer`, `speaker-test` RW/MMAP) and a compiled
 //! `libasound` (`-lasound`) test covering `snd_ctl`, `snd_pcm`, chmaps, and `snd_timer`.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -22,7 +22,13 @@ use appine_kernel::errno::Errno;
 use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
 
 const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const TIERS: [Tier; 2] = [Tier::Interpreter, Tier::Dbt];
+fn tiers() -> &'static [Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[Tier::Interpreter, Tier::Dbt, Tier::DirectArena]
+    } else {
+        &[Tier::Interpreter, Tier::Dbt]
+    }
+}
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -513,7 +519,7 @@ fn audio_devices_absent_without_backend() {
     let Some(bytes) = audio_guest_bytes() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let (status, text) = run_audio_guest(bytes, "absent", tier, None);
         assert_guest_ok(tier, status, &text);
     }
@@ -524,7 +530,7 @@ fn audio_alsa_guest_suite() {
     let Some(bytes) = audio_guest_bytes() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let backend = PacedNullAudioBackend::new();
         let (status, text) = run_audio_guest(bytes, "all", tier, Some(Arc::clone(&backend)));
         assert_guest_ok(tier, status, &text);
@@ -559,7 +565,7 @@ fn audio_waveform_gain_and_mute_scaling() {
     let Some(bytes) = audio_guest_bytes() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let backend = PacedNullAudioBackend::new();
         let (status, text) = run_audio_guest(bytes, "waveform", tier, Some(Arc::clone(&backend)));
         assert_guest_ok(tier, status, &text);
@@ -608,7 +614,7 @@ fn audio_capture_permission_denied() {
     let Some(bytes) = audio_guest_bytes() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let backend = PacedNullAudioBackend::new();
         backend.deny_capture(Errno::EACCES);
         let (status, text) =

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 14 claims independently verified — 12 confirmed, 1 partial patched, 1 external_unverifiable)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `reclaim_dbt_memory` also clears `native::clear_exec_cache()`)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: Direct Arena PSS deduplication in app_memory and measure_root_check via smaps_rollup with hysteresis watermark)
 
 ## Responsibilities
 
@@ -22,7 +22,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 
 ## Key types
 
-- `Oom` (`Kernel::oom`) — app-wide limit (`u64::MAX` disables), root `peak: Cell<u64>`, next poll `next: Option<Instant>` (`None` initially, after `recheck()`, or when all tasks sleep), last `victim: Option<(Weak<RefCell<ThreadGroup>>, Instant)>`, timed-out alive `stuck: Vec<Weak<RefCell<ThreadGroup>>>`, and `code_views: Option<Instant>`.
+- `Oom` (`Kernel::oom`) — app-wide limit (`u64::MAX` disables), root `peak: Cell<u64>`, `pss_watermark: Cell<u64>` (hysteresis upper bound for Direct Arena `smaps_rollup` peak refreshes), next poll `next: Option<Instant>` (`None` initially, after `recheck()`, or when all tasks sleep), last `victim: Option<(Weak<RefCell<ThreadGroup>>, Instant)>`, timed-out alive `stuck: Vec<Weak<RefCell<ThreadGroup>>>`, and `code_views: Option<Instant>`.
 - `Events` (`oom::Events`) — cgroup `memory.events` / `memory.events.local` counters (`high`, `max`, `oom`, `oom_kill`, `oom_group_kill`).
 - `SwapContext` (`oom.rs`, private) — per-scoring-pass swap mode: `Exact` (readable `/proc/self/pagemap`), `Zero` (unreadable pagemap and host `VmSwap == 0`), or `Fallback { host_swap_pages, total_cand, candidates }` (unreadable pagemap and host `VmSwap > 0`, caching `swappable_nonresident_pages()` per unique live `*const Mm`).
 - `RssPlan` (`mm.rs`, private) — `fixed` 4 KiB pages known without `mincore` (borrowed pages and `FileResidency`-cached pieces) plus sorted host `(addr, len)` `spans` merged across contiguous runs on measurement.
@@ -52,7 +52,7 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `oom::out_of_memory(k, (domain, used, limit))` — droppable reclaim, victim selection, `memory.oom.group` kills, and reaping (also called directly when lowering child `memory.max`).
 - `oom::handle_memory_high(k, id)` — records `high`, trims app-wide DBT memory, and reclaims subtree droppable pages (also called on direct `memory.high` write).
 - `oom::Oom::{measure, reset_peak, recheck}` — grows root peak, resets root peak to current footprint (or 0 on failure), or clears `next` for immediate recheck.
-- `oom::default_limit()` / `oom::app_memory()` — half of host physical RAM (`u64::MAX` if unreadable); host `MemoryUsage` (`RssAnon`, `RssShmem - written_code_bytes`, `VmSwap`).
+- `oom::default_limit()` / `oom::app_memory()` — half of host physical RAM (`u64::MAX` if unreadable); host `MemoryUsage` (prefers `/proc/self/smaps_rollup` `Pss_Anon`/`Pss_Shmem`/`SwapPss` via `memory_usage_pss` when `direct_arena::has_active_arenas()`, else `/proc/self/status` `RssAnon`, `RssShmem - written_code_bytes`, `VmSwap`).
 - `oom::proc_score(k, g)` — `/proc/<pid>/oom_score` (`0..=2000`).
 - `oom::will_free_mem(k, g)` — shared exiting-process predicate used by OOM reaping and `process_mrelease`.
 
@@ -83,11 +83,11 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 
 - Guest faults into host memory bypass the kernel layer while all guest processes share one host app process, so `kernel/oom` polls limits to avoid Android LMK killing the whole app.
 - `k.oom.limit` is initialized at boot from `MachineOptions.memory_limit`: `None` calls `default_limit()` (half of host RAM, or `u64::MAX` if 0); CLI `--memory-limit none` passes `Some(u64::MAX)`. Guests cannot write root `memory.max` (`EPERM`). Failed initial `footprint()` or a caught panic in `oom::check` permanently sets `k.oom.limit = u64::MAX` while child cgroup limits remain active.
-- Root usage (`footprint()`) is host `/proc/self/status` `RssAnon + RssShmem + VmSwap` (or `VmRSS` with 0 shmem on pre-4.5 hosts) minus `appine_engine::written_code_bytes()` from `RssShmem`, covering guest memory, translations, and kernel metadata while excluding host file cache. Child cgroups with the memory controller and numeric `memory.max` or `memory.high` use `cgroup::measure_memory` (`Usage`, updating `mem_peak`).
+- Root usage (`footprint()`) is `app_memory()` summed (`anon + shmem + swap`, excluding host file cache): when no Direct Arena is active, `fast_app_memory()` reads `/proc/self/status` (`RssAnon + RssShmem - written_code_bytes + VmSwap`, or `VmRSS` with 0 shmem on pre-4.5 hosts); when `direct_arena::has_active_arenas()`, `app_memory()` prefers `appine_hal::memory_usage_pss()` (`/proc/self/smaps_rollup` `Pss_Anon + Pss_Shmem + SwapPss`, deduplicating dual-mapped Direct Arena `memfd`s and W^X code views without subtracting `written_code_bytes` again, falling back to `fast_app_memory()` if unavailable). Child cgroups with the memory controller and numeric `memory.max` or `memory.high` use `cgroup::measure_memory` (`Usage`, updating `mem_peak`).
 - `oom::check` runs under BKL per timer-thread wakeup (followed by `cgroup::notify_changes`):
   1. Returns `None` immediately (without `stop_checks`) if `k.oom.limit == u64::MAX` and no child limits exist; returns `Some(next)` if `k.oom.next` is still in the future.
   2. Stops (`k.oom.next = None; return None`) when `shared.stop_checks(|| all_sleeping(k))` succeeds. Tasks set `sleeping = true` (`SeqCst`) in `Cx::wait`, `Cx::unlocked`, and fast-path `sleep`, clear `sleeping = false` (`SeqCst`) immediately on return from wait (in `Relock::drop`, `fast::sleep`, and panic catch blocks), and call `Shared::resume_checks()` at the top of the `task.rs` run loop when `!in_guest`.
-  3. Measures root via `measure_root`: notes peak, and if `used > limit`, runs `reclaim_dbt_memory()` (`trim_dbt_pool()` + `unmap_written_code()` + `native::clear_exec_cache()`) and resamples (falling back to `used` on read failure), then runs `reclaim_over_limit` (droppable reclaim across `ROOT` + resample).
+  3. Measures root via `measure_root_check`: without active Direct Arenas, runs `measure_root` on `fast_footprint`; with active Direct Arenas, checks `fast_footprint()` first and consults `footprint()` (`memory_usage_pss`) only when `fast > limit` or `fast > pss_watermark` (advancing `pss_watermark` by `max(fast / 16, 1 MiB)` and noting `peak` from PSS, reset to 0 by `reset_peak`). If the accurate sample still exceeds `limit`, runs `reclaim_dbt_memory()` (`trim_dbt_pool()` + `unmap_written_code()` + `native::clear_exec_cache()`) and resamples, then runs `reclaim_over_limit` (droppable reclaim across `ROOT` + resample).
   4. Iterates child `memory.max` limits until `over.is_some()` (root over-limit skips child `memory.max` checks; at most one OOM scope per round), reclaiming droppable pages and resampling on discard, caching `used` for `memory.high`.
   5. Iterates child `memory.high` limits (reusing cached samples). When `UNMAPPING == 0` and `note_memory_high_state` reports a new crossing or growth (`used > mem_high_last`; resets to 0 when `used <= high`), runs `handle_memory_high` (`high += 1`, `reclaim_dbt_memory`, subtree `reclaim_droppable`; never kills).
   6. Schedules `k.oom.next = Some(now + interval.max(now.elapsed() * 20))`, where `interval` is 5 ms above `3/4` of any limit and 20 ms otherwise.
@@ -148,12 +148,12 @@ Outside the module: VMAs and `shmem_like` (`kernel/mm`); host backing, `FileMaps
 - `kernel/mmu`: `unmap_or_clear_superpages`, `Mm::{shootdown, sync_except, arena_unmirror}`, executable `code_ranges`.
 - `kernel/cgroup`: `ROOT`, `memory_limits`, `memory_high_limits`, `measure_memory`, `note_memory_high_state`, `memory_event`, `oom_group`, `Cgroups::{path, is_within, get}`.
 - `kernel/signal`: `signal::group_exit`, `klog::printk`; `kernel/bug`: `bug::record_kill`, `KillReason::OutOfMemory`; `kernel/procfs`: `pseudo::comm_str`.
-- `hal` (`appine_hal`): `memory_usage`, `host_swap_bytes`, `memory_info`, `ram_and_swap`, `resident_pages`, `memfd_resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `pagemap_readable`, `page_size`.
+- `hal` (`appine_hal`): `memory_usage`, `memory_usage_pss`, `host_swap_bytes`, `memory_info`, `ram_and_swap`, `resident_pages`, `memfd_resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `pagemap_readable`, `page_size`.
 - `engine/dbt` (`appine_engine`): `written_code_bytes`, `unmap_written_code`, `trim_dbt_pool`.
 
 ## Invariants and gotchas
 
-- Root OOM checks measure host app anonymous+shmem+swap memory (`RssAnon + RssShmem - written_code_bytes + VmSwap`, excluding host file cache), whereas child cgroups and victim scores measure guest VMAs (including file pages; shared pages once per cgroup via `Usage`, once per process in scores, with swap in scores only).
+- Root OOM checks measure host app anonymous+shmem+swap memory (`Pss_Anon + Pss_Shmem + SwapPss` when Direct Arenas are active, else `RssAnon + RssShmem - written_code_bytes + VmSwap`, excluding host file cache), whereas child cgroups and victim scores measure guest VMAs (including file pages; shared pages once per cgroup via `Usage`, once per process in scores, with swap in scores only; `swap_context` and `proc_score` read `host_swap_bytes()` directly without triggering `smaps_rollup`).
 - `resident_in`, `resident_split`, and `plan` exclude borrowed extents from the borrower's own host scans (`Cow::borrowed_pages` counts in full for RSS, `resident_in` checks owner host residency, `Usage` unions host spans).
 - `touched_windows` and `swappable_nonresident_pages` rely on every non-zero private anonymous page having a soft-MMU or CoW entry, and on `Vma::present_run` being shrunk or cleared on every unmap, discard, or split.
 - Guest faults do not enter the kernel layer and Tier 1 can dirty gigabytes/sec, so polling limits need headroom. Polling skips `memory.max` kills and `memory.high` events while `UNMAPPING != 0`, whereas direct `memory.max`/`memory.high` writes bypass `UNMAPPING`.

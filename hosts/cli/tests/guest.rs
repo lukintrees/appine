@@ -1,7 +1,7 @@
 //! End-to-end tests: tests/guest/*.S are assembled into static ELFs with the host `cc`, and
 //! tests/guest/*.c are compiled into programs statically linked with musl by `musl-gcc`, then they
-//! are run by appine-run. Each test case runs under Tier 0 and under Tier 1 separately, and the
-//! results must be the same.
+//! are run by appine-run. Each test case runs under Tier 0, Tier 1, and (on 4 KiB-page hosts)
+//! Tier 2 separately, and the results must be the same.
 //!
 //! Without musl-gcc (Debian/Ubuntu's musl-tools) the C programs are skipped; with
 //! `APPINE_REQUIRE_MUSL=1` (as CI sets) that becomes a failure.
@@ -13,7 +13,25 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const TIERS: [&str; 2] = ["0", "1"];
+fn tiers() -> &'static [&'static str] {
+    if appine_kernel::direct_arena_supported() {
+        &["0", "1", "2"]
+    } else {
+        &["0", "1"]
+    }
+}
+
+fn machine_tiers() -> &'static [appine_kernel::Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[
+            appine_kernel::Tier::Interpreter,
+            appine_kernel::Tier::Dbt,
+            appine_kernel::Tier::DirectArena,
+        ]
+    } else {
+        &[appine_kernel::Tier::Interpreter, appine_kernel::Tier::Dbt]
+    }
+}
 
 #[test]
 fn hello_world() {
@@ -904,7 +922,7 @@ fn bugs_kill_only_the_guest_process() {
     let Some(program) = build_c_guest("bugs") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .env("APPINE_TEST_HOOKS", "1")
@@ -961,7 +979,7 @@ fn clock_jumps_wake_wall_clock_waiters() {
     let Some(program) = build_c_guest("clockjump") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .env("APPINE_TEST_HOOKS", "1")
@@ -990,7 +1008,7 @@ fn host_calls_survive_kernel_bugs() {
     // afterwards. A spawn whose thread cannot start fails without leaving its process or the
     // console's session behind
     use appine_kernel::errno::Errno;
-    use appine_kernel::{ExitStatus, KillReason, Machine, MachineOptions, RunError, Stdio, Tier};
+    use appine_kernel::{ExitStatus, KillReason, Machine, MachineOptions, RunError, Stdio};
     use std::os::unix::ffi::OsStrExt;
     if !cfg!(debug_assertions) {
         return;
@@ -1030,7 +1048,7 @@ fn host_calls_survive_kernel_bugs() {
         };
         (String::from_utf8(out).unwrap(), end)
     };
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in machine_tiers() {
         let machine = Machine::start(&MachineOptions {
             tier,
             native_guest: None,
@@ -1387,7 +1405,7 @@ fn memory_limit_and_thread_limits() {
     let Some(program) = build_c_guest("limits") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier, "--memory-limit", "256M"])
             .arg(&program)
@@ -1421,7 +1439,7 @@ fn main_stack_grows_up_to_rlimit_stack() {
     let Some(program) = build_c_guest("stack") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -1452,7 +1470,7 @@ fn shootdowns_wait_only_for_threads_they_kicked() {
     let Some(program) = build_c_guest("cowspin") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -1482,7 +1500,7 @@ fn mprotect_never_makes_copy_on_write_pages_writable() {
     let Some(program) = build_c_guest("cowprot") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -1501,7 +1519,7 @@ fn ipc_timers_credentials_and_scheduling() {
     let Some(program) = build_c_guest("posix") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -1530,7 +1548,7 @@ fn self_modifying_code() {
     let Some(program) = build_c_guest("jit") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -1565,7 +1583,7 @@ fn readv_on_host_stdin_returns_what_has_arrived() {
     let Some(program) = build_c_guest("stdinreadv") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier, "--no-pty"])
             .arg(&program)
@@ -1609,7 +1627,7 @@ fn host_stdio_positional_io_and_interruptible_writes() {
     let Some(program) = build_c_guest("hoststdio") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         // 1. Regular host files on stdin and stdout support pread/pwrite/preadv/pwritev.
         let (_, in_path) = output(&format!("hoststdio-in-t{tier}"));
         let (_, out_path) = output(&format!("hoststdio-out-t{tier}"));
@@ -1689,7 +1707,7 @@ fn deleted_held_file_releases_share_on_close() {
         .expect("tar failed");
     assert!(tar.success());
 
-    for tier in TIERS {
+    for &tier in tiers() {
         let (_, store) = output(&format!("share-release-store-t{tier}"));
         let _ = std::fs::remove_dir_all(&store);
         appine_kernel::import_rootfs(&store, &tar_path).unwrap();
@@ -1736,7 +1754,7 @@ fn run_c_guest_with(name: &str, args: &[&str], test_hooks: bool) {
     let Some(program) = build_c_guest(name) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut run = Command::new(env!("CARGO_BIN_EXE_appine-run"));
         if test_hooks {
             run.env("APPINE_TEST_HOOKS", "1");
@@ -1777,7 +1795,7 @@ fn run_guest_in_empty_rootfs(name: &str) {
     let _cleanup = TempPaths(vec![empty_dir.clone(), tar_path.clone()]);
     create_empty_rootfs_tar(&empty_dir, &tar_path);
     let guest_path = format!("/{name}");
-    for tier in TIERS {
+    for &tier in tiers() {
         let (_, store) = output(&format!("{name}-store-t{tier}"));
         let _ = std::fs::remove_dir_all(&store);
         appine_kernel::import_rootfs(&store, &tar_path).unwrap();
@@ -1843,12 +1861,12 @@ fn sig_ptrace_tty_regressions() {
 #[test]
 fn sig_ptrace_tty_console_write_after_end() {
     use appine_kernel::errno::Errno;
-    use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
+    use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio};
     use std::os::unix::ffi::OsStrExt;
 
     let hello = build_guest("hello");
     let path = hello.as_os_str().as_bytes().to_vec();
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in machine_tiers() {
         let machine = Machine::start(&MachineOptions {
             tier,
             native_guest: None,
@@ -1993,7 +2011,7 @@ fn doomed_elf_fails_to_spawn() {
 /// Runs a guest program once under each tier, returning (tier, output).
 fn run(name: &str, args: &[&str]) -> Vec<(&'static str, Output)> {
     let program = build_guest(name);
-    TIERS
+    tiers()
         .iter()
         .map(|&tier| {
             let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))

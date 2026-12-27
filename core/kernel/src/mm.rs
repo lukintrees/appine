@@ -217,13 +217,25 @@ pub enum Backing {
 /// A piece of a private file mapping whose written pages `MADV_DONTNEED` dropped but whose host
 /// memory could not simply be given back to the host file ([`Mm::discard_range`]): the caller reads it
 /// from the file again (zeros past the end of the file) and stores it with [`Mm::fill_private`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Reread {
     pub addr: u64,
     pub len: u64,
     /// The mapped file's inode in the store (0 if unknown) and the file offset at `addr`.
     pub ino: u64,
     pub offset: u64,
+    /// Retained host descriptor for the mapped file, used when `ino == 0` (such as `memfd_create`)
+    /// or when the store inode has been unlinked.
+    pub file: Option<Rc<OwnedFd>>,
+}
+
+static SAW_PRIVATE_FILE_MEMFD: AtomicBool = AtomicBool::new(false);
+
+/// Fast process-wide gate: true once any address space has materialized a `memfd`-backed
+/// `PrivateFile` VMA for Direct Arena.
+#[inline]
+pub(crate) fn any_private_file_memfd() -> bool {
+    SAW_PRIVATE_FILE_MEMFD.load(Ordering::Relaxed)
 }
 
 /// Non-lock VMA flags preserved on the remnant left at the old address by `mremap(MREMAP_DONTUNMAP)`.
@@ -235,6 +247,7 @@ pub struct VmaFlags {
     dontfork: bool,
     growsdown: bool,
     noreserve: bool,
+    pub(crate) no_memfd_promote: bool,
     anon: u64,
     accounted: bool,
 }
@@ -248,6 +261,7 @@ impl VmaFlags {
             dontfork: v.dontfork,
             growsdown: v.growsdown,
             noreserve: v.noreserve,
+            no_memfd_promote: v.no_memfd_promote,
             anon: v.anon,
             accounted: v.accounted,
         }
@@ -261,6 +275,7 @@ impl VmaFlags {
         v.dontfork = self.dontfork;
         v.growsdown = self.growsdown;
         v.noreserve = self.noreserve;
+        v.no_memfd_promote = self.no_memfd_promote;
         v.anon = self.anon;
         v.accounted = self.accounted;
     }
@@ -1300,6 +1315,9 @@ struct Vma {
     dontfork: bool,
     /// `MAP_NORESERVE`: not counted in the commit ([`Mm::commit_too_big`]).
     noreserve: bool,
+    /// Disables Direct Arena `memfd` promotion for this `PrivateFile` VMA (set when the underlying
+    /// file is opened for writing or truncated so clean pages stay file-backed and reflect writes).
+    no_memfd_promote: bool,
     sealed: bool,
     /// Private anonymous pages the kernel may discard under guest memory pressure.
     droppable: bool,
@@ -1819,6 +1837,8 @@ pub struct Mm {
     /// Whether this address space has previously held a Direct Arena lease (reversibly evicted
     /// owners count as warm immediately upon waking).
     arena_ever_attached: bool,
+    /// Whether this address space may contain any Direct Arena `memfd`-backed `PrivateFile` VMAs.
+    has_private_file_memfds: bool,
     /// Host helper PID when this address space runs under the Native Execution Backend.
     native_pid: Option<i32>,
     /// Lightweight guest metadata & pinned GPU/audio mappings for native processes (keyed by start VA).
@@ -1933,6 +1953,7 @@ impl Mm {
             arena_created_ms: 0,
             arena_next_promote_ms: 0,
             arena_ever_attached: false,
+            has_private_file_memfds: false,
             native_pid: None,
             native_maps: BTreeMap::new(),
             native_unmap_tombstones: std::collections::VecDeque::new(),
@@ -6555,7 +6576,7 @@ impl Mm {
         file: Option<(i32, u64, bool)>,
         source: Option<FileSource>,
     ) -> Result<u64, Errno> {
-        self.map_with_canonical_key(addr, len, prot, flags, file, source, None)
+        self.map_with_canonical_key(addr, len, prot, flags, file, source, None, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6568,6 +6589,7 @@ impl Mm {
         file: Option<(i32, u64, bool)>,
         source: Option<FileSource>,
         reserve_canonical_key: Option<u64>,
+        allow_private_memfd: bool,
     ) -> Result<u64, Errno> {
         let pinned = matches!(source, Some(FileSource::PinnedStore | FileSource::Tmpfs(_)));
         let ephemeral = matches!(source, Some(FileSource::Ephemeral));
@@ -6720,11 +6742,13 @@ impl Mm {
             None => len,
         };
         let (region, host) = if prot & prot::WRITE != 0
+            && allow_private_memfd
             && !cached
             && !region.is_memfd()
             && self.private_file_memfd_eligible(backing, fill.is_some(), tmpfs.is_some(), len)
             && let Some(m) = Self::make_private_file_memfd(host, len, file_len, false)
         {
+            self.has_private_file_memfds = true;
             drop(region);
             m
         } else {
@@ -6755,6 +6779,7 @@ impl Mm {
         v.locked = !droppable && (v.locked || flags & flags::MAP_LOCKED != 0);
         v.growsdown = backing == Backing::Anonymous && flags & flags::MAP_GROWSDOWN != 0;
         v.noreserve = noreserve;
+        v.no_memfd_promote = backing == Backing::PrivateFile && !allow_private_memfd;
         v.accounted &= !v.noreserve;
         let has_fill = fill.is_some();
         v.fill = fill;
@@ -8878,12 +8903,14 @@ impl Mm {
                         cursor = stop;
                         continue;
                     }
-                    let base = v.file_id.map_or(0, |f| f.2) + (cursor - s);
+                    let base = v.offset() + (cursor - s);
+                    let file = v.file.as_ref().map(|(f, _)| f.clone());
                     let reread = |a: u64, l: u64| Reread {
                         addr: a,
                         len: l,
                         ino: v.ino,
                         offset: base + (a - cursor),
+                        file: file.clone(),
                     };
                     if v.region.anonymous.is_none() && !v.region.is_memfd() {
                         // A host private file mapping: the host drops its copies of whole host
@@ -9809,6 +9836,7 @@ impl Mm {
             child.arena_activity = Some(Arc::new(ArenaActivity::new(now_ms)));
         }
         child.fills = self.fills;
+        child.has_private_file_memfds = self.has_private_file_memfds;
         child.start_stack = self.start_stack;
         child.stack_low = self.stack_low;
         let spare: BTreeMap<u64, u64> = self
@@ -11451,7 +11479,135 @@ impl Mm {
 
     #[inline]
     fn vma_private_file_memfd_eligible(&self, v: &Vma) -> bool {
-        self.private_file_memfd_eligible(v.backing, v.fill.is_some(), v.tmpfs().is_some(), v.len)
+        !v.no_memfd_promote
+            && self.private_file_memfd_eligible(
+                v.backing,
+                v.fill.is_some(),
+                v.tmpfs().is_some(),
+                v.len,
+            )
+    }
+
+    /// Re-backs any Direct Arena `memfd`-backed `PrivateFile` VMA mapping `ino` (or host inode
+    /// `host_id`) to a standard host `MAP_PRIVATE` file mapping before a writer mutates the file.
+    ///
+    /// Compares each 4 KiB page against the pre-write host file and copies only modified pages into
+    /// the fresh host `MAP_PRIVATE` mapping so private writes survive while untouched clean pages
+    /// remain file-backed and observe subsequent `write`/`pwrite`/`truncate` updates (Linux
+    /// `MAP_PRIVATE` semantics).
+    pub(crate) fn reback_private_file_memfds(&mut self, ino: u64, host_id: Option<(u64, u64)>) {
+        use std::os::fd::AsRawFd;
+        if !self.has_private_file_memfds {
+            return;
+        }
+        let matches: Vec<u64> = self
+            .vmas
+            .iter()
+            .filter(|(_, v)| {
+                v.is_memfd_private_file()
+                    && v.file.is_some()
+                    && ((ino != 0 && v.ino == ino)
+                        || host_id.is_some_and(|(d, i)| {
+                            v.file_id.is_some_and(|(vd, vi, _)| vd == d && vi == i)
+                        }))
+            })
+            .map(|(&s, _)| s)
+            .collect();
+        if matches.is_empty() {
+            return;
+        }
+        if self.shared_with_others() {
+            self.quiesce_except(None);
+        }
+        let mut changed = false;
+        for s in matches {
+            let (fd, offset, len, compare_end, has_writes, eager, p, old_host) = {
+                let Some(v) = self.vmas.get(&s) else {
+                    continue;
+                };
+                if !v.is_memfd_private_file() {
+                    continue;
+                }
+                let Some((ref f, off)) = v.file else {
+                    continue;
+                };
+                let compare_end = page_up(v.contents_len()).unwrap_or(v.len).min(v.len);
+                (
+                    f.as_raw_fd(),
+                    off,
+                    v.len,
+                    compare_end,
+                    v.written.get() || v.region.is_memfd_written(),
+                    v.eager_len(),
+                    v.prefill_prot(),
+                    v.host,
+                )
+            };
+            let Ok(host_len) = usize::try_from(len) else {
+                continue;
+            };
+            let Ok(m) = appine_hal::map_file(fd, offset, host_len, false, true) else {
+                continue;
+            };
+            if mmu_prepare_unmap(&mut self.mmu, s, len).is_err() {
+                // SAFETY: `m` was just returned by `appine_hal::map_file` and not yet owned.
+                unsafe { appine_hal::unmap(m.base, m.len) };
+                continue;
+            }
+            let region = HostRegion::file(m.base, m.len);
+            let fresh_ptr = m.ptr;
+            // Preserve only pages whose contents diverge from the pre-write file (including tail
+            // bytes on a partial last file page), leaving untouched pages file-backed.
+            let mut copied_offsets = Vec::new();
+            if has_writes {
+                let mut off = 0u64;
+                while off < compare_end {
+                    let n = (compare_end - off).min(PAGE_SIZE) as usize;
+                    // SAFETY: `off + n <= page_up(contents_len).min(len)`, within both the memfd
+                    // and the valid in-EOF page range of the fresh host file mapping.
+                    unsafe {
+                        let src =
+                            std::slice::from_raw_parts(old_host.as_ptr().add(off as usize), n);
+                        let dst =
+                            std::slice::from_raw_parts_mut(fresh_ptr.as_ptr().add(off as usize), n);
+                        if src != dst {
+                            dst.copy_from_slice(src);
+                            copied_offsets.push(offset + off);
+                        }
+                    }
+                    off += PAGE_SIZE;
+                }
+            }
+            self.arena_unmirror(s, len);
+            self.mmu
+                .unmap(s, len)
+                .expect("pre-demoted reback_private_file_memfds range");
+            Self::prefill_pages(&mut self.mmu, s, fresh_ptr, eager, p, true);
+            let v = self.vmas.get_mut(&s).unwrap();
+            let old = std::mem::replace(&mut v.region, region);
+            v.host = fresh_ptr;
+            v.cow = false;
+            v.no_memfd_promote = true;
+            v.present_run.set((0, 0));
+            v.relro_hash.set(None);
+            v.ro_prefilled.set(false);
+            if !copied_offsets.is_empty() {
+                v.written.set(true);
+                if let Some(pages) = &v.pages {
+                    let mut copied = pages.copied.borrow_mut();
+                    for file_off in copied_offsets {
+                        copied.insert(pages.page_start(file_off));
+                    }
+                }
+            }
+            self.graveyard.push(old);
+            self.dirty = true;
+            changed = true;
+        }
+        if changed {
+            self.has_private_file_memfds = self.vmas.values().any(Vma::is_memfd_private_file);
+            self.sync_except(None);
+        }
     }
 
     fn vma_has_private_writes(v: &Vma) -> bool {
@@ -11478,6 +11634,7 @@ impl Mm {
                 v.contents_len(),
                 Self::vma_has_private_writes(v),
             ) {
+            self.has_private_file_memfds = true;
             m
         } else {
             Self::copy_private_file(v, None, None)?
@@ -11590,6 +11747,7 @@ impl Mm {
             unsafe { copy_nonzero_pages(src.as_ptr(), base.as_ptr(), n, None) };
         }
         let region = HostRegion::memfd_alloc(alloc, host_len, true);
+        SAW_PRIVATE_FILE_MEMFD.store(true, Ordering::Relaxed);
         if initial_written {
             region.mark_memfd_written();
         }
@@ -11680,6 +11838,7 @@ impl Mm {
             wipeonfork: false,
             dontfork: false,
             noreserve: false,
+            no_memfd_promote: false,
             anon: 0,
             accounted: backing != Backing::Shared && prot & prot::WRITE != 0,
             anon_pgoff: start / PAGE_SIZE,

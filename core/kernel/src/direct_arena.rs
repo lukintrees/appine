@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -585,6 +585,13 @@ static POOL: Mutex<ArenaPool> = Mutex::new(ArenaPool {
 });
 
 static LOGGED_FIRST_ACTIVATE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_LEASES: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether at least one Direct Arena window is currently leased in this host process.
+#[inline]
+pub(crate) fn has_active_arenas() -> bool {
+    ACTIVE_LEASES.load(Ordering::Relaxed) != 0
+}
 
 fn reserve_superblock_raw(sb_size: u64) -> Option<u64> {
     let total = sb_size.checked_add(2 * GUARD_BYTES)? as usize;
@@ -1026,6 +1033,7 @@ impl ArenaLease {
                 size >> 30
             ));
         }
+        ACTIVE_LEASES.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             sb_id,
             base,
@@ -1603,6 +1611,7 @@ impl ArenaLease {
 
 impl Drop for ArenaLease {
     fn drop(&mut self) {
+        ACTIVE_LEASES.fetch_sub(1, Ordering::Relaxed);
         if self.unmirror_all() {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             pool.release(self.sb_id, self.base, self.order);

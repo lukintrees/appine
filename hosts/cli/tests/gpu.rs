@@ -1,5 +1,6 @@
 //! The render node's PRIME and dma-buf ABI end to end: `tests/guest/prime.c`, built statically
-//! with `musl-gcc`, runs on Tier 0 and Tier 1 in an empty store against a fake renderer passed to
+//! with `musl-gcc`, runs on Tier 0, Tier 1, and (on 4 KiB-page hosts) Tier 2 in an empty store
+//! against a fake renderer passed to
 //! [`Machine::start_with_devices`], once with the renderer's dma-buf switch off ("prime off") and
 //! once with it on ("prime on"). The fake counts what it still holds, so a run that leaks a
 //! resource or a buffer past the guest's exit fails.
@@ -20,7 +21,13 @@ use appine_kernel::gpu::{
 use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
 
 const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const TIERS: [Tier; 2] = [Tier::Interpreter, Tier::Dbt];
+fn tiers() -> &'static [Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[Tier::Interpreter, Tier::Dbt, Tier::DirectArena]
+    } else {
+        &[Tier::Interpreter, Tier::Dbt]
+    }
+}
 
 // ---- The fake renderer ----
 
@@ -237,7 +244,7 @@ fn run_prime(mode: &str, dmabuf: bool) {
     let Some(bytes) = prime_guest() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let store = make_empty_store(&format!("prime-{mode}-{tier:?}"));
         appine_kernel::write_file(&store.0, "/prime", bytes, 0o755, true, 0, 0).unwrap();
         let options = MachineOptions {

@@ -4,6 +4,8 @@
 > See `.agents/decisions/harness/cli.md` for the paired decision history (pre-split decisions D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41 stay in `.agents/decisions/harness.md`).
 >
 > Verified: 2026-12-27 (full refresh: 12 claims independently verified — 11 confirmed, 1 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: enabled Tier 2 Direct Arena across all 8 CLI integration test suites when direct_arena_supported())
 
 ## Responsibilities
 
@@ -36,8 +38,8 @@ Owns `hosts/cli/` and `tests/guest/`: the `appine-run` CLI frontend (option pars
 ### Cargo integration suites (`hosts/cli/tests/*.rs`)
 
 - `guest.rs` (54 tests; consumes 44 files in `tests/guest/` = 7 `.S`, 36 `.c`, `sockfilter.h`): builds `.S` via `$CC`/`cc -nostdlib -static -no-pie` and `.c` via `musl-gcc -static -O2 -Wall -Wextra -Werror -pthread`, covering CLI/ELF validation (3, incl. `--tier=7`, `--native-guest` pairing, missing helper exit 126, missing program exit 127, hand-crafted doomed ELF exit 126), Tier 3 native execution (3: `tier3_native_exec_runs_below_256gib_with_getpid_and_fork`, `tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps`, `tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent`, building `core/kernel/native_guest/{guest.c,guest_asm.S}` via `build_native_guest_helper` / `FREESTANDING_PIE_FLAGS` and testing `APPINE_NATIVE_EXEC=0` DBT fallback), `.S` tests (7), host-path C tests (4), custom CLI C tests (9: limits, stack, cowspin, cowprot, posix, jit, stdinreadv, hoststdio, `deleted_held_file_releases_share_on_close`), empty-rootfs regressions (20, incl. overlay, ptrace, FUSE, store relatime), direct `Machine` console EOF test (1), and `cfg!(debug_assertions)` fault-injection/watchdog tests (7, incl. self-reexec `APPINE_TEST_HOOKS=1` `Machine` tests).
-- `rootfs.rs` (75 tests; 10 `.c` files): shares one `OnceLock` imported Alpine store (`APPINE_ROOTFS_TARBALL` or newest `target/rootfs/alpine-minirootfs-*-aarch64.tar.gz`) covering busybox, `uname` (`6.12.0-appine`), coredumps, syscalls/sysctls/`dmesg`/reflink/crashlog, `Machine` multi-console/password/`--init`/low-ports/OOM/`browse_changing` + `hostclone`, backup `--export`/`--import`, Tier 1 code-cache sharing, PTY `Interactive`, and `APPINE_NETWORK_TESTS=1` (60 Tier 0+1, 3 Tier 0, 9 Tier 1, 1 omitted-`--tier` `--pty`, 2 no-guest).
-- `audio.rs` (5 tests: 4 offline Tier 0+1, 1 networked Tier 1), `display.rs` (2 tests, Tier 0+1), `gpu.rs` (2 tests, Tier 0+1: `dmabuf` switch off/on asserting 0 kills and 0 leaked `Live` resources/buffers), `wayland.rs` (1 test, Tier 0+1), `wayland_apps.rs` (4 tests gated on `APPINE_REQUIRE_WAYLAND_APPS=1` sharing `STORE_LOCK`-serialized `.stamp`-cached store with embedded `appine-x11.sh`: `weston-simple-shm` & `wl-copy`/`wl-paste` Tier 0+1, `foot` & rootful `Xwayland` Tier 1), and `bench.rs` (1 test comparing native vs Tier 0/1 across `appine_bench::PROGRAMS`).
+- `rootfs.rs` (75 tests; 10 `.c` files): shares one `OnceLock` imported Alpine store (`APPINE_ROOTFS_TARBALL` or newest `target/rootfs/alpine-minirootfs-*-aarch64.tar.gz`) covering busybox, `uname` (`6.12.0-appine`), coredumps, syscalls/sysctls/`dmesg`/reflink/crashlog, `Machine` multi-console/password/`--init`/low-ports/OOM/`browse_changing` + `hostclone`, backup `--export`/`--import`, Tier 1 code-cache sharing, PTY `Interactive`, and `APPINE_NETWORK_TESTS=1` (60 Tier 0+1+2 when `direct_arena_supported()`, 3 Tier 0, 9 Tier 1, 1 omitted-`--tier` `--pty`, 2 no-guest; `rlimit_stack_at_execve_sets_the_stack_and_layout` verifies 4 GiB compact layout invariants on Tier 2).
+- `audio.rs` (5 tests: 4 offline Tier 0+1+2, 1 networked Tier 1), `display.rs` (2 tests, Tier 0+1+2), `gpu.rs` (2 tests, Tier 0+1+2: `dmabuf` switch off/on asserting 0 kills and 0 leaked `Live` resources/buffers), `wayland.rs` (1 test, Tier 0+1+2), `wayland_apps.rs` (4 tests gated on `APPINE_REQUIRE_WAYLAND_APPS=1` sharing `STORE_LOCK`-serialized `.stamp`-cached store with embedded `appine-x11.sh`: `weston-simple-shm` & `wl-copy`/`wl-paste` Tier 0+1+2, `foot` & rootful `Xwayland` Tier 1), and `bench.rs` (1 test comparing native vs Tier 0/1/2 across `appine_bench::PROGRAMS`).
 
 ## Dependencies (inbound / outbound)
 
@@ -53,12 +55,12 @@ Owns `hosts/cli/` and `tests/guest/`: the `appine-run` CLI frontend (option pars
 
 - `default = ["borrow-check"]` enables borrow checking in release `appine-run` builds used by difftest/LTP/surveys.
 - Missing `musl-gcc` / rootfs skips tests unless `APPINE_REQUIRE_MUSL=1` / `APPINE_REQUIRE_ROOTFS=1` (`audio.rs` network test and `wayland_apps.rs` panic directly if enabled without a tarball); Tier 3 tests skip if no C compiler (`$CC`/`cc`/`clang`) is found; `wayland_apps` requires `APPINE_REQUIRE_WAYLAND_APPS=1`; networked tests require `APPINE_NETWORK_TESTS=1`; debug-hook tests return silently when `!cfg!(debug_assertions)`.
-- None of the 8 cargo integration suites execute `--tier 2` / `Tier::DirectArena`, and Tier 3 (`--tier 3`) is covered only by CLI option validation and the 3 `tier3_*` tests in `guest.rs`.
+- All 8 cargo integration suites (`audio`, `bench`, `display`, `gpu`, `guest`, `rootfs`, `wayland`, `wayland_apps`) include Tier 2 (`--tier 2` / `Tier::DirectArena`) automatically when `appine_kernel::direct_arena_supported()` is true (4 KiB host pages); Tier 3 (`--tier 3`) is covered by CLI option validation and the 3 `tier3_*` tests in `guest.rs`.
 - `ConsoleCapture::drop` closes the console before joining the reader thread to avoid unwind deadlocks, and parallel guest compilers in `guest.rs`, `audio.rs`, `display.rs`, `gpu.rs`, and `wayland.rs` write to PID+counter temp paths and atomically rename before execution (whereas `rootfs.rs`'s `build_static` compiles directly to `rootfs-<name>` without temp-path rename); `wayland_apps.rs` serializes shared store mutation under `STORE_LOCK`.
 
 ## Open questions
 
-- Should `--import` / `--export` install `stop_notifier` handlers or reject trailing positional args, and should Tier 2 (`--tier 2`) be added to `TIERS` where 4 KiB host pages apply?
+- Should `--import` / `--export` install `stop_notifier` handlers or reject trailing positional args?
 
 ## To verify
 

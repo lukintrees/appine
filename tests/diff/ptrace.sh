@@ -904,8 +904,8 @@ gcc -O1 -o tracer tracer.c -lpthread
 # strace: addresses, pids and the number of environment variables differ between the two sides,
 # so the outputs are compared after normalization
 norm() {
-    sed -E 's/0x[0-9a-f]+/ADDR/g; s/\/\* [0-9]+ vars \*\//VARS/; s/(si_pid|si_uid)=[0-9]+/\1=N/g' |
-        sed -E 's/^(getpid|getppid|gettid|set_tid_address|clone|wait4)\((.*)\) += [0-9]+$/\1(\2) = PID/' |
+    sed -E 's/0x[0-9a-f]+/ADDR/g; s/\/\* [0-9]+ vars \*\//VARS/; s/(si_pid|si_uid)=[0-9]+/\1=N/g; s/\) += /) = /' |
+        sed -E 's/^(getpid|getppid|gettid|set_tid_address|clone|wait4)\((.*)\) = [0-9]+$/\1(\2) = PID/' |
         sed -E 's/^tkill\([0-9]+/tkill(TID/'
 }
 cat > sig.c <<'C'

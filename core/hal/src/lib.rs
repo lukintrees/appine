@@ -1203,6 +1203,44 @@ pub fn memory_usage() -> Option<MemoryUsage> {
     })
 }
 
+/// `/proc/self/smaps_rollup`, opened once.
+fn smaps_rollup_file() -> Option<&'static std::fs::File> {
+    static SMAPS_ROLLUP: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    SMAPS_ROLLUP
+        .get_or_init(|| std::fs::File::open("/proc/self/smaps_rollup").ok())
+        .as_ref()
+}
+
+/// Reads `/proc/self/smaps_rollup` from offset 0 (regenerating the rolled-up counters).
+fn read_smaps_rollup(buf: &mut [u8; 4096]) -> Option<&[u8]> {
+    use std::os::unix::fs::FileExt;
+    let n = smaps_rollup_file()?.read_at(buf, 0).ok()?;
+    Some(&buf[..n])
+}
+
+/// Proportional anonymous + shmem + swap memory used by the host process (bytes) from
+/// `/proc/self/smaps_rollup` (`Pss_Anon`, `Pss_Shmem`, `SwapPss` / `Swap`).
+///
+/// Unlike `/proc/self/status` `RssShmem`, `Pss_Shmem` deduplicates pages mapped multiple times
+/// within the same host process (such as Tier 2 Direct Arena `memfd` mirrors alongside
+/// `HostRegion` views and W^X code-cache aliases), reporting each unique resident page once.
+/// Returns `None` when `/proc/self/smaps_rollup` cannot be read or lacks `Pss_Anon`/`Pss_Shmem`
+/// (Linux < 5.0).
+pub fn memory_usage_pss() -> Option<MemoryUsage> {
+    let mut buf = [0u8; 4096];
+    let slice = read_smaps_rollup(&mut buf)?;
+    let anon = status_kb_field(slice, b"Pss_Anon:")?;
+    let shmem = status_kb_field(slice, b"Pss_Shmem:")?;
+    let swap = status_kb_field(slice, b"SwapPss:")
+        .or_else(|| status_kb_field(slice, b"Swap:"))
+        .unwrap_or(0);
+    Some(MemoryUsage {
+        anon: anon * 1024,
+        shmem: shmem * 1024,
+        swap: swap * 1024,
+    })
+}
+
 /// The host process's exact `VmSwap` in bytes from `/proc/self/status`. Returns `None` when
 /// `/proc/self/status` cannot be read or does not report a `VmSwap:` line (so callers never
 /// mistake a truncated read for zero swap).
@@ -2903,5 +2941,69 @@ mod tests {
         if let (Some(usage), Some(swap)) = (memory_usage(), host_swap_bytes()) {
             assert_eq!(swap, usage.swap);
         }
+    }
+
+    #[test]
+    fn memory_usage_pss_deduplicates_dual_mapped_memfd() {
+        use std::os::fd::AsRawFd;
+        let Some(base_rss) = memory_usage() else {
+            return;
+        };
+        let Some(base_pss) = memory_usage_pss() else {
+            return;
+        };
+        let page = page_size();
+        let len = 4 * 1024 * 1024; // 4 MiB
+        let fd = memfd(c"pss-dedup-test").unwrap();
+        let m1 = map_memfd(fd.as_raw_fd(), len).unwrap();
+        // SAFETY: maps the same memfd a second time with MAP_SHARED to mirror Direct Arena aliasing.
+        let m2_raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(m2_raw, libc::MAP_FAILED);
+        let m2 = std::ptr::NonNull::new(m2_raw.cast::<u8>()).unwrap();
+        for off in (0..len).step_by(page) {
+            unsafe {
+                std::ptr::write_volatile(m1.as_ptr().add(off), 0x5a);
+                let _ = std::ptr::read_volatile(m2.as_ptr().add(off));
+            }
+        }
+
+        let dual_rss = memory_usage().unwrap();
+        let dual_pss = memory_usage_pss().unwrap();
+        let rss_delta = dual_rss.shmem.saturating_sub(base_rss.shmem);
+        let pss_delta = dual_pss.shmem.saturating_sub(base_pss.shmem);
+        // RssShmem double-counts the dual-mapped 4 MiB memfd (~8 MiB), whereas Pss_Shmem counts
+        // each unique physical page once (~4 MiB).
+        assert!(
+            rss_delta >= (len as u64) * 3 / 2,
+            "expected RssShmem delta >= 6 MiB for dual-mapped 4 MiB memfd, got {rss_delta}"
+        );
+        assert!(
+            pss_delta >= (len as u64) * 3 / 4 && pss_delta <= (len as u64) * 5 / 4,
+            "expected Pss_Shmem delta ~4 MiB for dual-mapped 4 MiB memfd, got {pss_delta}"
+        );
+
+        unsafe {
+            unmap(m2, len);
+            unmap(m1, len);
+        }
+        drop(fd);
+
+        // Verify the cached /proc/self/smaps_rollup descriptor regenerates fresh counters.
+        let after_pss = memory_usage_pss().unwrap();
+        assert!(
+            after_pss.shmem + (len as u64) / 2 <= dual_pss.shmem,
+            "expected Pss_Shmem to drop after unmapping memfd: dual={} after={}",
+            dual_pss.shmem,
+            after_pss.shmem
+        );
     }
 }

@@ -294,9 +294,14 @@ int main(void)
     struct iovec past[2] = {{b1, 2}, {b2, (size_t)1 << 48}};
     m.msg_iov = past;
     show("recvmsg with an iovec past the address space", recvmsg(sv[0], &m, MSG_DONTWAIT));
-    /* Huge lengths that stay inside the address space: low addresses */
-    char *low = mmap((void *)0x10000000, 4096, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    /* Huge lengths that stay inside the address space: pick an unmapped low address
+     * (0x10000000 can collide with PIE ET_DYN_BASE under compact layouts). */
+    static const uintptr_t low_hints[] = {0x10000000, 0x08000000, 0x20000000};
+    char *low = MAP_FAILED;
+    for (size_t i = 0; i < sizeof low_hints / sizeof low_hints[0] && low == MAP_FAILED; i++) {
+        low = mmap((void *)low_hints[i], 4096, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    }
     struct iovec big[3] = {{low, 2}, {low + 8, (size_t)1 << 46}, {low + 8, (size_t)1 << 46}};
     m.msg_iov = big;
     m.msg_iovlen = 3;
