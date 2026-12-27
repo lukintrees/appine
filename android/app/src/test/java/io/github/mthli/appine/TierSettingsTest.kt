@@ -121,10 +121,10 @@ class TierSettingsTest {
     }
 
     @Test
-    fun settingsTierOptionsLabelsSummariesAndMessages() {
-        assertArrayEquals(intArrayOf(1, 2, 3, 0), SettingsFragment.tierOptions(tier2Supported = true, tier3Supported = true))
-        assertArrayEquals(intArrayOf(1, 3, 0), SettingsFragment.tierOptions(tier2Supported = false, tier3Supported = true))
-        assertArrayEquals(intArrayOf(1, 2, 0), SettingsFragment.tierOptions(tier2Supported = true, tier3Supported = false))
+    fun settingsTierOptionsLabelsAndSummaries() {
+        assertArrayEquals(intArrayOf(3, 2, 1, 0), SettingsFragment.tierOptions(tier2Supported = true, tier3Supported = true))
+        assertArrayEquals(intArrayOf(3, 1, 0), SettingsFragment.tierOptions(tier2Supported = false, tier3Supported = true))
+        assertArrayEquals(intArrayOf(2, 1, 0), SettingsFragment.tierOptions(tier2Supported = true, tier3Supported = false))
         assertArrayEquals(intArrayOf(1, 0), SettingsFragment.tierOptions(tier2Supported = false, tier3Supported = false))
 
         assertEquals(R.string.tier_0, SettingsFragment.tierLabelRes(0))
@@ -136,11 +136,6 @@ class TierSettingsTest {
         assertEquals(R.string.tier_1_summary, SettingsFragment.tierSummaryRes(1))
         assertEquals(R.string.tier_2_summary, SettingsFragment.tierSummaryRes(2))
         assertEquals(R.string.tier_3_summary, SettingsFragment.tierSummaryRes(3))
-
-        assertEquals(R.string.restart_message, SettingsFragment.tierRestartMessageRes(0))
-        assertEquals(R.string.restart_message, SettingsFragment.tierRestartMessageRes(1))
-        assertEquals(R.string.tier_2_enable_message, SettingsFragment.tierRestartMessageRes(2))
-        assertEquals(R.string.tier_3_enable_message, SettingsFragment.tierRestartMessageRes(3))
     }
 
     @Test

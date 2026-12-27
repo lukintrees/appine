@@ -492,13 +492,13 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             val s = service ?: return@setOnPreferenceChangeListener false
             if (!canChange(s)) return@setOnPreferenceChangeListener false
             val enabled = value as Boolean
-            confirmRestart(if (enabled) enableMessage else disableMessage) { apply(it, enabled) }
+            confirmRestart(getString(if (enabled) enableMessage else disableMessage)) { apply(it, enabled) }
             // Only the service's restart changes the saved value and switch state.
             false
         }
     }
 
-    private fun confirmRestart(message: Int, apply: (TerminalService) -> Unit) {
+    private fun confirmRestart(message: CharSequence, apply: (TerminalService) -> Unit) {
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.restart_title)
             .setMessage(message)
@@ -914,13 +914,13 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         val s = service ?: return
         val tiers = tierOptions(Settings.isTier2Supported(), Settings.isTier3Supported())
         val labels = Array(tiers.size) { getString(tierLabelRes(tiers[it])) }
-        val checked = tiers.indexOf(s.tier).coerceAtLeast(0)
+        val checked = tiers.indexOf(s.tier).takeIf { it >= 0 } ?: tiers.indexOf(1)
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.settings_tier)
             .setSingleChoiceItems(labels, checked) { dialog, i ->
                 dialog.dismiss()
                 if (tiers[i] == s.tier) return@setSingleChoiceItems
-                confirmRestart(tierRestartMessageRes(tiers[i])) { it.setTier(tiers[i]) }
+                confirmRestart(getString(R.string.restart_message, tiers[i])) { it.setTier(tiers[i]) }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
@@ -967,9 +967,9 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             tier2Supported: Boolean,
             tier3Supported: Boolean = true,
         ): IntArray = buildList {
-            add(1)
-            if (tier2Supported) add(2)
             if (tier3Supported) add(3)
+            if (tier2Supported) add(2)
+            add(1)
             add(0)
         }.toIntArray()
 
@@ -985,12 +985,6 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             2 -> R.string.tier_2_summary
             3 -> R.string.tier_3_summary
             else -> R.string.tier_1_summary
-        }
-
-        internal fun tierRestartMessageRes(tier: Int): Int = when (tier) {
-            2 -> R.string.tier_2_enable_message
-            3 -> R.string.tier_3_enable_message
-            else -> R.string.restart_message
         }
 
         internal fun gpuDmabufEnabled(
