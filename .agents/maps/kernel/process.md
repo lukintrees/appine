@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-27 (full refresh: direct source inspection across task, process, cell, kernel, machine, native, vfs/store, and syscall/{mod,proc,fast,misc,sched}; 15 adversarial claims independently verified — 12 confirmed, 3 partial patched)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: lock-free `ArenaActivity` updates and Tier 1 -> Tier 2 re-promotion in `task::run`, and `reclaim_all_sleeping` in `Machine::trim_memory`)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: gate `task::run` Tier 2 promotion on `!task.vfork` and pass `task.cpu_ns()` for lazy fork-child promotion)
 
 ## Responsibilities
 
@@ -63,7 +63,7 @@ Root: `core/kernel/src/{task,process,cell}.rs`, `kernel.rs` (except `kernel/boot
 - Entering guest (`!in_guest`): `shared.resume_checks()`, `entry.leave()`, `in_guest = true` (`Relaxed`), `fence(SeqCst)`, `Relaxed` generation loads (`space -> arena -> tlb -> code`), re-attaching `Dbt` on `space` change, reloading `Dbt::set_arena(base, size)` in place under BKL on `arena` change without detaching `Dbt`, `cpu.tlb_flush()` on `tlb` change, invalidating `CodeLog::since` or flushing `Dbt` on `code` change. Non-sleeping fast syscalls stay `in_guest`, polling `generations.code` when `dbt.is_some()`.
 - Execution: `PTRACE_SINGLESTEP` clears `arena_step_once` and runs `Cpu::step` (`clear_exclusive()` + `ptrace::step_done`); else if `arena_step_once` is set (cleared immediately, and on `Flow::Exec`), runs one instruction via `cpu.step()` (Tier 0 soft-MMU, resuming Tier 1 on `None`); else `Dbt::run` (unless `hw_breakpoints_active()`) or `Cpu::run`.
 - `Exit::Svc` tries `Fast::syscall` under `bug::catch`: `InGuest` continues; `LeftGuest` clears `in_guest`, notes `generations.arena_activity`, and continues; `Fallback` enters `KernelEntry` (if `!is_inside()`), clears `in_guest` (`Release`), notes `generations.arena_activity`, sets `kernel::doing`, locks BKL, calls `handle`.
-- `handle` handles `killed`, `ivau_page` (`invalidate_code` takes page 0 directly), `Svc` (clears `fast_sleep`), `Kick`, `Undefined`/`Breakpoint`/`HostFault` (`abort` if `!bug::contain()`, else `bug::kill`), and `Page` faults (`cow_break`, `translate`, `try_fault_in`, FUSE `fill`, past-EOF, `grow_stack`; every recovered non-`Exec` path excluding FUSE `EINTR` calls `ensure_arena_mirrored(addr, need)` and sets `arena_step_once = true` on `ArenaMirrorOutcome::Unmirrorable`). `Fast::refresh` runs after `handle`; on `Flow::Continue` under `Tier::DirectArena`, `mm.maybe_promote_direct_arena` checks `needs_arena_promotion_check()` before `take_disk_loads()` -> off-BKL `load_disk`.
+- `handle` handles `killed`, `ivau_page` (`invalidate_code` takes page 0 directly), `Svc` (clears `fast_sleep`), `Kick`, `Undefined`/`Breakpoint`/`HostFault` (`abort` if `!bug::contain()`, else `bug::kill`), and `Page` faults (`cow_break`, `translate`, `try_fault_in`, FUSE `fill`, past-EOF, `grow_stack`; every recovered non-`Exec` path excluding FUSE `EINTR` calls `ensure_arena_mirrored(addr, need)` and sets `arena_step_once = true` on `ArenaMirrorOutcome::Unmirrorable`). `Fast::refresh` runs after `handle`; on `Flow::Continue` under `Tier::DirectArena` when `!cx.task.vfork.get()`, `mm.maybe_promote_direct_arena` checks `needs_arena_promotion_check()` (passing `|| cx.task.cpu_ns()` for lazy fork promotion) before `take_disk_loads()` -> off-BKL `load_disk`.
 
 ### Syscall dispatch, inline I/O staging, and sweeps
 

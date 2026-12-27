@@ -11,7 +11,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
@@ -65,6 +65,10 @@ pub(crate) const CANONICAL_LIB_END_DIRECT: u64 = (3 << 30) + (512 << 20);
 /// Maximum size of a writable `PrivateFile` VMA eagerly materialized into a `memfd` for mirroring.
 pub(crate) const WRITABLE_FILE_MEMFD_MAX: u64 = 64 << 20;
 
+/// Maximum size of an inherited non-`memfd` `Backing::Anonymous` VMA lazily promoted to `memfd`
+/// after a forked child enters Tier 2.
+pub(crate) const ANON_PROMOTE_MEMFD_MAX: u64 = 64 << 20;
+
 /// Default soft VA budget on 39-bit hosts (`128 GiB`, matching the proven `4 x 32 GiB` footprint
 /// while serving up to 32 concurrent `4 GiB` arenas).
 const POOL_SOFT_CAP_39BIT: u64 = 128 << 30;
@@ -90,6 +94,15 @@ pub(crate) const WARMUP_ACTIVITY_EXITS: u64 = 64;
 /// admission/promotion under pool pressure.
 pub(crate) const WARMUP_AGE_MS: u64 = 200;
 
+/// Number of guest-to-kernel exits after which a forked child promotes lazily from Tier 1 into
+/// Tier 2, high enough to exclude short-lived `fork + exec` helpers (`sh`, `make`).
+pub(crate) const FORK_PROMOTE_EXITS: u64 = 256;
+
+/// Minimum CPU time (ms) after which a compute-bound forked child promotes lazily from Tier 1 into
+/// Tier 2 even if it makes few syscalls.
+pub(crate) const FORK_PROMOTE_CPU_MS: u64 = 20;
+pub(crate) const FORK_PROMOTE_CPU_NS: u64 = FORK_PROMOTE_CPU_MS * 1_000_000;
+
 /// Minimum backoff (ms) between failed Tier 1 -> Tier 2 re-promotion attempts while the pool is
 /// saturated.
 pub(crate) const PROMOTE_RETRY_COOLDOWN_MS: u64 = 250;
@@ -105,6 +118,10 @@ pub(crate) const IDLE_RECLAIM_MS: u64 = 45_000;
 /// Poll interval for periodic timer promotion checks while an active (in-guest) process is still
 /// running on Tier 1 waiting for buddy capacity.
 const PROMOTE_TIMER_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Shorter poll interval while an active (in-guest) forked child is awaiting its initial CPU-time
+/// promotion threshold so compute-bound `fork()` workers promote promptly without extra idle wakeups.
+const FORK_PROMOTE_TIMER_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Monotonic millisecond timestamp (always `>= 1`) relative to process start.
 #[inline]
@@ -244,7 +261,7 @@ fn probe_free_va_39bit() -> Option<u64> {
 
 /// Maximum Direct Arena window size supported on this host (`32 GiB` on 39-bit, `64 GiB` on 48-bit).
 #[inline]
-fn max_arena_size() -> u64 {
+pub(crate) fn max_arena_size() -> u64 {
     if host_is_39bit() {
         MAX_ARENA_SIZE_39BIT
     } else {
@@ -821,6 +838,19 @@ pub(crate) fn trim_idle_superblocks() -> usize {
 pub(crate) fn has_newborn_headroom(size: u64) -> bool {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.has_newborn_headroom(size)
+}
+
+#[cfg(test)]
+static FORK_PROMOTIONS_FOR_TEST: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn note_fork_promotion_for_test() {
+    FORK_PROMOTIONS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn fork_promotions_for_test() -> u64 {
+    FORK_PROMOTIONS_FOR_TEST.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -1694,15 +1724,23 @@ pub(crate) fn check_maintenance(k: &mut crate::kernel::Kernel) -> Option<Instant
     let owners = Rc::clone(&k.direct_arenas);
     let (_, mut soonest_ms) = reclaim_idle_at(&owners, now_ms, IDLE_RECLAIM_MS);
 
-    let mut seen_mm = HashSet::new();
-    let mut promotable = Vec::new();
+    struct PromoteCandidate {
+        mm: Rc<crate::cell::RefCell<Mm>>,
+        cpu_ns: u64,
+        has_vfork: bool,
+    }
+    let mut candidates: HashMap<*const crate::cell::RefCell<Mm>, PromoteCandidate> = HashMap::new();
     for task in k.tasks.values() {
         let Ok(res) = task.res.try_borrow() else {
             continue;
         };
         let mm = Rc::clone(&res.mm);
         drop(res);
-        if !seen_mm.insert(Rc::as_ptr(&mm)) {
+        let key = Rc::as_ptr(&mm);
+        let is_vfork = task.vfork.get();
+        if let Some(entry) = candidates.get_mut(&key) {
+            entry.cpu_ns = entry.cpu_ns.saturating_add(task.cpu_ns());
+            entry.has_vfork |= is_vfork;
             continue;
         }
         let Ok(mm_ref) = mm.try_borrow() else {
@@ -1710,20 +1748,36 @@ pub(crate) fn check_maintenance(k: &mut crate::kernel::Kernel) -> Option<Instant
         };
         if mm_ref.needs_arena_promotion_check() && mm_ref.any_user_in_guest() {
             drop(mm_ref);
-            promotable.push(mm);
+            candidates.insert(
+                key,
+                PromoteCandidate {
+                    mm,
+                    cpu_ns: task.cpu_ns(),
+                    has_vfork: is_vfork,
+                },
+            );
         }
     }
 
-    let mut still_waiting = false;
+    let mut promote_interval: Option<Duration> = None;
     let mut promoted_any = false;
-    for mm_rc in promotable {
-        if let Ok(mut mm) = mm_rc.try_borrow_mut()
+    for (_, cand) in candidates {
+        if cand.has_vfork {
+            continue;
+        }
+        if let Ok(mut mm) = cand.mm.try_borrow_mut()
             && mm.needs_arena_promotion_check()
         {
-            if mm.maybe_promote_direct_arena_at(&owners, None, now_ms) {
+            if mm.maybe_promote_direct_arena_at(&owners, None, now_ms, || cand.cpu_ns) {
                 promoted_any = true;
             } else if mm.needs_arena_promotion_check() && mm.any_user_in_guest() {
-                still_waiting = true;
+                let step =
+                    if mm.is_fork_promotion_pending() && !mm.in_arena_promote_cooldown(now_ms) {
+                        FORK_PROMOTE_TIMER_INTERVAL
+                    } else {
+                        PROMOTE_TIMER_INTERVAL
+                    };
+                promote_interval = Some(promote_interval.map_or(step, |cur| cur.min(step)));
             }
         }
     }
@@ -1732,7 +1786,7 @@ pub(crate) fn check_maintenance(k: &mut crate::kernel::Kernel) -> Option<Instant
     }
 
     let idle_due = soonest_ms.map(|ms| Instant::now() + Duration::from_millis(ms.max(1_000)));
-    let promote_due = still_waiting.then(|| Instant::now() + PROMOTE_TIMER_INTERVAL);
+    let promote_due = promote_interval.map(|d| Instant::now() + d);
     match (idle_due, promote_due) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -4832,6 +4886,7 @@ mod tests {
             &owners,
             None,
             t0 + PROMOTE_RETRY_COOLDOWN_MS + 1,
+            || 0,
         ));
         assert_eq!(fg_rc.borrow().direct_arena_base(), 0);
 
@@ -4843,6 +4898,7 @@ mod tests {
                 &owners,
                 None,
                 t0 + 2 * PROMOTE_RETRY_COOLDOWN_MS + 10,
+                || 0,
             ),
             "evicted foreground process must re-promote to Tier 2 once capacity frees up"
         );
@@ -5116,5 +5172,764 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(st1, crate::ExitStatus::Exited(0), "pid1 failed: {st1:?}");
         assert_eq!(st2, crate::ExitStatus::Exited(0), "pid2 failed: {st2:?}");
+    }
+
+    #[test]
+    fn fork_child_lazy_promotion_cow_coherence_and_shared_tier2_code_group() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        use crate::mm::CodeGroups;
+        use appine_engine::Cpu;
+
+        const EXE_INO: u64 = 0x4444_0001;
+        const TEXT_VA: u64 = 0x0010_0000;
+        let rw = prot::READ | prot::WRITE;
+
+        let groups = CodeGroups::default();
+        let owners = new_owners();
+        let f = appine_hal::memfd(c"da-fork-promo-exe").unwrap();
+        let mut text_page = vec![0u8; PAGE_SIZE as usize];
+        text_page[0..4].copy_from_slice(&0xd400_0001u32.to_le_bytes()); // svc #0
+        assert_eq!(
+            appine_hal::pwrite(f.as_raw_fd(), &text_page, 0).unwrap(),
+            text_page.len()
+        );
+
+        let parent_rc = Mm::new().into_shared();
+        let (parent_base, cs_parent, carved_addr, large_addr, huge_addr) = {
+            let mut p = parent_rc.borrow_mut();
+            p.exe = Some(EXE_INO);
+            p.enable_direct_arena_layout();
+            p.mmap(
+                TEXT_VA,
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+                flags::MAP_PRIVATE | flags::MAP_FIXED,
+                Some((f.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            p.set_vma_trust_for_test(TEXT_VA, (77, EXE_INO, 0), (8888, PAGE_SIZE));
+            let cs = p
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("parent Tier 2 CodeSpace");
+            assert!(cs.space.uses_arena());
+            let base = p.direct_arena_base();
+            assert_ne!(base, 0);
+
+            // Compile 1 block in parent's Tier 2 CodeGroup so we can prove zero retranslation.
+            let (p_base, p_size) = p.direct_arena_window().unwrap();
+            let mut dbt = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            assert!(unsafe { dbt.set_arena(p_base, p_size) });
+            let mut cpu = unsafe { Cpu::new(p.mmu()) };
+            cpu.state_mut().pc = TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cs.space.block_count(), 1);
+
+            // 1) Carved-sized (64 KiB <= FORK_PIECE_MAX) anonymous VMA.
+            let carved_addr = p
+                .mmap(
+                    0,
+                    64 * 1024,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            // 2) Larger (256 KiB > LEND_ALL_MAX) anonymous VMA.
+            let large_addr = p
+                .mmap(
+                    0,
+                    256 * 1024,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            // 3) Oversized (> ANON_PROMOTE_MEMFD_MAX) anonymous VMA.
+            let huge_addr = p
+                .mmap(
+                    0,
+                    ANON_PROMOTE_MEMFD_MAX + PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            for addr in [carved_addr, large_addr, huge_addr] {
+                assert_eq!(p.try_fault_in(addr, prot::WRITE), Ok(true));
+                assert_eq!(
+                    p.ensure_arena_mirrored(addr, prot::WRITE),
+                    ArenaMirrorOutcome::Mirrored
+                );
+            }
+
+            // Write distinct markers exclusively through parent's Direct Arena.
+            unsafe {
+                ((base + carved_addr) as *mut u64).write_volatile(0x1111_0000_0000_0000);
+                ((base + carved_addr + PAGE_SIZE) as *mut u64)
+                    .write_volatile(0x1111_0000_0000_0001);
+                ((base + large_addr) as *mut u64).write_volatile(0x2222_0000_0000_0000);
+                ((base + large_addr + PAGE_SIZE) as *mut u64).write_volatile(0x2222_0000_0000_0001);
+                ((base + huge_addr) as *mut u64).write_volatile(0x3333_0000_0000_0000);
+            }
+            (base, cs, carved_addr, large_addr, huge_addr)
+        };
+
+        // Fork child: starts on Tier 1 (`direct_arena_eligible == false`, `arena_promotable == true`).
+        let child_rc = parent_rc.borrow_mut().fork().expect("fork");
+        {
+            let mut c = child_rc.borrow_mut();
+            assert_eq!(c.direct_arena_base(), 0);
+            assert!(!c.is_direct_arena_eligible());
+            assert!(c.is_arena_promotable());
+            let cs_t1 = c
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("child initial Tier 1 CodeSpace");
+            assert!(!cs_t1.space.uses_arena());
+            assert!(c.needs_arena_promotion_check());
+
+            // Below threshold (simulates short-lived `fork + exec` like `sh -c true`) -> no promote.
+            let t0 = 50_000u64;
+            c.set_arena_activity_for_test(15, t0 + 2, t0);
+            assert!(!c.maybe_promote_direct_arena_at(&owners, None, t0 + 2, || 1_000_000));
+            // Wall time >= 20 ms while sleeping (low CPU time) -> still must NOT promote!
+            assert!(!c.maybe_promote_direct_arena_at(
+                &owners,
+                None,
+                t0 + FORK_PROMOTE_CPU_MS + 100,
+                || 500_000,
+            ));
+            assert_eq!(c.direct_arena_base(), 0);
+
+            // Cross FORK_PROMOTE_EXITS -> promotes cleanly to Tier 2!
+            let sp_gen_before = c.generations().space.load(Ordering::SeqCst);
+            c.set_arena_activity_for_test(FORK_PROMOTE_EXITS, t0 + 5, t0);
+            assert!(c.maybe_promote_direct_arena_at(&owners, None, t0 + 5, || 0));
+            assert_ne!(c.direct_arena_base(), 0);
+            assert!(c.is_direct_arena_eligible());
+            assert!(!c.is_arena_promotable());
+            assert_eq!(
+                c.generations().space.load(Ordering::SeqCst),
+                sp_gen_before + 1
+            );
+
+            // Re-attaching CodeSpace immediately joins parent's Tier 2 CodeGroup with 0 retranslation.
+            let cs_t2 = c
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("child Tier 2 CodeSpace");
+            assert!(cs_t2.space.uses_arena());
+            assert!(Arc::ptr_eq(&cs_parent.space, &cs_t2.space));
+            assert_eq!(cs_parent.space.block_count(), 1);
+            assert_eq!(c.code_group_members_for_test(), Some(2));
+        }
+
+        let child_base = child_rc.borrow().direct_arena_base();
+
+        // 1. Reading borrowed pages mirrors RO directly from parent's memfd with zero CoW break!
+        {
+            let mut c = child_rc.borrow_mut();
+            assert!(!c.vma_is_memfd_for_test(carved_addr));
+            assert_eq!(
+                c.ensure_arena_mirrored(carved_addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.arena_is_mirrored_with_prot_for_test(carved_addr, PAGE_SIZE, prot::READ));
+            assert!(!c.arena_is_mirrored_with_prot_for_test(carved_addr, PAGE_SIZE, rw));
+            assert!(
+                !c.vma_is_memfd_for_test(carved_addr),
+                "read of borrowed page must not eagerly copy/promote VMA"
+            );
+            let v0 = unsafe { ((child_base + carved_addr) as *const u64).read_volatile() };
+            let v1 =
+                unsafe { ((child_base + carved_addr + PAGE_SIZE) as *const u64).read_volatile() };
+            assert_eq!(v0, 0x1111_0000_0000_0000);
+            assert_eq!(v1, 0x1111_0000_0000_0001);
+
+            // 2. Child CoW break on page 1 -> promotes carved VMA to pooled memfd and mirrors RW,
+            //    while keeping untouched sibling page 0 borrowed RO!
+            assert!(c.cow_break(carved_addr + PAGE_SIZE));
+            assert_eq!(
+                c.ensure_arena_mirrored(carved_addr + PAGE_SIZE, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.vma_is_memfd_for_test(carved_addr));
+            assert!(c.arena_is_mirrored_with_prot_for_test(carved_addr + PAGE_SIZE, PAGE_SIZE, rw));
+            assert!(!c.arena_is_mirrored_with_prot_for_test(carved_addr, PAGE_SIZE, rw));
+            assert!(c.arena_is_mirrored_with_prot_for_test(carved_addr, PAGE_SIZE, prot::READ));
+            unsafe {
+                ((child_base + carved_addr + PAGE_SIZE) as *mut u64)
+                    .write_volatile(0xcccc_0000_0000_0001);
+            }
+        }
+        // Parent's page 1 must remain completely untouched.
+        let p_carved_1 =
+            unsafe { ((parent_base + carved_addr + PAGE_SIZE) as *const u64).read_volatile() };
+        assert_eq!(p_carved_1, 0x1111_0000_0000_0001);
+
+        // 3. Owner recall on page 0 while child holds RO borrowed mirror:
+        //    parent.cow_break must unmirror child's RO mirror before parent writes!
+        assert!(parent_rc.borrow().cow_break(carved_addr));
+        assert!(
+            !child_rc
+                .borrow()
+                .arena_is_mirrored_for_test(carved_addr, PAGE_SIZE),
+            "owner recall must unmirror child's RO borrowed mirror before owner gains write access"
+        );
+        unsafe {
+            ((parent_base + carved_addr) as *mut u64).write_volatile(0xdddd_0000_0000_0000);
+        }
+        {
+            let mut c = child_rc.borrow_mut();
+            assert_eq!(
+                c.ensure_arena_mirrored(carved_addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            let c_p0 = unsafe { ((child_base + carved_addr) as *const u64).read_volatile() };
+            assert_eq!(
+                c_p0, 0x1111_0000_0000_0000,
+                "child must observe its own pre-recall copy, never parent's post-recall store"
+            );
+        }
+
+        // 4. Large (256 KiB) VMA: read borrowed page 0 RO, then break CoW on page 1 -> memfd RW.
+        {
+            let mut c = child_rc.borrow_mut();
+            assert_eq!(
+                c.ensure_arena_mirrored(large_addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            let lv0 = unsafe { ((child_base + large_addr) as *const u64).read_volatile() };
+            assert_eq!(lv0, 0x2222_0000_0000_0000);
+            assert!(c.cow_break(large_addr + PAGE_SIZE));
+            assert_eq!(
+                c.ensure_arena_mirrored(large_addr + PAGE_SIZE, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.vma_is_memfd_for_test(large_addr));
+            unsafe {
+                ((child_base + large_addr + PAGE_SIZE) as *mut u64)
+                    .write_volatile(0xeeee_0000_0000_0001);
+            }
+            let p_large_1 =
+                unsafe { ((parent_base + large_addr + PAGE_SIZE) as *const u64).read_volatile() };
+            assert_eq!(p_large_1, 0x2222_0000_0000_0001);
+        }
+
+        // 5. Oversized (> ANON_PROMOTE_MEMFD_MAX) VMA: borrowed read mirrors RO, but post-CoW
+        //    write stays safely Unmirrorable (Tier 0 single-step) without copying 64+ MiB.
+        {
+            let mut c = child_rc.borrow_mut();
+            assert_eq!(
+                c.ensure_arena_mirrored(huge_addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            let hv0 = unsafe { ((child_base + huge_addr) as *const u64).read_volatile() };
+            assert_eq!(hv0, 0x3333_0000_0000_0000);
+            assert!(c.cow_break(huge_addr));
+            assert!(!c.arena_is_mirrored_for_test(huge_addr, PAGE_SIZE));
+            assert_eq!(
+                c.ensure_arena_mirrored(huge_addr, prot::WRITE),
+                ArenaMirrorOutcome::Unmirrorable
+            );
+            assert!(!c.vma_is_memfd_for_test(huge_addr));
+        }
+
+        // 6. CPU-time promotion path (`exits == 0`, `cpu_ns >= FORK_PROMOTE_CPU_NS`) and
+        //    grandchild inheritance (`child.fork()`).
+        let grandchild_rc = child_rc.borrow_mut().fork().expect("grandchild fork");
+        {
+            let mut gc = grandchild_rc.borrow_mut();
+            assert!(gc.is_arena_promotable());
+            assert!(!gc.is_direct_arena_eligible());
+            let _ = gc.code_space_with_arenas(&groups, None, Some(&owners));
+            let t0 = 80_000u64;
+            gc.set_arena_activity_for_test(0, t0, t0);
+            assert!(!gc.maybe_promote_direct_arena_at(
+                &owners,
+                None,
+                t0 + FORK_PROMOTE_CPU_MS,
+                || FORK_PROMOTE_CPU_NS - 1,
+            ));
+            assert!(gc.maybe_promote_direct_arena_at(
+                &owners,
+                None,
+                t0 + FORK_PROMOTE_CPU_MS,
+                || FORK_PROMOTE_CPU_NS,
+            ));
+            let cs_gc = gc
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("grandchild Tier 2 CodeSpace");
+            assert!(Arc::ptr_eq(&cs_parent.space, &cs_gc.space));
+            assert_eq!(gc.code_group_members_for_test(), Some(3));
+        }
+
+        drop(grandchild_rc);
+        drop(child_rc);
+        drop(parent_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn promoted_fork_anon_vma_madvise_dontneed_and_munmap() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        use crate::mm::CodeGroups;
+
+        let groups = CodeGroups::default();
+        let owners = new_owners();
+        let rw = prot::READ | prot::WRITE;
+        let (parent_rc, parent_base) = new_arena_mm(&owners);
+        let (small_a, small_b, med_a) = {
+            let mut p = parent_rc.borrow_mut();
+            let small_a = p
+                .mmap(
+                    0,
+                    64 * 1024,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            let small_b = p
+                .mmap(
+                    0,
+                    64 * 1024,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            let med_a = p
+                .mmap(
+                    0,
+                    256 * 1024,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            for addr in [small_a, small_b, med_a] {
+                assert_eq!(
+                    p.ensure_arena_mirrored(addr, prot::WRITE),
+                    ArenaMirrorOutcome::Mirrored
+                );
+                for pg in 0..4u64 {
+                    unsafe {
+                        ((parent_base + addr + pg * PAGE_SIZE) as *mut u64)
+                            .write_volatile(0xaa55_0000_0000_0000 | pg);
+                    }
+                }
+            }
+            (small_a, small_b, med_a)
+        };
+
+        let child_rc = parent_rc.borrow_mut().fork().expect("fork");
+        {
+            let mut c = child_rc.borrow_mut();
+            let _ = c.code_space_with_arenas(&groups, None, Some(&owners));
+            assert!(c.try_promote_direct_arena(&owners, None, monotonic_ms()));
+        }
+        let child_base = child_rc.borrow().direct_arena_base();
+
+        // Promote small_a via CoW break on page 1 (leaving page 0 borrowed), then MADV_DONTNEED
+        // both page 0 (borrowed) and page 1 (own memfd) under pagemap=true and pagemap=false.
+        {
+            let mut c = child_rc.borrow_mut();
+            assert_eq!(
+                c.ensure_arena_mirrored(small_a, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.cow_break(small_a + PAGE_SIZE));
+            assert_eq!(
+                c.ensure_arena_mirrored(small_a + PAGE_SIZE, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.vma_is_memfd_for_test(small_a));
+            unsafe {
+                ((child_base + small_a + PAGE_SIZE) as *mut u64)
+                    .write_volatile(0x1234_5678_9abc_def0);
+            }
+
+            // pagemap = true discard across borrowed page 0 + own page 1.
+            let (_, res) = c.discard_with_pagemap(small_a, 2 * PAGE_SIZE, false, true);
+            res.unwrap();
+            for pg in 0..2u64 {
+                let mut buf = [0xffu8; 8];
+                c.read(UserSlice::new(small_a + pg * PAGE_SIZE, 8), &mut buf)
+                    .unwrap();
+                assert_eq!(u64::from_le_bytes(buf), 0);
+                assert_eq!(
+                    c.ensure_arena_mirrored(small_a + pg * PAGE_SIZE, prot::READ),
+                    ArenaMirrorOutcome::Mirrored
+                );
+                let mirrored = unsafe {
+                    ((child_base + small_a + pg * PAGE_SIZE) as *const u64).read_volatile()
+                };
+                assert_eq!(mirrored, 0, "MADV_DONTNEED page {pg} must read 0 in arena");
+            }
+
+            // pagemap = false discard (Android path) on promoted med_a page 1.
+            assert!(c.cow_break(med_a + PAGE_SIZE));
+            assert_eq!(
+                c.ensure_arena_mirrored(med_a + PAGE_SIZE, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            unsafe {
+                ((child_base + med_a + PAGE_SIZE) as *mut u64)
+                    .write_volatile(0xdead_beef_cafe_babe);
+            }
+            let (_, res) = c.discard_with_pagemap(med_a + PAGE_SIZE, PAGE_SIZE, false, false);
+            res.unwrap();
+            assert!(!c.arena_is_mirrored_for_test(med_a + PAGE_SIZE, PAGE_SIZE));
+            assert_eq!(c.try_fault_in(med_a + PAGE_SIZE, prot::READ), Ok(true));
+            assert_eq!(
+                c.ensure_arena_mirrored(med_a + PAGE_SIZE, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            let mirrored =
+                unsafe { ((child_base + med_a + PAGE_SIZE) as *const u64).read_volatile() };
+            assert_eq!(mirrored, 0);
+
+            // munmap small_b while it is a promoted slab memfd STILL holding borrowed pages
+            // (page 0 borrowed RO, page 1 own memfd): must NOT retain mixed slab and must return
+            // the loan cleanly to parent!
+            assert_eq!(
+                c.ensure_arena_mirrored(small_b, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.cow_break(small_b + PAGE_SIZE));
+            assert_eq!(
+                c.ensure_arena_mirrored(small_b + PAGE_SIZE, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.vma_is_memfd_for_test(small_b));
+            c.munmap(small_b, 64 * 1024).unwrap();
+            assert!(!c.arena_is_mirrored_for_test(small_b, 64 * 1024));
+
+            // munmap fully-settled small_a and med_a cleanly.
+            c.munmap(small_a, 64 * 1024).unwrap();
+            c.munmap(med_a, 256 * 1024).unwrap();
+            assert!(!c.arena_is_mirrored_for_test(small_a, 64 * 1024));
+            assert!(!c.arena_is_mirrored_for_test(med_a, 256 * 1024));
+        }
+
+        // Parent's pages must still hold their original data and small_b page 0 is repossessed RW!
+        {
+            let p = parent_rc.borrow();
+            assert!(
+                p.arena_is_mirrored_with_prot_for_test(small_b, PAGE_SIZE, rw),
+                "munmap in child must return loan so parent regains RW in Direct Arena"
+            );
+            for addr in [small_a, small_b, med_a] {
+                for pg in 0..4u64 {
+                    let val = unsafe {
+                        ((parent_base + addr + pg * PAGE_SIZE) as *const u64).read_volatile()
+                    };
+                    assert_eq!(val, 0xaa55_0000_0000_0000 | pg);
+                }
+            }
+        }
+
+        drop(child_rc);
+        drop(parent_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn promoted_fork_cow_kernel_write_mprotect_and_release_coherence() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        use crate::mm::CodeGroups;
+
+        let groups = CodeGroups::default();
+        let owners = new_owners();
+        let rw = prot::READ | prot::WRITE;
+        let (parent_rc, parent_base) = new_arena_mm(&owners);
+        let addr = {
+            let mut p = parent_rc.borrow_mut();
+            let addr = p
+                .mmap(
+                    0,
+                    64 * 1024,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                p.ensure_arena_mirrored(addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            for pg in 0..3u64 {
+                unsafe {
+                    ((parent_base + addr + pg * PAGE_SIZE) as *mut u64)
+                        .write_volatile(0x7777_0000_0000_0000 | pg);
+                }
+            }
+            addr
+        };
+
+        // Case A: kernel write (`Mm::write` -> `cow_break`) on RO-mirrored borrowed page + mprotect.
+        let child_a = parent_rc.borrow_mut().fork().expect("fork A");
+        {
+            let mut c = child_a.borrow_mut();
+            let _ = c.code_space_with_arenas(&groups, None, Some(&owners));
+            assert!(c.try_promote_direct_arena(&owners, None, monotonic_ms()));
+            let c_base = c.direct_arena_base();
+
+            assert_eq!(
+                c.ensure_arena_mirrored(addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.arena_is_mirrored_with_prot_for_test(addr, PAGE_SIZE, prot::READ));
+
+            // Kernel syscall write into borrowed page 0 must unmirror the stale RO borrowed mirror!
+            c.write(
+                UserSlice::new(addr, 8),
+                &0x9999_8888_7777_6666u64.to_le_bytes(),
+            )
+            .unwrap();
+            assert!(!c.arena_is_mirrored_for_test(addr, PAGE_SIZE));
+            assert_eq!(
+                c.ensure_arena_mirrored(addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            let got = unsafe { ((c_base + addr) as *const u64).read_volatile() };
+            assert_eq!(got, 0x9999_8888_7777_6666);
+
+            // mprotect PROT_NONE -> PROT_READ|PROT_WRITE on remaining borrowed page 1 must never
+            // expose borrowed page 1 as RW!
+            assert_eq!(
+                c.ensure_arena_mirrored(addr + PAGE_SIZE, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            c.mprotect(addr + PAGE_SIZE, PAGE_SIZE, 0).unwrap();
+            assert!(!c.arena_is_mirrored_for_test(addr + PAGE_SIZE, PAGE_SIZE));
+            c.mprotect(addr + PAGE_SIZE, PAGE_SIZE, rw).unwrap();
+            assert!(!c.arena_is_mirrored_with_prot_for_test(addr + PAGE_SIZE, PAGE_SIZE, rw));
+
+            // `Mm::release` (process_mrelease) must unmirror borrowed page 2 before returning loans.
+            assert_eq!(
+                c.ensure_arena_mirrored(addr + 2 * PAGE_SIZE, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            c.release();
+            assert!(!c.arena_is_mirrored_for_test(addr + 2 * PAGE_SIZE, PAGE_SIZE));
+        }
+
+        // Case B: unpromoted forked child mapping past `max_arena_size() - GUARD_BYTES` clears
+        // `arena_promotable` cleanly.
+        let child_b = parent_rc.borrow_mut().fork().expect("fork B");
+        {
+            let mut c = child_b.borrow_mut();
+            assert!(c.is_arena_promotable());
+            let too_high = max_arena_size();
+            let _ = c
+                .mmap(
+                    too_high,
+                    PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            assert!(!c.is_arena_promotable());
+            assert!(!c.needs_arena_promotion_check());
+        }
+
+        drop(child_b);
+        drop(child_a);
+        drop(parent_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn fork_child_promotes_to_tier2_machine_end_to_end() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        // Real AArch64 guest running on `Machine` (`Tier::DirectArena`):
+        // 1. Parent maps a 64 KiB anonymous buffer at 0x2000_0000 and writes sentinels on pages 0/1.
+        // 2. Parent invokes `clone(SIGCHLD, 0, 0, 0, 0)` (real `fork()`).
+        // 3. Child loops `close(-1)` 300 times (> FORK_PROMOTE_EXITS = 256) so `task::run`
+        //    lazily promotes the child into Tier 2 and joins parent's Tier 2 CodeGroup.
+        // 4. Child verifies borrowed page 0 (Tier 2 RO mirror), writes page 1 (Tier 2 CoW break
+        //    + lazy memfd promotion), verifies page 1, runs `madvise(MADV_DONTNEED)` on page 1,
+        //    verifies zero-fill in Tier 2, and exits 0.
+        // 5. Parent `wait4`s child, confirms child exited 0 and parent's pages 0/1 are untouched,
+        //    and exits 0.
+        let movz = |d: u32, imm16: u32, shift: u32| 0xd280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let movk = |d: u32, imm16: u32, shift: u32| 0xf280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let movn = |d: u32, imm16: u32, shift: u32| 0x9280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let add_imm = |d: u32, n: u32, imm12: u32| 0x9100_0000 | (imm12 << 10) | (n << 5) | d;
+        let sub_imm = |d: u32, n: u32, imm12: u32| 0xd100_0000 | (imm12 << 10) | (n << 5) | d;
+        let ldr = |t: u32, n: u32, off8: u32| 0xf940_0000 | (off8 << 10) | (n << 5) | t;
+        let str_ = |t: u32, n: u32, off8: u32| 0xf900_0000 | (off8 << 10) | (n << 5) | t;
+        let cmp_reg = |n: u32, m: u32| 0xeb00_001f | (m << 16) | (n << 5);
+        let cbz = |t: u32, rel: i32| 0xb400_0000 | (((rel as u32) & 0x7ffff) << 5) | t;
+        let cbnz = |t: u32, rel: i32| 0xb500_0000 | (((rel as u32) & 0x7ffff) << 5) | t;
+        let b_eq = |rel: i32| 0x5400_0000 | (((rel as u32) & 0x7ffff) << 5);
+        const SVC: u32 = 0xd400_0001;
+
+        let mut w: Vec<u32> = vec![
+            // x19 = 0x2000_0000 (page 0), x20 = 0x2000_1000 (page 1)
+            movz(19, 0x2000, 1),
+            movz(20, 0x2000, 1),
+            movk(20, 0x1000, 0),
+            // mmap(0x2000_0000, 0x10000, RW, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0)
+            add_imm(0, 19, 0),
+            movz(1, 0x0001, 1), // 64 KiB
+            movz(2, 3, 0),
+            movz(3, 0x32, 0),
+            movn(4, 0, 0),
+            movz(5, 0, 0),
+            movz(8, 222, 0),
+            SVC,
+            // x21 = 0x55aa_1234_5678_9abc (parent sentinel)
+            movz(21, 0x9abc, 0),
+            movk(21, 0x5678, 1),
+            movk(21, 0x1234, 2),
+            movk(21, 0x55aa, 3),
+            str_(21, 19, 0), // page 0
+            str_(21, 20, 0), // page 1
+            // clone(SIGCHLD=17, 0, 0, 0, 0) (syscall 220)
+            movz(0, 17, 0),
+            movz(1, 0, 0),
+            movz(2, 0, 0),
+            movz(3, 0, 0),
+            movz(4, 0, 0),
+            movz(8, 220, 0),
+            SVC,
+        ];
+        let branch_to_child_idx = w.len();
+        w.push(0); // patched: cbz x0, child
+
+        // --- Parent path ---
+        // x22 = child pid
+        w.push(add_imm(22, 0, 0));
+        // wait4(child_pid, x19 + 0x2000 (status word), 0, 0) (syscall 260)
+        w.push(movz(23, 0x2000, 1));
+        w.push(movk(23, 0x2000, 0));
+        w.push(add_imm(0, 22, 0));
+        w.push(add_imm(1, 23, 0));
+        w.push(movz(2, 0, 0));
+        w.push(movz(3, 0, 0));
+        w.push(movz(8, 260, 0));
+        w.push(SVC);
+        // Check status == 0 (child exited 0)
+        w.push(ldr(10, 23, 0));
+        w.push(movz(11, 0, 0));
+        w.push(cmp_reg(10, 11));
+        w.push(b_eq(4));
+        w.push(movz(0, 10, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // Check parent page 0 and page 1 still equal x21!
+        w.push(ldr(12, 19, 0));
+        w.push(cmp_reg(12, 21));
+        w.push(b_eq(4));
+        w.push(movz(0, 11, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        w.push(ldr(13, 20, 0));
+        w.push(cmp_reg(13, 21));
+        w.push(b_eq(4));
+        w.push(movz(0, 12, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // Parent exit_group(0)
+        w.push(movz(0, 0, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+
+        // --- Child path ---
+        let child_idx = w.len();
+        w[branch_to_child_idx] = cbz(0, (child_idx - branch_to_child_idx) as i32);
+        // Loop 300 BKL syscalls `close(-1)` (syscall 57) to cross FORK_PROMOTE_EXITS (256).
+        w.push(movz(24, 300, 0));
+        let loop_idx = w.len();
+        w.push(movn(0, 0, 0)); // fd = -1
+        w.push(movz(8, 57, 0)); // close
+        w.push(SVC);
+        w.push(sub_imm(24, 24, 1));
+        w.push(cbnz(24, -((w.len() - loop_idx) as i32)));
+
+        // Child is now promoted to Tier 2!
+        // 1. Read borrowed page 0 -> must match x21.
+        w.push(ldr(10, 19, 0));
+        w.push(cmp_reg(10, 21));
+        w.push(b_eq(4));
+        w.push(movz(0, 20, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // 2. Write distinct value to page 1 (Tier 2 CoW break + lazy memfd promotion) and read back.
+        w.push(movz(25, 0xfeed, 0));
+        w.push(movk(25, 0xface, 1));
+        w.push(movk(25, 0xcafe, 2));
+        w.push(movk(25, 0xbabe, 3));
+        w.push(str_(25, 20, 0));
+        w.push(ldr(11, 20, 0));
+        w.push(cmp_reg(11, 25));
+        w.push(b_eq(4));
+        w.push(movz(0, 21, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // 3. madvise(0x2000_1000, 0x1000, MADV_DONTNEED=4) (syscall 233) -> must read 0!
+        w.push(add_imm(0, 20, 0));
+        w.push(movz(1, 0x1000, 0));
+        w.push(movz(2, 4, 0));
+        w.push(movz(8, 233, 0));
+        w.push(SVC);
+        w.push(ldr(12, 20, 0));
+        w.push(cbz(12, 4));
+        w.push(movz(0, 22, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // 4. Re-check borrowed page 0 still equals x21.
+        w.push(ldr(13, 19, 0));
+        w.push(cmp_reg(13, 21));
+        w.push(b_eq(4));
+        w.push(movz(0, 23, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // Child exit_group(0)
+        w.push(movz(0, 0, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+
+        let bytes: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+        let elf = crate::loader::tests::tiny_elf(2, &bytes);
+
+        let dir = std::env::temp_dir().join(format!("appine-da-fork-promo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(crate::Store::create(&dir).unwrap());
+        crate::write_file(&dir, "/prog", &elf, 0o755, true, 0, 0).unwrap();
+
+        let promos_before = fork_promotions_for_test();
+        let machine = crate::Machine::start(&crate::MachineOptions {
+            tier: crate::Tier::DirectArena,
+            rootfs: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let pid = machine
+            .spawn(b"/prog", &[b"/prog".to_vec()], &[], crate::Stdio::Host)
+            .unwrap();
+        let st = machine.wait(pid);
+        drop(machine);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(st, crate::ExitStatus::Exited(0), "guest failed: {st:?}");
+        assert!(
+            fork_promotions_for_test() > promos_before,
+            "forked child must actually promote to Tier 2 during execution"
+        );
     }
 }

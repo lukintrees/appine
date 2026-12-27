@@ -236,7 +236,7 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
 
 ---
 
-### Phase 4: Lazy `fork()` Child Promotion into Tier 2
+### Phase 4: Lazy `fork()` Child Promotion into Tier 2 (Done)
 
 **Modules touched**: `kernel/cow`, `kernel/mm`, `kernel/mmu`, `kernel/process`
 
@@ -245,30 +245,34 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
 #### Concrete Changes
 
 1. **Zero-overhead `Mm::fork()` inheritance (`core/kernel/src/mm.rs`)**:
-   - Keep `Mm::fork()`'s existing fast `carve` + CoW lending path unchanged (no eager `memfd` allocation, no buddy allocation at fork time).
-   - Add `arena_promotable: bool` (or keep `direct_arena_eligible` with an `arena_deferred: bool` gate): inherited as `true` when the parent has a compact Direct Arena layout (`mmap_top <= MAX_ARENA_SIZE` and all VMAs end `<= MAX_ARENA_SIZE - GUARD_BYTES`).
-   - Forked children initially attach to Tier 1 (so `fork + exec` pays zero Tier 2 setup/teardown cost).
+   - Kept `Mm::fork()`'s existing fast `carve` + CoW lending path unchanged (no eager `memfd` allocation or buddy block acquisition at fork time).
+   - Added `Mm::arena_promotable: bool` (inherited as `true` alongside `arena_created_ms` and `arena_activity` when `(self.direct_arena_eligible || self.arena_promotable) && self.compact_layout && self.mmap_top <= direct_arena::max_arena_size()` and `arena_size_for_end(self.highest_vma_end()).is_some()`), keeping forked children on Tier 1 initially (`direct_arena_eligible = false`), keeping `hint_fits` bounded by `mmap_top`, and clearing `arena_promotable` if an unpromoted child maps past `max_arena_size() - GUARD_BYTES`.
 
-2. **Promotion trigger (`core/kernel/src/task.rs`, `core/kernel/src/mm.rs`)**:
-   - When a non-`vfork` child with `arena_promotable && direct_arena.is_none()` crosses a lightweight activity threshold (e.g., `>= 256` guest exits / syscalls or `>= 20 ms` process CPU time, checked outside the hot path on timer tick or BKL syscall):
-     1. Acquire a buddy block covering its current highest VMA (`4 GiB` baseline).
-     2. Mirror already-eligible VMAs (`arena_mirror_all_vmas()`).
-     3. Enable `memfd` allocation for all future anonymous / `PrivateFile` `mmap`s and CoW breaks (`direct_arena_eligible = true`).
-     4. Clear Tier 1 `code_space` and bump `space_generation` so threads switch to the Tier 2 `CodeGroup` (immediately reusing the parent's translated `libxul.so` blocks!).
+2. **Promotion trigger (`core/kernel/src/direct_arena.rs`, `core/kernel/src/mm.rs`, `core/kernel/src/task.rs`)**:
+   - Added `FORK_PROMOTE_EXITS = 256`, `FORK_PROMOTE_CPU_MS = 20` (`FORK_PROMOTE_CPU_NS = 20_000_000`), and `FORK_PROMOTE_TIMER_INTERVAL = 50 ms` (only active while a non-`vfork` `in_guest` forked child awaits initial CPU-time promotion).
+   - Updated `Mm::is_ready_for_arena_promotion`, `Mm::needs_arena_promotion_check`, and `Mm::try_promote_direct_arena`: non-`vfork` forked children (`!cx.task.vfork.get()` in `task::run`, and per-`Mm` `has_vfork` + summed `task.cpu_ns()` in `direct_arena::check_maintenance`) promote once crossing `256` exits or `>= 20 ms` age and `>= 20 ms` CPU time—acquiring a buddy block covering `highest_vma_end()`, bumping `space_generation`/`generation`, quiescing, leaving Tier 1 `CodeSpace`, enabling `direct_arena_eligible = true` (`arena_promotable = false`), and mirroring eligible VMAs via `install_direct_arena` so threads immediately rejoin the parent's Tier 2 `CodeGroup`.
 
-3. **Lazy promotion of inherited non-`memfd` anonymous VMAs (`core/kernel/src/mm.rs`)**:
-   - In `Mm::ensure_arena_mirrored_for`, extend the on-demand promotion pattern (proven in `b3dfd8dd` for shrunk `PrivateFile` VMAs) to cover inherited non-`memfd` `Backing::Anonymous` VMAs (such as `carve`d data/stack/heap pieces from `Mm::fork()`):
-     - Eligibility: `v.backing == Backing::Anonymous && !v.region.is_memfd() && !v.reserved() && !v.foreign() && !v.droppable && !v.region.has_io_write_pins() && v.len <= ANON_PROMOTE_MEMFD_MAX` (e.g., `64 MiB`, and `!cow.borrowed_at(page)`).
-     - Promotion sequence: `quiesce_except(current)` if multi-threaded -> settle any CoW loans on that VMA -> allocate pooled/dedicated `memfd` via `alloc_memfd_region_pooled` -> copy only touched/non-zero pages (`copy_nonzero_pages`) -> replace `v.region`/`v.host`, update soft-MMU PTEs, mark `dirty = true` -> mirror into Direct Arena.
-   - In `Mm::cow_break`, when `self.direct_arena_eligible` is true and a borrowed page is materialized, allocate/target a `memfd`-backed host region (or trigger the lazy VMA promotion above) so post-CoW pages mirror immediately instead of trapping to Tier 0.
-   - Oversized non-`memfd` anonymous VMAs (`> 64 MiB`) remain safely unmirrored and single-step via Tier 0 (or can be split at `LEAF_SPAN` boundaries if needed in practice).
+3. **Lazy promotion of inherited non-`memfd` anonymous VMAs & RO borrowed mirroring (`core/kernel/src/mm.rs`)**:
+   - Extracted `Mm::try_promote_vma_for_arena`, `Mm::promote_anon_to_memfd`, and `Mm::collect_present_own_runs` in `Mm::ensure_arena_mirrored_for`:
+     - Promotes eligible inherited non-`memfd` `Backing::Anonymous` VMAs (`<= ANON_PROMOTE_MEMFD_MAX = 64 MiB`, non-reserved/non-foreign/non-droppable, no `io_write_pins`, on non-borrowed pages) on demand by quiescing sibling threads, finishing write probes, recalling only lent pages (preserving untouched sibling CoW borrows!), allocating pooled/dedicated `memfd`, copying only non-zero present own pages via `copy_nonzero_pages`, remapping present own PTEs with OOM rollback, and swapping `v.region`/`v.host` (pushing old `HostRegion` to `graveyard` and marking `dirty = true`).
+     - Also extended `PrivateFile` lazy promotion in `try_promote_vma_for_arena` to cover unwritten writable `PrivateFile` VMAs (`v.prot & prot::WRITE != 0`) copied during `Mm::fork()`.
+   - Added `Mm::arena_mirror_borrowed_range` to mirror present `memfd`-backed CoW `Borrowed` pages strictly read-only (`PROT_READ`) into promoted forked children's Direct Arenas with zero RAM copy and zero Tier 0 traps, while unmirroring borrowed ranges before loan return across `Mm::materialize_range` (with `rollback_materialize` on unmirror OOM), `Mm::munmap` (skipping `try_retain_munmap_slab` when `has_borrowed`), `Mm::release`, `Mm::arena_protect_vma`, and `Drop for Mm`.
+   - Oversized (`> 64 MiB`) non-`memfd` anonymous VMAs still mirror `memfd`-backed borrowed reads RO and safely single-step own/post-CoW accesses via Tier 0.
 
-4. **Verification**:
-   - Unit tests in `core/kernel/src/direct_arena.rs`:
-     - Parent in Tier 2 forks child -> child promotes to Tier 2 -> verify both parent (lent RO) and child (borrowed -> CoW break -> RW `memfd`) read/write coherently with zero SIGSEGV storms and shared Tier 2 `CodeGroup`.
-     - `madvise(MADV_DONTNEED)` and `munmap` on promoted forked anonymous VMAs.
-     - `fork + exec` micro-benchmark (`sh -c true` loop) confirming zero regression.
-   - On-device verification (`SM-S9110`): launch Firefox, open a web page, and verify via `/proc/<pid>/maps` + diagnostics that Main, Web Content, and RDD processes are all active in Tier 2 buddy arenas sharing one Tier 2 `CodeGroup`.
+4. **Verification (completed on Linux arm64 and physical `SM-S9110` 39-bit Android 16)**:
+   - `git diff --check`, `cargo fmt --check -p appine-kernel`, `scripts/dev cargo clippy -p appine-kernel --no-deps -- -D warnings`, `scripts/dev cargo clippy --tests -p appine-kernel --no-deps -- -D warnings`, and `scripts/dev cargo check --workspace`: clean.
+   - `scripts/dev cargo test -p appine-kernel` (Linux arm64, 48-bit): `1089/1089` pass (`direct_arena` `34/34`), including 4 new Phase 4 tests:
+     - `fork_child_lazy_promotion_cow_coherence_and_shared_tier2_code_group`: verifies Tier 1 start, `< 256` exits & sleeping low-CPU non-promotion, `FORK_PROMOTE_EXITS` & `FORK_PROMOTE_CPU_NS` promotion, shared Tier 2 `CodeGroup` with 0 retranslation, RO borrowed `memfd` mirroring, CoW break + lazy anonymous `memfd` promotion preserving untouched sibling borrows, owner recall unmirroring child's RO mirror, oversized `> 64 MiB` VMA Tier 0 safety, and grandchild inheritance.
+     - `promoted_fork_anon_vma_madvise_dontneed_and_munmap`: verifies `MADV_DONTNEED` (`pagemap = true` and `false`) zero-fill coherence in both soft-MMU and Direct Arena across borrowed and own promoted pages, plus `munmap` on mixed borrowed+own slab-`memfd` VMAs returning loans to parent RW.
+     - `promoted_fork_cow_kernel_write_mprotect_and_release_coherence`: verifies `Mm::write` (`cow_break`), `mprotect(PROT_NONE -> RW)`, and `Mm::release` (`process_mrelease`) on RO-mirrored borrowed pages, plus clearing `arena_promotable` above `max_arena_size()`.
+     - `fork_child_promotes_to_tier2_machine_end_to_end`: real AArch64 `Machine` (`Tier::DirectArena`) guest running `clone(SIGCHLD)` -> child looping 300 BKL syscalls -> verifying live fork promotion counter `> 0`, Tier 2 RO borrowed read, CoW break + lazy `memfd` write, `madvise(MADV_DONTNEED)`, and parent isolation.
+   - Real Alpine Linux arm64 `appine-run --tier 2` checks (release build):
+     - `100 x /bin/sh -c true` loop triggered **0** fork promotions (`317–343 ms` total, matching Phase 3 newborn `execve` cost with zero Phase 4 promotion overhead).
+     - Real forked `/bin/sh` subshell doing 300 BKL syscalls (`umask`) and pure-CPU forked `/bin/sh` subshell (`50,000` arithmetic iterations, 0 BKL syscalls) both promoted live (`direct_arena: promoted mm=2 to 4 GiB ... (fork child)`) and exited cleanly.
+   - Physical Android device (`SM-S9110`, Android 16, 39-bit / 512 GiB VA, 4 KiB pages):
+     - Cross-compiled `appine-kernel` tests (`aarch64-linux-android30`) executed natively on device: **`34/34` `direct_arena` tests pass** (`0.58 s` after code tidying).
+     - `./gradlew installDebug connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=io.github.mthli.appine.MachineTest#trimMemoryKeepsTheMachineWorking`: pass.
+     - Live Tier 2 Firefox 160.0 Wayland launch (`firefox https://example.com`) in `io.github.mthli.appine.debug`: `Example Domain` rendered cleanly at 120 Hz in `DisplayActivity` in ~5 s with zero crashes, zero panics, and zero `Tier 1:` fallback messages; Firefox Main (`mm=298`) elastically grew `4 GiB -> 8 GiB -> 32 GiB` (`end=0x57fc00000`), **11 ForkServer children** (`mm=308..331`) promoted live into Tier 2 (`4 GiB`, with Web Content children growing `4 GiB -> 8 GiB` and `8 GiB -> 32 GiB`), sharing the Tier 2 `CodeGroup` for `firefox` across all promoted children; `/proc/<pid>/maps` measured `16,081` host VMAs (`4,207` mirrored arena VMAs across all 4 × `32 GiB` superblocks), `169.98 GiB` mapped (`342.02 GiB` free 39-bit host VA headroom), `358` threads, `VmRSS = 1.52 GiB`.
 
 ---
 

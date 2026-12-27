@@ -54,10 +54,10 @@ use appine_engine::{MapError, Mmu, PAGE_SIZE, VA_BITS, prot};
 
 use crate::cell::RefCell;
 use crate::direct_arena::{
-    self, AcquirePolicy, ArenaActivity, ArenaBacking, ArenaLease, ArenaMirrorOutcome, ArenaOwners,
-    CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT, ET_DYN_BASE_DIRECT, GUARD_BYTES,
-    MAX_GAP_DIRECT, MIN_ARENA_SIZE, MIN_GAP_DIRECT, MemfdAlloc, MemfdSlabLease,
-    RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
+    self, ANON_PROMOTE_MEMFD_MAX, AcquirePolicy, ArenaActivity, ArenaBacking, ArenaLease,
+    ArenaMirrorOutcome, ArenaOwners, CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT,
+    ET_DYN_BASE_DIRECT, GUARD_BYTES, MAX_GAP_DIRECT, MIN_ARENA_SIZE, MIN_GAP_DIRECT, MemfdAlloc,
+    MemfdSlabLease, RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
 };
 use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
@@ -1785,6 +1785,10 @@ pub struct Mm {
     compact_layout: bool,
     /// Whether this address space is eligible for Direct Arena mirroring and `memfd` backing.
     direct_arena_eligible: bool,
+    /// Whether this forked child started on Tier 1 (`direct_arena_eligible == false`) to keep
+    /// `fork + exec` zero-overhead, but has a Direct Arena-compatible layout and should lazily
+    /// promote into Tier 2 once it crosses the fork activity threshold.
+    arena_promotable: bool,
     /// Active buddy-allocated hardware-sandboxed Direct Arena lease (if currently attached).
     direct_arena: Option<ArenaLease>,
     /// Kernel's shared Direct Arena owner registry, retained while attached so live arena growth
@@ -1908,6 +1912,7 @@ impl Mm {
             unmapped_fills: Vec::new(),
             compact_layout: false,
             direct_arena_eligible: false,
+            arena_promotable: false,
             direct_arena: None,
             direct_arenas: None,
             arena_activity: None,
@@ -2882,6 +2887,22 @@ impl Mm {
         self.direct_arena_eligible
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_arena_promotable(&self) -> bool {
+        self.arena_promotable
+    }
+
+    #[inline]
+    pub(crate) fn is_fork_promotion_pending(&self) -> bool {
+        self.arena_promotable && !self.direct_arena_eligible && self.direct_arena.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn in_arena_promote_cooldown(&self, now_ms: u64) -> bool {
+        now_ms < self.arena_next_promote_ms
+    }
+
     #[inline]
     pub(crate) fn direct_arena_window(&self) -> Option<(u64, u64)> {
         self.direct_arena.as_ref().map(|a| (a.base(), a.size()))
@@ -2909,11 +2930,32 @@ impl Mm {
             && (exits > 0 || self.any_user_in_guest())
     }
 
+    /// Whether this Tier 1 address space has satisfied the warmup / fork-promotion threshold to
+    /// acquire a Direct Arena lease.
+    #[inline]
+    fn is_ready_for_arena_promotion(&self, now_ms: u64, cpu_ns: impl FnOnce() -> u64) -> bool {
+        if self.direct_arena_eligible {
+            return self.is_warm_for_arena(now_ms);
+        }
+        if !self.arena_promotable {
+            return false;
+        }
+        let exits = self.arena_activity.as_ref().map_or(0, |a| a.exits());
+        if exits >= direct_arena::FORK_PROMOTE_EXITS {
+            return true;
+        }
+        now_ms.saturating_sub(self.arena_created_ms) >= direct_arena::FORK_PROMOTE_CPU_MS
+            && cpu_ns() >= direct_arena::FORK_PROMOTE_CPU_NS
+    }
+
     /// Cheap inline predicate checked on BKL syscall exit and periodic maintenance to detect a
-    /// Tier 2-eligible address space currently running on Tier 1 that should attempt promotion.
+    /// Tier 2-eligible or fork-promotable address space currently running on Tier 1 that should
+    /// attempt promotion.
     #[inline]
     pub(crate) fn needs_arena_promotion_check(&self) -> bool {
-        self.direct_arena_eligible && self.direct_arena.is_none() && self.code_space.is_some()
+        (self.direct_arena_eligible || self.arena_promotable)
+            && self.direct_arena.is_none()
+            && self.code_space.is_some()
     }
 
     #[inline]
@@ -2940,10 +2982,10 @@ impl Mm {
         {
             o.remove(self.id);
         }
+        self.arena_next_promote_ms = 0;
         if permanent {
             self.direct_arena_eligible = false;
-        } else {
-            self.arena_next_promote_ms = 0;
+            self.arena_promotable = false;
         }
     }
 
@@ -2990,29 +3032,39 @@ impl Mm {
             return false;
         };
         let (base, size) = (lease.base(), lease.size());
+        let from_fork = self.arena_promotable && !self.direct_arena_eligible;
         self.space_generation.fetch_add(1, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.quiesce_except(current);
         self.detach_code_space();
+        self.direct_arena_eligible = true;
+        self.arena_promotable = false;
         self.install_direct_arena(lease, Some(owners));
+        #[cfg(test)]
+        if from_fork {
+            direct_arena::note_fork_promotion_for_test();
+        }
         crate::debug::log(format_args!(
-            "direct_arena: promoted mm={} to {} GiB at {base:#x}",
+            "direct_arena: promoted mm={} to {} GiB at {base:#x}{}",
             self.id,
-            size >> 30
+            size >> 30,
+            if from_fork { " (fork child)" } else { "" }
         ));
         true
     }
 
-    /// Checks warmup and retry-cooldown gates before calling [`Mm::try_promote_direct_arena`].
+    /// Checks warmup/fork-activity and retry-cooldown gates before calling
+    /// [`Mm::try_promote_direct_arena`].
     pub(crate) fn maybe_promote_direct_arena_at(
         &mut self,
         owners: &Rc<RefCell<ArenaOwners>>,
         current: Option<&Arc<TaskSync>>,
         now_ms: u64,
+        cpu_ns: impl FnOnce() -> u64,
     ) -> bool {
         if !self.needs_arena_promotion_check()
             || now_ms < self.arena_next_promote_ms
-            || !self.is_warm_for_arena(now_ms)
+            || !self.is_ready_for_arena_promotion(now_ms, cpu_ns)
         {
             return false;
         }
@@ -3023,12 +3075,13 @@ impl Mm {
         &mut self,
         owners: &Rc<RefCell<ArenaOwners>>,
         current: Option<&Arc<TaskSync>>,
+        cpu_ns: impl FnOnce() -> u64,
     ) -> bool {
         if !self.needs_arena_promotion_check() {
             return false;
         }
         let now_ms = direct_arena::monotonic_ms();
-        self.maybe_promote_direct_arena_at(owners, current, now_ms)
+        self.maybe_promote_direct_arena_at(owners, current, now_ms, cpu_ns)
     }
 
     /// Ensures the Direct Arena covers guest VAs up to `end` (with its `GUARD_BYTES` high guard).
@@ -3090,7 +3143,7 @@ impl Mm {
             ));
             return ArenaCover::Grew;
         }
-        if self.direct_arena_eligible {
+        if self.direct_arena_eligible || self.arena_promotable {
             if direct_arena::arena_size_for_end(end).is_some() {
                 return ArenaCover::Covered;
             }
@@ -3109,7 +3162,11 @@ impl Mm {
         end: u64,
         doomed: &[(u64, u64)],
         unmap_ranges: &[(u64, u64)],
+        has_borrowed: bool,
     ) -> bool {
+        if has_borrowed {
+            return false;
+        }
         let ([(s, vlen)], [range]) = (doomed, unmap_ranges) else {
             return false;
         };
@@ -3309,6 +3366,7 @@ impl Mm {
         if v.backing == Backing::Anonymous
             && let Some(ops) = self.arena_cow_intervals(lo, hi, guest_prot, Self::read_only(v))
         {
+            let ro = Self::read_only(v);
             let mut ok = true;
             for op in ops {
                 let step_ok = match op.prot {
@@ -3320,6 +3378,10 @@ impl Mm {
                         p,
                         shared,
                     ),
+                    // Borrowed intervals are never writable from `v.region`: if readable, preserve
+                    // any existing RO borrowed mirror (demand-mirrored from the owner's `memfd`);
+                    // otherwise ensure they are unmirrored.
+                    None if op.borrowed && ro != 0 => true,
                     None => arena.unmirror(op.start, op.len) && !op.borrowed,
                 };
                 ok &= step_ok;
@@ -3402,12 +3464,13 @@ impl Mm {
             return;
         }
         if v.backing == Backing::Anonymous
-            && eff & prot::WRITE != 0
             && let Some(ops) = self.arena_cow_intervals(s, s + len, eff, eff & !prot::WRITE)
         {
+            let ro = eff & !prot::WRITE;
             for op in ops {
                 match op.prot {
                     Some(p) => self.arena_protect(op.start, op.len, p),
+                    None if op.borrowed && ro != 0 => self.arena_protect(op.start, op.len, ro),
                     None => self.arena_unmirror(op.start, op.len),
                 }
             }
@@ -3433,6 +3496,250 @@ impl Mm {
         }
     }
 
+    /// Mirrors present `memfd`-backed CoW `Borrowed` runs overlapping `[lo, hi)` strictly
+    /// read-only (`ro`, never writable) into the active Direct Arena so promoted forked children
+    /// read inherited parent pages at Tier 2 speed with zero RAM duplication.
+    fn arena_mirror_borrowed_range(&self, lo: u64, hi: u64, ro: u32) -> bool {
+        let Some(arena) = &self.direct_arena else {
+            return false;
+        };
+        let ro = mmu_prot(ro) & !prot::WRITE;
+        if ro & prot::READ == 0 {
+            return false;
+        }
+        let lo = lo.max(GUARD_BYTES);
+        let hi = hi.min(arena.usable_end());
+        if lo >= hi {
+            return false;
+        }
+        let cow = self.cow.borrow();
+        let mut ok = false;
+        for (b_gva, b_len, b_host, b_region) in cow.borrowed_in(lo, hi) {
+            let Some((fd, base_fd_off)) = b_region.memfd_backing_at(b_host) else {
+                continue;
+            };
+            let b_end = b_gva + b_len;
+            let mut cur = b_gva;
+            while cur < b_end {
+                let p = self.mmu.next_present(cur, b_end);
+                if p >= b_end {
+                    break;
+                }
+                if self.mmu.translate(p, prot::READ).is_none() {
+                    cur = p + PAGE_SIZE;
+                    continue;
+                }
+                let mut run_end = p + PAGE_SIZE;
+                while run_end < b_end && self.mmu.translate(run_end, prot::READ).is_some() {
+                    run_end += PAGE_SIZE;
+                }
+                let fd_off = base_fd_off + (p - b_gva);
+                ok |= arena.mirror_fd(p, run_end - p, fd, fd_off, ro, true);
+                cur = run_end;
+            }
+        }
+        ok
+    }
+
+    #[inline]
+    fn vma_anon_memfd_promotable(&self, v: &Vma) -> bool {
+        self.direct_arena_eligible
+            && v.backing == Backing::Anonymous
+            && !v.region.is_memfd()
+            && !v.reserved()
+            && !v.foreign()
+            && !v.droppable
+            && !v.region.has_io_write_pins()
+            && v.len <= ANON_PROMOTE_MEMFD_MAX
+    }
+
+    /// Collects contiguous present soft-MMU runs (preserving exact `READ | WRITE | EXEC` bits,
+    /// including prot-0 present sentinels) across non-borrowed regions of `[s, s + len)`.
+    fn collect_present_own_runs(&self, s: u64, len: u64) -> Vec<(u64, u64, u32)> {
+        let own_runs: Vec<(u64, u64)> = self.cow.borrow().own_runs(s, s + len).collect();
+        let entry_prot = |addr: u64| -> u32 {
+            let mut p = 0u32;
+            if self.mmu.translate(addr, prot::READ).is_some() {
+                p |= prot::READ;
+            }
+            if self.mmu.translate(addr, prot::WRITE).is_some() {
+                p |= prot::WRITE;
+            }
+            if self.mmu.translate(addr, prot::EXEC).is_some() {
+                p |= prot::EXEC;
+            }
+            p
+        };
+        let mut present_runs = Vec::new();
+        for &(r_start, r_len) in &own_runs {
+            let r_end = r_start + r_len;
+            let mut cur = r_start;
+            while cur < r_end {
+                let p = self.mmu.next_present(cur, r_end);
+                if p >= r_end {
+                    break;
+                }
+                let prot_bits = entry_prot(p);
+                let mut run_end = p + PAGE_SIZE;
+                while run_end < r_end
+                    && self.mmu.next_present(run_end, run_end + PAGE_SIZE) == run_end
+                    && entry_prot(run_end) == prot_bits
+                {
+                    run_end += PAGE_SIZE;
+                }
+                present_runs.push((p, run_end - p, prot_bits));
+                cur = run_end;
+            }
+        }
+        present_runs
+    }
+
+    /// Lazily promotes an inherited non-`memfd` `Backing::Anonymous` VMA (`<= ANON_PROMOTE_MEMFD_MAX`)
+    /// to pooled/dedicated `memfd` backing so a promoted forked child mirrors its own anonymous
+    /// pages coherently in Direct Arena without breaking untouched sibling CoW borrows.
+    fn promote_anon_to_memfd(
+        &mut self,
+        s: u64,
+        current: Option<&Arc<TaskSync>>,
+    ) -> Result<bool, Errno> {
+        if self.shared_with_others() {
+            self.quiesce_except(current);
+        }
+        let demote = {
+            let Some(v) = self.vmas.get(&s) else {
+                return Ok(false);
+            };
+            self.finish_write_probe(s, v)
+        };
+        if demote {
+            self.demote_direct_arena();
+            return Ok(false);
+        }
+        let (len, old_host) = {
+            let Some(v) = self.vmas.get(&s) else {
+                return Ok(false);
+            };
+            if !self.vma_anon_memfd_promotable(v) {
+                return Ok(false);
+            }
+            (v.len, v.host)
+        };
+        // Recall any lent pages backed by `old_host` before replacing `v.region`, while keeping
+        // untouched `borrowed` pages pointing at their original owner until written.
+        self.recall_range(s, s + len)?;
+        let host_len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
+        let alloc = direct_arena::alloc_memfd_region_pooled(host_len).map_err(|_| Errno::ENOMEM)?;
+        let new_host = alloc.base();
+        let new_region = HostRegion::memfd_alloc(alloc, host_len, true);
+
+        let present_runs = self.collect_present_own_runs(s, len);
+
+        // Copy only non-zero pages from present own runs so untouched pages stay sparse in `memfd`.
+        for &(run_start, run_len, _) in &present_runs {
+            let off = (run_start - s) as usize;
+            // SAFETY: `[run_start, run_start + run_len)` lies within `[s, s + len)`, so `off +
+            // run_len <= host_len` in both `old_host` and `new_host`.
+            unsafe {
+                copy_nonzero_pages(
+                    old_host.as_ptr().add(off),
+                    new_host.as_ptr().add(off),
+                    run_len as usize,
+                    None,
+                );
+            }
+        }
+
+        // Re-point present own PTEs to `new_host`, rolling back to `old_host` on OOM before
+        // replacing `v.region` / `v.host`.
+        for (idx, &(run_start, run_len, prot_bits)) in present_runs.iter().enumerate() {
+            let off = (run_start - s) as usize;
+            // SAFETY: `new_host + off` covers `run_len` bytes inside `new_region`.
+            let dst = unsafe { NonNull::new_unchecked(new_host.as_ptr().add(off)) };
+            if unsafe { cow_map_shared(&self.mmu, run_start, dst, run_len, prot_bits) }.is_err() {
+                for &(prev_start, prev_len, prev_prot) in &present_runs[..idx] {
+                    let prev_off = (prev_start - s) as usize;
+                    // SAFETY: restoring previously present entries back to `old_host` requires no
+                    // new page-table allocation.
+                    let src = unsafe { NonNull::new_unchecked(old_host.as_ptr().add(prev_off)) };
+                    unsafe { cow_map_shared(&self.mmu, prev_start, src, prev_len, prev_prot) }
+                        .expect("restore own mapping on memfd promotion rollback");
+                }
+                self.dirty = true;
+                return Err(Errno::ENOMEM);
+            }
+        }
+
+        let v = self.vmas.get_mut(&s).unwrap();
+        let old = std::mem::replace(&mut v.region, new_region);
+        v.host = new_host;
+        v.ro_prefilled.set(false);
+        self.graveyard.push(old);
+        self.dirty = true;
+        Ok(true)
+    }
+
+    /// Promotes an eligible non-`memfd` `PrivateFile` or own `Anonymous` VMA at `page` to pooled
+    /// `memfd` backing on demand. Returns `false` if `page` is not mapped/present with `need`.
+    fn try_promote_vma_for_arena(
+        &mut self,
+        page: u64,
+        need: u32,
+        current: Option<&Arc<TaskSync>>,
+    ) -> bool {
+        enum LazyMemfdPromote {
+            PrivateFile { s: u64, writable: bool },
+            Anonymous { s: u64 },
+        }
+        let promote = {
+            let Some((&s, v)) = self.vmas.range(..=page).next_back() else {
+                return false;
+            };
+            let end = s + v.contents_len().min(v.len);
+            let p = mmu_prot(v.prot);
+            if page >= end
+                || p == 0
+                || p & need != need
+                || self.mmu.next_present(page, page + PAGE_SIZE) != page
+            {
+                return false;
+            }
+            if v.backing == Backing::PrivateFile
+                && !v.region.is_memfd()
+                && (v.written.get() || need & prot::WRITE != 0 || v.prot & prot::WRITE != 0)
+                && !v.region.has_io_write_pins()
+                && self.vma_private_file_memfd_eligible(v)
+            {
+                Some(LazyMemfdPromote::PrivateFile {
+                    s,
+                    writable: v.prot & prot::WRITE != 0,
+                })
+            } else if self.vma_anon_memfd_promotable(v)
+                && self.cow.borrow().borrowed_at(page).is_none()
+            {
+                Some(LazyMemfdPromote::Anonymous { s })
+            } else {
+                None
+            }
+        };
+        match promote {
+            Some(LazyMemfdPromote::PrivateFile { s, writable }) => {
+                if writable && self.shared_with_others() {
+                    // Quiesce sibling threads before copying a writable `PrivateFile` into a fresh
+                    // `memfd` so concurrent Tier 0 stores to the old host mapping are never lost.
+                    self.quiesce_except(current);
+                }
+                if self.unshare(s).is_ok() && self.mmu.translate(page, need).is_none() {
+                    let _ = self.try_fault_in(page, need);
+                }
+            }
+            Some(LazyMemfdPromote::Anonymous { s }) => {
+                let _ = self.promote_anon_to_memfd(s, current);
+            }
+            None => {}
+        }
+        true
+    }
+
     pub(crate) fn ensure_arena_mirrored_for(
         &mut self,
         addr: u64,
@@ -3454,44 +3761,8 @@ impl Mm {
         {
             return ArenaMirrorOutcome::Mirrored;
         }
-        // A written `PrivateFile` VMA can lack `memfd` backing if it initially exceeded
-        // `WRITABLE_FILE_MEMFD_MAX` (e.g. musl mapping a PT_LOAD segment with a large `.bss`
-        // tail like `libscudo.so` before overwriting `.bss` with `MAP_ANONYMOUS`), came from
-        // `mremap`/`refresh_file_extent`, or was patched via `write_force`. Once its current
-        // slice fits `WRITABLE_FILE_MEMFD_MAX`, promote it to a pooled `memfd` on demand so
-        // Direct Arena mirrors it coherently instead of single-stepping every access in Tier 0.
-        let promote_private_file = {
-            let Some((&s, v)) = self.vmas.range(..=page).next_back() else {
-                return ArenaMirrorOutcome::Unmirrorable;
-            };
-            let end = s + v.contents_len().min(v.len);
-            let p = mmu_prot(v.prot);
-            if page >= end || p == 0 || p & need != need {
-                return ArenaMirrorOutcome::Unmirrorable;
-            }
-            if self.mmu.next_present(page, page + PAGE_SIZE) != page {
-                return ArenaMirrorOutcome::Unmirrorable;
-            }
-            if v.backing == Backing::PrivateFile
-                && !v.region.is_memfd()
-                && (v.written.get() || need & prot::WRITE != 0)
-                && !v.region.has_io_write_pins()
-                && self.vma_private_file_memfd_eligible(v)
-            {
-                Some((s, v.prot & prot::WRITE != 0))
-            } else {
-                None
-            }
-        };
-        if let Some((s, writable)) = promote_private_file {
-            if writable && self.shared_with_others() {
-                // Quiesce sibling threads before copying a writable `PrivateFile` into a fresh
-                // `memfd` so concurrent Tier 0 stores to the old host mapping are never lost.
-                self.quiesce_except(current);
-            }
-            if self.unshare(s).is_ok() && self.mmu.translate(page, need).is_none() {
-                let _ = self.try_fault_in(page, need);
-            }
+        if !self.try_promote_vma_for_arena(page, need, current) {
+            return ArenaMirrorOutcome::Unmirrorable;
         }
         let Some(arena) = &self.direct_arena else {
             return ArenaMirrorOutcome::NotArena;
@@ -3506,10 +3777,11 @@ impl Mm {
         };
         let end = s + v.contents_len().min(v.len);
         let p = mmu_prot(v.prot);
-        if page >= end || p == 0 || p & need != need {
-            return ArenaMirrorOutcome::Unmirrorable;
-        }
-        if self.mmu.next_present(page, page + PAGE_SIZE) != page {
+        if page >= end
+            || p == 0
+            || p & need != need
+            || self.mmu.next_present(page, page + PAGE_SIZE) != page
+        {
             return ArenaMirrorOutcome::Unmirrorable;
         }
         if v.backing == Backing::Anonymous {
@@ -3517,11 +3789,28 @@ impl Mm {
             {
                 return ArenaMirrorOutcome::Unmirrorable;
             }
-            let cow = self.cow.borrow();
-            if cow.borrowed_at(page).is_some() {
-                return ArenaMirrorOutcome::Unmirrorable;
+            let (is_borrowed, is_lent) = {
+                let cow = self.cow.borrow();
+                (cow.borrowed_at(page).is_some(), cow.contains_lent(page))
+            };
+            if is_borrowed {
+                if need & prot::WRITE != 0 {
+                    return ArenaMirrorOutcome::Unmirrorable;
+                }
+                let ro = Self::read_only(v);
+                let lo = (page & !(LEAF_SPAN - 1)).max(s).max(GUARD_BYTES);
+                let hi = ((page | (LEAF_SPAN - 1)) + 1)
+                    .min(end)
+                    .min(arena.usable_end());
+                return if self.arena_mirror_borrowed_range(lo, hi, ro)
+                    && arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
+                {
+                    ArenaMirrorOutcome::Mirrored
+                } else {
+                    ArenaMirrorOutcome::Unmirrorable
+                };
             }
-            if cow.contains_lent(page) {
+            if is_lent {
                 if need & prot::WRITE != 0 {
                     return ArenaMirrorOutcome::Unmirrorable;
                 }
@@ -8547,6 +8836,7 @@ impl Mm {
         }
         let mut returned = Vec::new();
         for (g, n) in remapped {
+            self.arena_unmirror(g, n);
             returned.extend(self.cow.get_mut().remove_borrowed(g, g + n));
         }
         // Threads still running guest code flush before the owners get their pages back
@@ -9160,7 +9450,7 @@ impl Mm {
             .range(addr..end)
             .map(|(&s, v)| (s, v.len))
             .collect();
-        if self.try_retain_munmap_slab(addr, end, &doomed, &unmap_ranges) {
+        if self.try_retain_munmap_slab(addr, end, &doomed, &unmap_ranges, !borrowed.is_empty()) {
             self.give_back(borrowed);
             return Ok(());
         }
@@ -9335,13 +9625,25 @@ impl Mm {
         child.exe_open = self.exe_open.clone();
         child.dbt_regs = self.dbt_regs;
         child.memops = self.memops.clone();
-        // Forked children start on soft-MMU (`direct_arena_eligible == false`), but preserve the
-        // parent's `compact_layout` and `mmap_top` so allocators with address-span metadata (e.g.
-        // Scudo's `PageMap`) inherited from a compact Direct Arena layout do not jump to `128 TiB`
-        // on the next `mmap`. Mappings that do not fit below `mmap_top` grow contiguously upward
-        // from `MIN_ARENA_SIZE` (`4 GiB`).
+        // Forked children start on soft-MMU (`direct_arena_eligible == false`) to keep
+        // `fork + exec` zero-overhead, but preserve the parent's `compact_layout` and `mmap_top`
+        // so allocators with address-span metadata (e.g. Scudo's `PageMap`) inherited from a
+        // compact Direct Arena layout do not jump to `128 TiB` on the next `mmap`. When the
+        // parent has a Direct Arena-compatible layout, mark the child `arena_promotable` so
+        // long-lived `fork()` children (Firefox Web Content / RDD / Socket) lazily promote into
+        // Tier 2 once they cross the activity threshold.
         child.compact_layout = self.compact_layout;
         child.mmap_top = self.mmap_top;
+        if (self.direct_arena_eligible || self.arena_promotable)
+            && self.compact_layout
+            && self.mmap_top <= direct_arena::max_arena_size()
+            && direct_arena::arena_size_for_end(self.highest_vma_end()).is_some()
+        {
+            let now_ms = direct_arena::monotonic_ms();
+            child.arena_promotable = true;
+            child.arena_created_ms = now_ms;
+            child.arena_activity = Some(Arc::new(ArenaActivity::new(now_ms)));
+        }
         child.fills = self.fills;
         child.start_stack = self.start_stack;
         child.stack_low = self.stack_low;
@@ -10594,7 +10896,7 @@ impl Mm {
     /// Whether an mmap hint can be used as it is: free below the top of the mmap area and clear of
     /// the guard gap below any grows-down mapping above it.
     fn hint_fits(&self, hint: u64, len: u64) -> bool {
-        let limit = if self.direct_arena_eligible {
+        let limit = if self.direct_arena_eligible || self.arena_promotable {
             self.mmap_top
         } else {
             self.mmap_top.max(DEFAULT_MMAP_TOP)
@@ -11492,6 +11794,9 @@ impl Drop for Mm {
         if !self.ephemeral_inos.is_empty() {
             crate::syscall::tl_sweep::note(crate::syscall::tl_sweep::EPHEMERAL_CLOSED);
         }
+        // Unmirror any active Direct Arena mappings (including read-only borrowed CoW mirrors)
+        // before returning loans to surviving owners.
+        let _ = self.direct_arena.take();
         self.release_cow();
         // SAFETY: self.mmu is not used afterwards
         let mmu = unsafe { ManuallyDrop::take(&mut self.mmu) };
@@ -13440,6 +13745,15 @@ impl Mm {
                         own,
                         region: &v.region,
                     });
+                    // Unmirror any read-only borrowed Direct Arena mapping BEFORE remapping soft
+                    // PTEs and returning the loan to the owner; on host unmirror failure roll back
+                    // without dropping the loan so the owner cannot overwrite a still-mirrored page.
+                    if let Some(arena) = &self.direct_arena
+                        && !arena.unmirror(at, chunk)
+                    {
+                        self.rollback_materialize(&leaves);
+                        return Err(Errno::ENOMEM);
+                    }
                     // Keep a provisional copy read-only while a later leaf could still fail.
                     let staged = if len == PAGE_SIZE {
                         full
