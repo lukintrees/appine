@@ -360,14 +360,14 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
 
     /**
      * Single-character symbols and arrows are centred optically on the `"0"` digit midline so
-     * descenders (`|`, `[`, `]`, `{`, `}`, `;`), high punctuation (`*`, `^`), and fallback-font
-     * arrows align with neighbouring uppercase labels. Backtick (`` ` ``) keeps its natural
-     * baseline position so its top-aligned grave-accent shape stays recognisable without keycap
-     * borders; multi-character uppercase/digit labels already sit on the cap midline.
+     * descenders (`|`, `[`, `]`, `{`, `}`, `;`) and fallback-font arrows align with neighbouring
+     * uppercase labels. High-set punctuation (`` ` ``, `*`, `^`) keeps its natural baseline
+     * position so its top-aligned shape stays recognisable without keycap borders; multi-character
+     * uppercase/digit labels already sit on the cap midline.
      */
     @SuppressLint("AppCompatCustomView") // The activity is a framework one, like the views it builds
     private fun label(text: String): TextView {
-        val centerGlyph = text.length == 1 && text != "`"
+        val centerGlyph = text.length == 1 && text[0] !in "`*^"
         val view = if (centerGlyph) {
             object : TextView(context) {
                 override fun onDraw(canvas: Canvas) {

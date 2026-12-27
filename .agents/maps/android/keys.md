@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 11 claims independently verified — 11 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: added shared `drawCenteredGlyph` helper and optically centred single-character extra-key glyphs except backtick)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: excluded `*` and `^` alongside `` ` `` from optical glyph centring in `ExtraKeysView`)
 
 ## Responsibilities
 
@@ -28,7 +28,7 @@
 ### Pages and adaptive layout
 
 - Three pages exist: `KEYS` (two rows of 7 scrolling + 1 fixed: `ESC / - HOME ↑ END |` + `SHIFT`, `TAB CTRL ALT ← ↓ → ~` + `SYM`; single-row: `ESC TAB / - ↑ ↓ ← → HOME END | ~` + fixed `CTRL ALT SHIFT SYM`), `SYMBOLS` (two rows: `` ` $ * = ^ \ & `` + `%`, `[ ] { } < > ;` + `SYM`; single-row: `` ` $ * = ^ \ & % [ ] { } < > ; `` + fixed `SYM`), and `FUNCTIONS` (two rows: `F1..F6 PGUP` + shared `SHIFT`, `F7..F12 PGDN` + `SYM`; single-row: `F1..F12 PGUP PGDN` + fixed `SYM`).
-- Rows are `32 dp` tall (`ROW_DP`) with `12 dp` labels (`LABEL_DP`, in dp so system font scale leaves key labels fixed) and no borders or dividers. Single-character symbols and arrows except `` ` `` draw through `drawCenteredGlyph` to centre their ink bounding box on the `"0"` digit midline; `` ` `` keeps its natural baseline height and multi-character uppercase/digit labels use standard `TextView` drawing.
+- Rows are `32 dp` tall (`ROW_DP`) with `12 dp` labels (`LABEL_DP`, in dp so system font scale leaves key labels fixed) and no borders or dividers. Single-character symbols and arrows except `` ` ``, `*`, and `^` draw through `drawCenteredGlyph` to centre their ink bounding box on the `"0"` digit midline; `` ` ``, `*`, and `^` keep their natural baseline height and multi-character uppercase/digit labels use standard `TextView` drawing.
 - `onConfigurationChanged` calls `requestLayout()` so `onMeasure` chooses layout mode from post-inset width rather than stale bounds. `updateLayoutMode` uses single-row when `width >= round(600 * density)` or (`orientation == ORIENTATION_LANDSCAPE && screenHeightDp <= 480`), and two rows otherwise.
 - Mode switches cancel all `Press`es, reparent existing key views (`arrangePages`) while keeping `shown` page and modifier states, reset `scroll.scrollTo(0, 0)`, and call `refresh()`.
 - `onMeasure` divides width across 8 columns (two-row) or 16 columns (single-row), clamping column width `c` to at least `round(45 * density)` (`MIN_COLUMN_DP`) and assigning any remainder to `last` (`SYM`) so key widths and `SYM` bounds stay aligned across single-row pages (leaving one column blank before `SYM` on the 15-key `FUNCTIONS` page when all 16 fit). Changes to `c` call `forceLayout()` on every page's grid and rows.
