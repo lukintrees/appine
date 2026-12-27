@@ -339,3 +339,17 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
    - Promoting a forked child's inherited anonymous VMA copies only touched non-zero pages (`copy_nonzero_pages`) and releases the old host slice on swap, avoiding permanent 2x RSS; cap single-VMA promotion at `64 MiB` (matching `WRITABLE_FILE_MEMFD_MAX`) so huge sparse reservations never stall on promotion.
 7. **Mixed Tier 1 / Tier 2 memory budget**:
    - Under demand-driven promotion, a short-lived process runs on Tier 1 while long-lived processes run on Tier 2. Keeping `pool` (`POOL_SIZE = 16`, `POOL_KEEP_WORDS = 64 MiB`) shared across profiles prevents unbounded code-cache retention across tiers.
+
+---
+
+## 5. Final Verification and Rollout Status
+
+End-to-end release-gate verification on `9fcb60d5` (after Phases 1–5, §4 mitigations, Tier 2 CI enablement, and vDSO/pointer-`CMP` fast-loop fixes):
+
+- **GitHub Actions `Full tests` (`full.yml`, run #255)**: `23/23` jobs passed, covering all 10 Tier 2 and 10 Tier 1 `difftest` shards (gVisor, Starnix, and core suites) plus `Network, Wayland, lockstep & clang`.
+- **Full LTP syscall suite (`scripts/ltp -t 2 -j 8`, ARM64 Linux VM, 1,552 tests)**: `PASS 1134 / CONF 347 / FAIL 69 / SKIP 2 / BUG 0 / TIMEOUT 0` (`1m20s`), with **0** Tier 2-specific regressions against Tier 1 on the same binary (the 6 failures differing from the older Linux 6.1 baseline—`clock_nanosleep02`, `epoll_pwait03`, `execveat03`, `preadv203`, `preadv203_64`, `recvmsg01`—reproduced identically on Tier 1 and Tier 2).
+- **Physical 39-bit Android device (`SM-S9110`, Android 16, 4 KiB pages, 512 GiB host VA)**:
+  - Native cross-compiled unit tests (`aarch64-linux-android30`, `umask 0022`): **`304/304` pass** (`appine-engine`: `dbt` `134/134`, `dbt_loop` `21/21`, `dbt_trace` `30/30`, `guard` `4/4`; `appine-kernel`: `direct_arena` `36/36`, `dbt_cache` `45/45`, `vdso` `4/4`, `oom::tests` `16/16`, `loader::tests` `14/14`).
+  - Instrumentation E2E on Tier 2 + Vulkan GPU `dma-buf`: `DisplayTest#alpineFirefoxWayland` pass (`21.8 s`, 5-member shared Tier 2 `CodeGroup`, 8 ForkServer children promoted live, `0` `Tier 1:` fallbacks, `0` BKL stalls), `DisplayTest#alpineWestonSimpleShmAndFootRenderPixels` pass (`9.3 s`), `MachineTest#trimMemoryKeepsTheMachineWorking` pass (`0.4 s`).
+  - Live Firefox Wayland + `trim_memory` telemetry (`18.2°C`, warm `.dbt` cache): `loaded /usr/lib/firefox/firefox` -> `START DisplayActivity` **`1.88 s`** (`Displayed` **`2.02 s`**); pre-trim `VmRSS 875.3 MiB`, `Pss 722.8 MiB` (`Pss_Anon 186.2 MiB`, `Pss_Shmem 258.4 MiB`, `SwapPss 0.3 MiB`), `6,201` host VMAs (`866` `memfd`), `91.52 GiB` mapped (`420.48 GiB` free 39-bit host VA); after `am send-trim-memory RUNNING_CRITICAL`, `5` sleeping owners evicted (`16 ms`) and `1` idle `32 GiB` secondary superblock reclaimed (`22 ms`), dropping mapped VA to `49.57 GiB` (`462.43 GiB` free), `VmRSS 619.1 MiB`, `Pss 484.1 MiB`, `5,402` host VMAs, waking cleanly on touch input with `0` crashes and `0` `Tier 1:` fallbacks.
+- **Rollout status**: Keep Tier 1 as the default execution mode (`tier = 1`) and Tier 2 as an opt-in setting on 4 KiB hosts for several releases to accumulate real-world soak time before switching the default.
