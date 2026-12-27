@@ -5839,4 +5839,643 @@ mod tests {
             QuiescentAction::Idle(_)
         ));
     }
+
+    fn parse_disk_record_flags(buf: &[u8]) -> Vec<(u64, u32)> {
+        assert!(buf.len() >= DISK_HEADER_BYTES);
+        let entries = u32::from_le_bytes(buf[144..148].try_into().unwrap()) as usize;
+        let mut off = DISK_HEADER_BYTES;
+        let mut out = Vec::with_capacity(entries);
+        for _ in 0..entries {
+            let pc = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            let nguest = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as usize;
+            let nhost = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+            let nrelocs = u32::from_le_bytes(buf[off + 16..off + 20].try_into().unwrap()) as usize;
+            let nlinks = u32::from_le_bytes(buf[off + 20..off + 24].try_into().unwrap()) as usize;
+            let nfaults = u16::from_le_bytes(buf[off + 34..off + 36].try_into().unwrap()) as usize;
+            let nfast_fixups =
+                u16::from_le_bytes(buf[off + 36..off + 38].try_into().unwrap()) as usize;
+            let flags = u32::from_le_bytes(buf[off + 44..off + 48].try_into().unwrap());
+            out.push((pc, flags));
+            off +=
+                48 + 4 * (nguest + nhost + nrelocs) + 16 * nlinks + 8 * nfaults + 24 * nfast_fixups;
+        }
+        assert_eq!(off, buf.len());
+        out
+    }
+
+    #[test]
+    fn live_hotswap_seals_startup_on_upgraded_and_extra_spaces_while_trim_does_not() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        const RECORD_FLAG_STARTUP: u32 = 1 << 3;
+        const HALF: u32 = 700;
+        const SMALL_HALF: u32 = 100;
+
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+
+        let big_file = dir.0.join("big");
+        let (big_elf, big_part2_off) = two_part_executable(HALF);
+        fs::write(&big_file, big_elf).unwrap();
+        let big_src = disk_source_for_file(PC, &big_file);
+
+        let small_file = dir.0.join("small");
+        let (small_elf, small_part2_off) = two_part_executable(SMALL_HALF);
+        fs::write(&small_file, small_elf).unwrap();
+        let small_src = disk_source_for_file(PC, &small_file);
+
+        // 1. Pre-trim live persistence (`hot_swap = None`) must NOT seal startup tagging so
+        //    blocks compiled later during startup keep `RECORD_FLAG_STARTUP`.
+        let mut mm_trim = crate::mm::Mm::new();
+        map_program(&mut mm_trim, &big_file);
+        let cs_trim = mm_trim
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs_trim.space, &[big_src], None, true, true) == [big_src]);
+        run_at(&mm_trim, &cs_trim, PC + 0x78, u64::from(HALF));
+
+        let snap_trim = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_trim.space),
+            regs,
+            sources: vec![big_src],
+        };
+        cache.persist_live_spaces_for_trim(&[snap_trim]);
+
+        run_at(
+            &mm_trim,
+            &cs_trim,
+            PC + 0x78 + big_part2_off,
+            u64::from(HALF),
+        );
+        let trim_img = cs_trim
+            .space
+            .export_source(&big_src.dbt_source, None, 1, 0)
+            .unwrap();
+        let trim_recs = parse_disk_record_flags(trim_img.as_bytes());
+        let trim_part2: Vec<_> = trim_recs
+            .iter()
+            .filter(|&&(pc, _)| pc >= PC + 0x78 + big_part2_off)
+            .collect();
+        assert!(trim_part2.len() >= HALF as usize);
+        assert!(
+            trim_part2
+                .iter()
+                .all(|&&(_, flags)| (flags & RECORD_FLAG_STARTUP) != 0),
+            "pre-trim persistence (hot_swap = None) must not seal startup tagging"
+        );
+        drop(cs_trim);
+        drop(mm_trim);
+        appine_engine::trim_dbt_pool();
+
+        // 2. Quiescent hot-swap persistence (`hot_swap = Some(_)`) MUST seal startup tagging on
+        //    both persisted (`upgraded`) live spaces AND unpersisted (`extra_live_spaces`) spaces.
+        let cache2 = DbtDiskCache::new(dir.0.join("dbt-cache-hotswap"));
+        let mut mm_up = crate::mm::Mm::new();
+        map_program(&mut mm_up, &big_file);
+        let cs_up = mm_up
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache2.record_sources(&cs_up.space, &[big_src], None, true, true) == [big_src]);
+        run_at(&mm_up, &cs_up, PC + 0x78, u64::from(HALF));
+
+        // Space with < MIN_PERSIST_BLOCKS produces no LivePublished update and therefore lands
+        // exclusively in `extra_live_spaces`.
+        let mut mm_extra = crate::mm::Mm::new();
+        map_program(&mut mm_extra, &small_file);
+        let cs_extra = mm_extra
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(
+            cache2.record_sources(&cs_extra.space, &[small_src], None, true, true) == [small_src]
+        );
+        run_at(&mm_extra, &cs_extra, PC + 0x78, u64::from(SMALL_HALF));
+        assert!(cs_extra.space.block_count() < MIN_PERSIST_BLOCKS);
+
+        let snap_up = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_up.space),
+            regs,
+            sources: vec![big_src],
+        };
+        let snap_extra = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_extra.space),
+            regs,
+            sources: vec![small_src],
+        };
+        cache2.persist_live_spaces_with_options(
+            &[snap_up, snap_extra],
+            Some(HotSwapOptions {
+                mapped_min_bytes: 0,
+                trim_anon_min_bytes: 1,
+            }),
+        );
+
+        // Blocks translated after quiescent hot-swap must omit `RECORD_FLAG_STARTUP` in both
+        // spaces, while pre-seal blocks retain it.
+        run_at(&mm_up, &cs_up, PC + 0x78 + big_part2_off, u64::from(HALF));
+        run_at(
+            &mm_extra,
+            &cs_extra,
+            PC + 0x78 + small_part2_off,
+            u64::from(SMALL_HALF),
+        );
+
+        let up_img = cs_up
+            .space
+            .export_source(&big_src.dbt_source, None, 1, 0)
+            .unwrap();
+        let up_recs = parse_disk_record_flags(up_img.as_bytes());
+        let up_p1: Vec<_> = up_recs
+            .iter()
+            .filter(|&&(pc, _)| pc < PC + 0x78 + big_part2_off)
+            .collect();
+        let up_p2: Vec<_> = up_recs
+            .iter()
+            .filter(|&&(pc, _)| pc >= PC + 0x78 + big_part2_off)
+            .collect();
+        assert!(up_p1.len() >= HALF as usize && up_p2.len() >= HALF as usize);
+        assert!(up_p1.iter().all(|&&(_, f)| (f & RECORD_FLAG_STARTUP) != 0));
+        assert!(
+            up_p2.iter().all(|&&(_, f)| (f & RECORD_FLAG_STARTUP) == 0),
+            "quiescent hot-swap must seal startup tagging on persisted live spaces"
+        );
+
+        let extra_img = cs_extra
+            .space
+            .export_source(&small_src.dbt_source, None, 1, 0)
+            .unwrap();
+        let extra_recs = parse_disk_record_flags(extra_img.as_bytes());
+        let extra_p1: Vec<_> = extra_recs
+            .iter()
+            .filter(|&&(pc, _)| pc < PC + 0x78 + small_part2_off)
+            .collect();
+        let extra_p2: Vec<_> = extra_recs
+            .iter()
+            .filter(|&&(pc, _)| pc >= PC + 0x78 + small_part2_off)
+            .collect();
+        assert!(extra_p1.len() >= SMALL_HALF as usize && extra_p2.len() >= SMALL_HALF as usize);
+        assert!(
+            extra_p1
+                .iter()
+                .all(|&&(_, f)| (f & RECORD_FLAG_STARTUP) != 0)
+        );
+        assert!(
+            extra_p2
+                .iter()
+                .all(|&&(_, f)| (f & RECORD_FLAG_STARTUP) == 0),
+            "quiescent hot-swap must also seal startup tagging on extra_live_spaces"
+        );
+
+        drop(cs_up);
+        drop(cs_extra);
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn prewarm_relro_sources_prewarms_ready_dedups_and_skips_inflight() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        const RELRO_VA: u64 = PC + 0x2_0000;
+        const RELRO_VAL: u64 = 0x1122_3344_5566_7788;
+        const RELRO_HASH: u64 = 0xabcd_ef01_2345_6789;
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+
+        // Build an executable whose first block folds a load from RELRO_VA via ADRP + LDR,
+        // followed by BLOCKS synthetic blocks so the `.dbt` image carries `h.relro.len == 4096`.
+        let page_delta = ((RELRO_VA - PC) >> 12) as u32;
+        let adrp_x1 = 0x9000_0001 | ((page_delta & 3) << 29) | (((page_delta >> 2) & 0x7ffff) << 5);
+        let ldr_x1_x1 = 0xf940_0021; // ldr x1, [x1, #0]
+        let mut words = vec![0xd280_0000, adrp_x1, ldr_x1_x1];
+        for _ in 0..BLOCKS {
+            words.extend(TEST_BLOCK_INSNS);
+        }
+        words.extend([0xd280_0ba8, 0xd400_0001]); // mov x8, #93; svc #0
+        let elf_bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let prog_file = dir.0.join("relro_prog");
+        fs::write(&prog_file, crate::loader::tests::tiny_elf(2, &elf_bytes)).unwrap();
+
+        let relro_file = dir.0.join("relro_page");
+        let mut relro_page = vec![0u8; appine_engine::PAGE_SIZE as usize];
+        relro_page[0..8].copy_from_slice(&RELRO_VAL.to_le_bytes());
+        fs::write(&relro_file, &relro_page).unwrap();
+
+        let map_with_relro = |mm: &mut crate::mm::Mm| {
+            use crate::mm::flags;
+            map_program(mm, &prog_file);
+            let rf = File::open(&relro_file).unwrap();
+            mm.mmap(
+                RELRO_VA,
+                appine_engine::PAGE_SIZE,
+                appine_engine::prot::READ,
+                flags::MAP_FIXED | flags::MAP_PRIVATE,
+                Some((rf.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            mm.sync_except(None);
+        };
+
+        let src = disk_source_for_file(PC, &prog_file);
+        let relro_src = DbtSource {
+            start: RELRO_VA,
+            len: appine_engine::PAGE_SIZE,
+            id: [
+                src.dbt_source.id[0],
+                src.dbt_source.id[1],
+                DbtSpace::RO_RELRO_FLAG,
+                RELRO_HASH,
+                appine_engine::PAGE_SIZE,
+            ],
+        };
+
+        // 1. Cold compile with RELRO registered and persist `.dbt` image.
+        {
+            let mut mm = crate::mm::Mm::new();
+            map_with_relro(&mut mm);
+            let cs = mm
+                .code_space(&crate::mm::CodeGroups::default(), None)
+                .unwrap();
+            cs.space.set_immutable_sources(&[src.dbt_source]);
+            assert_eq!(
+                cs.space.set_ro_sources(&[relro_src]),
+                appine_engine::UnshareResult::Ok
+            );
+            let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+            cpu.state_mut().pc = PC + 0x78;
+            let mut dbt = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            assert_eq!(dbt.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], RELRO_VAL);
+            assert_eq!(cpu.state().x[0], u64::from(BLOCKS));
+            assert!(cache.enqueue_persist(&cs.space, regs, [src].into_iter()));
+            cache.flush_pending();
+        }
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let raw = fs::read(&path).unwrap();
+        let hdr_relro_len = u64::from_le_bytes(raw[120..128].try_into().unwrap());
+        assert_eq!(
+            hdr_relro_len,
+            appine_engine::PAGE_SIZE,
+            "persisted .dbt must carry GNU_RELRO dependency"
+        );
+
+        // 2. Import mapped `.dbt` into `templates.mapped[]` (Ready) via async load on a fresh
+        //    tracked space that has NOT yet registered RELRO -> initial prewarm defers (0 blocks)
+        //    and must not mark `relro_prewarmed`.
+        appine_engine::trim_dbt_pool();
+        let mut loaded = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            loaded.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
+        let mut mm1 = crate::mm::Mm::new();
+        map_with_relro(&mut mm1);
+        let cs1 = mm1
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        cs1.space.set_immutable_sources(&[src.dbt_source]);
+        assert!(cache.record_sources(&cs1.space, &[src], None, true, true) == [src]);
+        cache.install_loaded(&cs1.space, mm1.mmu(), regs, &mut loaded);
+        cache.finish_load(vec![loaded]);
+        cache.wait_background_loads();
+        assert_eq!(
+            cs1.space.block_count(),
+            0,
+            "mapped prewarm must defer before GNU_RELRO becomes read-only"
+        );
+        {
+            let skey = Arc::as_ptr(&cs1.space) as usize;
+            assert!(
+                !cache.tracked.lock().unwrap()[&skey]
+                    .relro_prewarmed
+                    .contains(&src.key())
+            );
+        }
+
+        // 3. Register GNU_RELRO and invoke `prewarm_relro_sources` -> spawns `"appine-dbt-prewarm"`,
+        //    installs all startup blocks, and marks `(cs1.space, src.key())` deduplicated.
+        assert_eq!(
+            cs1.space.set_ro_sources(&[relro_src]),
+            appine_engine::UnshareResult::Ok
+        );
+        cache.prewarm_relro_sources(&cs1.space, regs, &[src]);
+        cache.wait_background_loads();
+        assert!(cs1.space.block_count() >= BLOCKS as usize);
+        {
+            let skey = Arc::as_ptr(&cs1.space) as usize;
+            assert!(
+                cache.tracked.lock().unwrap()[&skey]
+                    .relro_prewarmed
+                    .contains(&src.key())
+            );
+        }
+
+        // 4. Second `prewarm_relro_sources` on the same tracked space is deduplicated: retire all
+        //    installed blocks, then verify a second call spawns no worker and leaves
+        //    `block_count() == 0`.
+        cs1.space.retire_outside(&[]);
+        assert_eq!(cs1.space.block_count(), 0);
+        cache.prewarm_relro_sources(&cs1.space, regs, &[src]);
+        assert!(
+            cache.bg_loads.lock().unwrap().is_empty(),
+            "deduplicated prewarm_relro_sources call must not spawn a background worker"
+        );
+        cache.wait_background_loads();
+        assert_eq!(
+            cs1.space.block_count(),
+            0,
+            "second prewarm_relro_sources call on same tracked space must deduplicate"
+        );
+
+        // 5. Untracked space bypasses `tracked` dedup and prewarms directly when Ready.
+        let mut mm2 = crate::mm::Mm::new();
+        map_with_relro(&mut mm2);
+        let cs2 = mm2
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        cs2.space.set_immutable_sources(&[src.dbt_source]);
+        assert_eq!(
+            cs2.space.set_ro_sources(&[relro_src]),
+            appine_engine::UnshareResult::Ok
+        );
+        cache.prewarm_relro_sources(&cs2.space, regs, &[src]);
+        cache.wait_background_loads();
+        assert!(cs2.space.block_count() >= BLOCKS as usize);
+
+        // 6. InFlight entries in `imported` must be skipped without marking `relro_prewarmed`.
+        let src_inflight = with_ino(src, src.dbt_source.id[1] + 99);
+        let cur_gen = appine_engine::dbt_template_generation();
+        let _inflight_handle = cache
+            .imported
+            .lock()
+            .unwrap()
+            .begin_async((src_inflight.key(), regs), cur_gen, BLOCKS as usize)
+            .ok()
+            .unwrap();
+        cache.prewarm_relro_sources(&cs1.space, regs, &[src_inflight]);
+        cache.wait_background_loads();
+        {
+            let skey = Arc::as_ptr(&cs1.space) as usize;
+            assert!(
+                !cache.tracked.lock().unwrap()[&skey]
+                    .relro_prewarmed
+                    .contains(&src_inflight.key()),
+                "InFlight imports must not be marked relro_prewarmed"
+            );
+        }
+
+        drop(cs1);
+        drop(cs2);
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn stale_generation_and_templates_aborted_do_not_reject_and_allow_retry() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (seed_space, src) = translated_program(&dir, BLOCKS);
+        assert!(cache.enqueue_persist(&seed_space, regs, [src].into_iter()));
+        cache.flush_pending();
+        drop(seed_space);
+
+        // 1. Real `MappedTemplateImport::StaleGeneration` on the async worker path: keep the
+        //    anonymous template arena non-empty so `trim_dbt_pool()` advances
+        //    `dbt_template_generation()` before the worker publishes with `Some(stale_gen)`.
+        assert!(appine_engine::dbt_template_stats().0 > 0);
+        let stale_gen = appine_engine::dbt_template_generation();
+        let dir_fd = cache.open_dir().unwrap();
+        let (image, touch) = read_image(&dir_fd, &src.name(regs), None).unwrap();
+        let entries = image.entry_count();
+        assert!(entries >= BLOCKS as usize);
+
+        let key = (src.key(), regs);
+        let handle = cache
+            .imported
+            .lock()
+            .unwrap()
+            .begin_async(key, stale_gen, entries)
+            .ok()
+            .unwrap();
+
+        // Seed `persisted` so we can verify an abort never clears it (unlike Invalid).
+        cache.pending.lock().unwrap().record_persisted(key, entries);
+
+        appine_engine::trim_dbt_pool();
+        assert!(
+            appine_engine::dbt_template_generation() > stale_gen,
+            "trim_dbt_pool must bump template generation when arena is non-empty"
+        );
+
+        cache.spawn_async_template_import(src, regs, image, touch, stale_gen, Arc::clone(&handle));
+        let file = dir.0.join("program");
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+        let mut loaded = LoadedImage::new(
+            src,
+            LoadedPayload::TemplatesAsync {
+                handle: Arc::clone(&handle),
+                entries,
+            },
+            None,
+        );
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded);
+        cache.finish_load(vec![loaded]);
+        cache.wait_background_loads();
+
+        assert!(matches!(
+            handle.try_outcome(),
+            AsyncTemplateOutcome::Aborted
+        ));
+        let cur_gen = appine_engine::dbt_template_generation();
+        assert!(
+            cache.imported.lock().unwrap().get(key, cur_gen).is_none(),
+            "aborted async import must cancel InFlight entry so retries can proceed"
+        );
+        {
+            let mut tracked = cache.tracked.lock().unwrap();
+            let skey = Arc::as_ptr(&cs.space) as usize;
+            let attempt = tracked
+                .get_mut(&skey)
+                .unwrap()
+                .attempts
+                .get_mut(&src.key())
+                .unwrap();
+            attempt.resolve_async();
+            assert_eq!(attempt.installed, 0);
+            assert_eq!(attempt.rejected, None);
+            assert!(attempt.async_import.is_none());
+        }
+        assert_eq!(cache.pending.lock().unwrap().known_blocks(key), entries);
+
+        // 2. Direct `LoadedPayload::TemplatesAborted` (sync StaleGeneration / OutOfMemory):
+        //    must leave `installed = false`, `attempt.rejected = None`, and `persisted` intact.
+        let mut aborted = LoadedImage::new(src, LoadedPayload::TemplatesAborted, None);
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut aborted);
+        assert!(!aborted.installed);
+        assert!(aborted.bg_prewarm.is_none());
+        cache.finish_load(vec![aborted]);
+        {
+            let tracked = cache.tracked.lock().unwrap();
+            let skey = Arc::as_ptr(&cs.space) as usize;
+            let attempt = &tracked[&skey].attempts[&src.key()];
+            assert_eq!(attempt.installed, 0);
+            assert_eq!(attempt.rejected, None);
+        }
+        assert_eq!(cache.pending.lock().unwrap().known_blocks(key), entries);
+
+        // 3. Subsequent load retries cleanly at the new generation and succeeds.
+        let mut retry = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            retry.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut retry);
+        cache.finish_load(vec![retry]);
+        cache.wait_background_loads();
+        assert!(matches!(
+            cache
+                .imported
+                .lock()
+                .unwrap()
+                .get(key, appine_engine::dbt_template_generation()),
+            Some(ImportedEntry::Ready(n)) if n == entries
+        ));
+
+        drop(cs);
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn real_os_eacces_latches_read_only_without_fault_injection() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        use std::os::unix::fs::{PermissionsExt, chown};
+
+        struct RestoreCreds {
+            orig_euid: libc::uid_t,
+            orig_egid: libc::gid_t,
+            dirs_to_restore: Vec<PathBuf>,
+        }
+        impl Drop for RestoreCreds {
+            fn drop(&mut self) {
+                if self.orig_euid == 0 {
+                    unsafe {
+                        let _ = libc::seteuid(0);
+                        let _ = libc::setegid(self.orig_egid);
+                    }
+                }
+                for d in &self.dirs_to_restore {
+                    let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let dir = Temp::new();
+        let regs = DbtRegs::Default;
+        let (space1, src1) = translated_program(&dir, BLOCKS);
+        let (space2, src2) = translated_program(&dir, BLOCKS + 300);
+        let src2_other = with_ino(src2, 99);
+
+        // Seed an existing trusted cache directory containing one readable `.dbt` image, plus a
+        // second parent directory where `dbt-cache/` does not yet exist.
+        let existing_cache = DbtDiskCache::new(dir.0.join("dbt-cache-existing"));
+        assert!(existing_cache.enqueue_persist(&space1, regs, [src1].into_iter()));
+        existing_cache.flush_pending();
+        let existing_file = existing_cache.dir.join(src1.name(regs).to_str().unwrap());
+        assert!(existing_file.exists());
+
+        let ro_parent = dir.0.join("ro-parent");
+        fs::create_dir(&ro_parent).unwrap();
+        let missing_cache = DbtDiskCache::new(ro_parent.join("dbt-cache"));
+
+        // Enqueue writes before dropping privileges or changing modes so export runs normally.
+        assert!(existing_cache.enqueue_persist(&space2, regs, [src2_other].into_iter()));
+        assert!(missing_cache.enqueue_persist(&space2, regs, [src2_other].into_iter()));
+
+        let orig_euid = unsafe { libc::geteuid() };
+        let orig_egid = unsafe { libc::getegid() };
+        let mut guard = RestoreCreds {
+            orig_euid,
+            orig_egid,
+            dirs_to_restore: vec![existing_cache.dir.clone(), ro_parent.clone()],
+        };
+
+        // If running as root (e.g. dev container), switch euid/egid in this isolated subprocess to
+        // `nobody` (65534) while giving ownership of the test dirs/files to 65534 so `open_cache_dir`
+        // trust checks (`uid == geteuid() && mode & 0o022 == 0`) still pass and real kernel DAC
+        // enforces `EACCES` on 0o500 directories.
+        if orig_euid == 0 {
+            const NOBODY: u32 = 65534;
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+            chown(&dir.0, Some(NOBODY), Some(NOBODY)).unwrap();
+            chown(&existing_cache.dir, Some(NOBODY), Some(NOBODY)).unwrap();
+            chown(&existing_file, Some(NOBODY), Some(NOBODY)).unwrap();
+            chown(&ro_parent, Some(NOBODY), Some(NOBODY)).unwrap();
+            unsafe {
+                assert_eq!(libc::setegid(NOBODY), 0);
+                assert_eq!(libc::seteuid(NOBODY), 0);
+            }
+        }
+
+        fs::set_permissions(&existing_file, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&existing_cache.dir, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o500)).unwrap();
+
+        // 1. Existing 0o500 dir owned by geteuid(): reads remain trusted and succeed without
+        //    latching `read_only`, while `flush_pending` hits real OS `EACCES` on `write_temp`
+        //    (`O_CREAT`) and latches `read_only = true`.
+        let loaded = existing_cache.read_for_load(&[src1], regs);
+        assert_eq!(loaded.len(), 1);
+        assert!(matches!(loaded[0].payload, LoadedPayload::Prewarm(Ok(_))));
+        assert!(!existing_cache.is_read_only());
+
+        existing_cache.flush_pending();
+        assert!(
+            existing_cache.is_read_only(),
+            "real OS EACCES on write_temp must latch read_only = true"
+        );
+        assert!(existing_cache.pending.lock().unwrap().items.is_empty());
+        assert!(!existing_cache.enqueue_persist(&space1, regs, [src1].into_iter()));
+
+        // 2. Non-existent `dbt-cache/` under a 0o500 parent dir: `lock_cache_dir`'s `create_dir`
+        //    hits real OS `EACCES` and latches `read_only = true`.
+        assert!(!missing_cache.is_read_only());
+        missing_cache.flush_pending();
+        assert!(
+            missing_cache.is_read_only(),
+            "real OS EACCES on create_dir in lock_cache_dir must latch read_only = true"
+        );
+        assert!(missing_cache.pending.lock().unwrap().items.is_empty());
+
+        // Silence unused mut warning while ensuring guard runs drop before Temp::drop.
+        guard.dirs_to_restore.push(dir.0.clone());
+        drop(guard);
+    }
 }
