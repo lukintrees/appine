@@ -2746,7 +2746,7 @@ impl Mm {
         self.sync_memops();
         self.ro_changed = true;
         self.sync_ro_sources();
-        if self.disk_cache.is_some() && !regs.uses_arena() {
+        if self.disk_cache.is_some() {
             self.record_disk_sources(!self.code_space.as_ref()?.space.has_blocks());
         }
         self.code_space.clone()
@@ -2784,12 +2784,7 @@ impl Mm {
             }
         } else if let Some(cs) = cs {
             cs.space.set_sources(&self.code_sources());
-            let regs = if cs.space.uses_arena() {
-                self.dbt_regs.with_arena()
-            } else {
-                self.dbt_regs
-            };
-            self.persist_after_unlock(&cs.space, regs, self.disk_code_sources());
+            self.persist_after_unlock(&cs.space, cs.space.regs(), self.disk_code_sources());
         }
         self.code_tag = 0;
     }
@@ -3939,9 +3934,6 @@ impl Mm {
         regs: appine_engine::DbtRegs,
         final_sources: impl Iterator<Item = DiskSource>,
     ) {
-        if regs.uses_arena() {
-            return;
-        }
         if let Some(cache) = &self.disk_cache
             && cache.enqueue_persist(space, regs, final_sources)
             && !with_deferred(|u| u.disk_cache = Some(cache.clone()))
@@ -3955,9 +3947,6 @@ impl Mm {
     pub(crate) fn live_disk_persist_snapshot(&self) -> Option<crate::dbt_cache::LiveSpaceSnapshot> {
         let _ = self.disk_cache.as_ref()?;
         if let Some(group) = &self.code_group {
-            if group.regs.uses_arena() {
-                return None;
-            }
             let sources: Vec<DiskSource> = group.disk_sources.borrow().iter().copied().collect();
             if sources.is_empty() {
                 return None;
@@ -3968,16 +3957,13 @@ impl Mm {
                 sources,
             })
         } else if let Some(cs) = &self.code_space {
-            if cs.space.uses_arena() {
-                return None;
-            }
             let sources: Vec<DiskSource> = self.disk_code_sources().collect();
             if sources.is_empty() {
                 return None;
             }
             Some(crate::dbt_cache::LiveSpaceSnapshot {
                 space: Arc::downgrade(&cs.space),
-                regs: self.dbt_regs,
+                regs: cs.space.regs(),
                 sources,
             })
         } else {
@@ -4068,9 +4054,6 @@ impl Mm {
         let (Some(cs), Some(cache)) = (&self.code_space, &self.disk_cache) else {
             return;
         };
-        if cs.space.uses_arena() {
-            return;
-        }
         if let Some(group) = &self.code_group {
             let has_rwx_file = self.vmas.values().any(Vma::is_rwx_private_file);
             let ranges = group.ranges.borrow();
@@ -4144,9 +4127,11 @@ impl Mm {
         if self.pending_disk_loads.is_empty() {
             return None;
         }
+        let space = self.code_space.clone()?;
+        let regs = space.space.regs();
         Some(DiskLoads {
-            space: self.code_space.clone()?,
-            regs: self.effective_dbt_regs(),
+            space,
+            regs,
             cache: self.disk_cache.clone()?,
             sources: std::mem::take(&mut self.pending_disk_loads),
         })
@@ -4187,7 +4172,6 @@ impl Mm {
         // A recently modified image cannot share tag-zero translations across address spaces.
         // Give it a private instance so its verified disk templates can still be used on this boot.
         if self.disk_cache.is_some()
-            && !regs.uses_arena()
             && self.vmas.values().any(|v| {
                 v.prot & prot::EXEC != 0 && v.disk_content.is_some() && v.content.is_none()
             })
@@ -4731,7 +4715,6 @@ impl Mm {
             self.dirty = true;
         }
         if !relro_prewarm.is_empty()
-            && !cs.space.uses_arena()
             && self.deferred_relro_spans.is_empty()
             && let Some(cache) = &self.disk_cache
         {
@@ -4746,7 +4729,7 @@ impl Mm {
                 })
                 .collect();
             if !matching.is_empty() {
-                cache.prewarm_relro_sources(&cs.space, self.dbt_regs, &matching);
+                cache.prewarm_relro_sources(&cs.space, cs.space.regs(), &matching);
             }
         }
     }

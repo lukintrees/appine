@@ -3835,12 +3835,15 @@ struct template {
     uint32_t ro_flags; /* HEADER_FLAG_RO_* dependencies, 0 when not .rodata-folded */
     uint16_t nguest, nhost, nrelocs, nlinks;
     uint16_t copied, remapped, memory, fallback, grouped; /* statistics, added up when copied */
+    uint16_t nfaults;
+    uint8_t nfast_fixups;
     uint8_t fast_loops;
     bool shared; /* a shared block (its link stubs carry LINK_SHARED) */
     bool from_disk; /* true when imported from a persisted `.dbt` image */
     struct relro_dep relro; /* content-hashed GNU_RELRO dependency, len == 0 when absent */
     /* Guest instruction words, host instruction words, relocations, links (4 words each, see
-     * struct link) */
+     * struct link), and for Direct Arena profiles: dbt_disk_arena_fault[nfaults] (2 words each)
+     * followed by appine_arena_fast_fixup[nfast_fixups] (6 words each). */
     uint32_t words[];
 };
 _Static_assert(sizeof(struct template) == 96, "compact struct template header");
@@ -3871,12 +3874,157 @@ void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t acc
     (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD | RECORD_FLAG_RO_FOLDED |               \
      RECORD_FLAG_STARTUP | RECORD_FLAG_RELRO_FOLDED)
 
+#define ARENA_DISK_FAULT_OFF_BITS 12u
+#define ARENA_DISK_FAULT_OFF_MASK ((1u << ARENA_DISK_FAULT_OFF_BITS) - 1u)
+#define ARENA_DISK_FAULT_FLAGS_SHIFT ARENA_DISK_FAULT_OFF_BITS
+#define ARENA_FAULT_FLAGS_MASK (ARENA_FAULT_WRITE | ARENA_FAULT_FAST_LOOP)
+
+/* Compact 8-byte Direct Arena fault-recovery entry serialized in templates and `.dbt` records:
+ * - word_off_flags[11:0]  = host word offset from block start (< MAX_BLOCK_WORDS = 4096)
+ * - word_off_flags[15:12] = ARENA_FAULT_* flags (bits 0..1; bits 2..3 reserved 0)
+ * - borrow_mask           = borrowed host x0..x15 mask, or local fast_fixups index
+ * - rel_pc_words          = signed word delta `(guest_pc - block_pc) / 4` (covers both normal
+ *                           block insns [0..MAX_BLOCK_INSNS) and same-file inlined leaf BL ±128 MiB) */
+struct dbt_disk_arena_fault {
+    uint16_t word_off_flags;
+    uint16_t borrow_mask;
+    int32_t rel_pc_words;
+};
+_Static_assert(sizeof(struct dbt_disk_arena_fault) == 8, "compact disk arena fault layout");
+_Static_assert(MAX_BLOCK_WORDS <= (1u << ARENA_DISK_FAULT_OFF_BITS),
+               "block host word offset fits in dbt_disk_arena_fault");
+_Static_assert(sizeof(struct appine_arena_fast_fixup) == 24,
+               "appine_arena_fast_fixup wire layout");
+
 struct dbt_disk_record {
     uint64_t pc;
     uint32_t nguest, nhost, nrelocs, nlinks;
-    uint32_t copied, remapped, memory, fallback, grouped, flags;
+    uint16_t copied, remapped, memory, fallback;
+    uint16_t grouped, nfaults, nfast_fixups, reserved;
+    uint32_t reserved2, flags;
 };
-_Static_assert(sizeof(struct dbt_disk_record) == 48, "disk record layout");
+_Static_assert(sizeof(struct dbt_disk_record) == 48 &&
+                   offsetof(struct dbt_disk_record, flags) == 44,
+               "disk record layout");
+
+static inline size_t dbt_record_words_bytes(const struct dbt_disk_record *e)
+{
+    return 4u * ((size_t)e->nguest + e->nhost + e->nrelocs + 4u * e->nlinks) +
+           sizeof(struct dbt_disk_arena_fault) * e->nfaults +
+           sizeof(struct appine_arena_fast_fixup) * e->nfast_fixups;
+}
+
+static inline const uint8_t *dbt_record_host_words(const struct dbt_disk_record *e,
+                                                   const uint8_t *words)
+{
+    return words + 4 * (size_t)e->nguest;
+}
+
+static inline const uint8_t *dbt_record_relocs(const struct dbt_disk_record *e,
+                                               const uint8_t *words)
+{
+    return dbt_record_host_words(e, words) + 4 * (size_t)e->nhost;
+}
+
+static inline const uint8_t *dbt_record_links(const struct dbt_disk_record *e,
+                                              const uint8_t *words)
+{
+    return dbt_record_relocs(e, words) + 4 * (size_t)e->nrelocs;
+}
+
+static inline const uint8_t *dbt_record_arena_faults(const struct dbt_disk_record *e,
+                                                     const uint8_t *words)
+{
+    return dbt_record_links(e, words) + 16 * (size_t)e->nlinks;
+}
+
+static inline const uint8_t *dbt_record_arena_fast_fixups(const struct dbt_disk_record *e,
+                                                          const uint8_t *words)
+{
+    return dbt_record_arena_faults(e, words) + sizeof(struct dbt_disk_arena_fault) * e->nfaults;
+}
+
+static inline void dbt_decode_arena_faults(uint64_t block_pc, const struct dbt_disk_record *e,
+                                           const uint8_t *words, struct xlate_fault *out_faults,
+                                           struct appine_arena_fast_fixup *out_fixups)
+{
+    const uint8_t *fp = dbt_record_arena_faults(e, words);
+    for (unsigned i = 0; i < e->nfaults; i++, fp += sizeof(struct dbt_disk_arena_fault)) {
+        struct dbt_disk_arena_fault f;
+        memcpy(&f, fp, sizeof(f));
+        out_faults[i] = (struct xlate_fault){
+            .word_off = (uint16_t)(f.word_off_flags & ARENA_DISK_FAULT_OFF_MASK),
+            .borrow_mask = f.borrow_mask,
+            .flags = (uint8_t)(f.word_off_flags >> ARENA_DISK_FAULT_FLAGS_SHIFT),
+            .guest_pc = (uint64_t)((int64_t)block_pc + (int64_t)f.rel_pc_words * 4),
+        };
+    }
+    if (e->nfast_fixups) {
+        memcpy(out_fixups, dbt_record_arena_fast_fixups(e, words),
+               sizeof(struct appine_arena_fast_fixup) * e->nfast_fixups);
+    }
+}
+
+/* Stage one validated template / `.dbt` record's Direct Arena fault and fast-fixup entries into
+ * `d` at `base_off`, advancing `*fault_out` and `*fx_out` without publishing atomic counts yet. */
+static inline void dbt_stage_arena_faults_raw(struct appine_dbt *d, uint32_t base_off,
+                                              const struct dbt_disk_record *e,
+                                              const uint8_t *words, size_t *fault_out,
+                                              size_t *fx_out)
+{
+    if (!e->nfaults)
+        return;
+    size_t fx_base = *fx_out;
+    if (e->nfast_fixups) {
+        if (fx_base + e->nfast_fixups > ARENA_FAST_FIXUP_MAX)
+            appine_guard_fail();
+        memcpy(&d->arena_fast_fixups[fx_base], dbt_record_arena_fast_fixups(e, words),
+               sizeof(struct appine_arena_fast_fixup) * e->nfast_fixups);
+        *fx_out = fx_base + e->nfast_fixups;
+    }
+    size_t out = *fault_out;
+    if (out + e->nfaults > ARENA_FAULT_MAX)
+        appine_guard_fail();
+    const uint8_t *fp = dbt_record_arena_faults(e, words);
+    for (unsigned j = 0; j < e->nfaults; j++, fp += sizeof(struct dbt_disk_arena_fault)) {
+        struct dbt_disk_arena_fault f;
+        memcpy(&f, fp, sizeof(f));
+        uint16_t word_off = (uint16_t)(f.word_off_flags & ARENA_DISK_FAULT_OFF_MASK);
+        uint8_t flags = (uint8_t)(f.word_off_flags >> ARENA_DISK_FAULT_FLAGS_SHIFT);
+        uint32_t host_off = base_off + word_off;
+        if (j == 0 && out > 0 && host_off <= d->arena_faults[out - 1].host_word_off)
+            appine_guard_fail();
+        uint16_t bm = f.borrow_mask;
+        if (flags & ARENA_FAULT_FAST_LOOP)
+            bm = (uint16_t)(fx_base + bm);
+        d->arena_faults[out++] = (struct appine_arena_fault_entry){
+            .host_word_off = host_off,
+            .borrow_mask = bm,
+            .flags = flags,
+            .pad = 0,
+            .guest_pc = (uint64_t)((int64_t)e->pc + (int64_t)f.rel_pc_words * 4),
+        };
+    }
+    *fault_out = out;
+}
+
+/* Append Direct Arena fault-recovery entries directly from a validated template / `.dbt` record
+ * placed at `code` under `d->lock`. Monotonic allocation guarantees strictly ascending
+ * `host_word_off`. */
+static inline void dbt_append_arena_faults_raw_locked(struct appine_dbt *d, const uint32_t *code,
+                                                      const struct dbt_disk_record *e,
+                                                      const uint8_t *words)
+{
+    if (!dbt_uses_arena(d) || !e->nfaults)
+        return;
+    size_t fault_out = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+    size_t fx_base = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+    size_t fx_out = fx_base;
+    dbt_stage_arena_faults_raw(d, (uint32_t)(code - d->cache), e, words, &fault_out, &fx_out);
+    if (fx_out > fx_base)
+        atomic_store_explicit(&d->arena_fast_fixup_count, fx_out, memory_order_release);
+    atomic_store_explicit(&d->arena_fault_count, fault_out, memory_order_release);
+}
 
 /* Output of one dbt_mapped_stage_direct() call (in-place staging from a verified mapped `.dbt`
  * image straight into d->cache). */

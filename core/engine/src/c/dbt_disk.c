@@ -140,7 +140,7 @@ static void disk_buf_trim_tail(uint8_t *buf, size_t cap, size_t used_len)
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Tier 1 requires little-endian AArch64");
 
-#define DISK_VERSION 2u
+#define DISK_VERSION 3u
 
 struct disk_header {
     char magic[8];
@@ -636,22 +636,76 @@ static bool contains(const struct appine_dbt_source *s, uint64_t pc, uint32_t n)
 
 static size_t words_bytes(const struct record *e)
 {
-    return 4u * (e->nguest + e->nhost + e->nrelocs + 4u * e->nlinks);
+    return dbt_record_words_bytes(e);
 }
 
 static const uint8_t *host_words(const struct record *e, const uint8_t *words)
 {
-    return words + 4 * e->nguest;
+    return dbt_record_host_words(e, words);
 }
 
 static const uint8_t *relocations(const struct record *e, const uint8_t *words)
 {
-    return host_words(e, words) + 4 * e->nhost;
+    return dbt_record_relocs(e, words);
 }
 
 static const uint8_t *record_links(const struct record *e, const uint8_t *words)
 {
-    return relocations(e, words) + 4 * e->nrelocs;
+    return dbt_record_links(e, words);
+}
+
+static bool valid_arena_meta(const struct record *e, const uint8_t *words, unsigned body_off,
+                             const struct appine_dbt_source *s, const struct regs *r)
+{
+    if (!regs_uses_arena(r))
+        return e->nfaults == 0 && e->nfast_fixups == 0;
+    if (e->nfast_fixups && (!e->nfaults || !(e->flags & RECORD_FLAG_FAST_LOOP)))
+        return false;
+    const uint8_t *fp = dbt_record_arena_faults(e, words);
+    uint16_t prev_off = 0;
+    for (unsigned k = 0; k < e->nfaults; k++, fp += sizeof(struct dbt_disk_arena_fault)) {
+        struct dbt_disk_arena_fault f;
+        memcpy(&f, fp, sizeof(f));
+        uint16_t word_off = (uint16_t)(f.word_off_flags & ARENA_DISK_FAULT_OFF_MASK);
+        uint8_t flags = (uint8_t)(f.word_off_flags >> ARENA_DISK_FAULT_FLAGS_SHIFT);
+        if ((flags & ~ARENA_FAULT_FLAGS_MASK) || word_off < body_off || word_off >= e->nhost)
+            return false;
+        if (k > 0 && word_off <= prev_off)
+            return false;
+        prev_off = word_off;
+        if (flags & ARENA_FAULT_FAST_LOOP) {
+            if (!(e->flags & RECORD_FLAG_FAST_LOOP) || f.borrow_mask >= e->nfast_fixups)
+                return false;
+        }
+        if (!(e->flags & RECORD_FLAG_RO_FOLDED)) {
+            if (f.rel_pc_words < 0 || (uint32_t)f.rel_pc_words >= e->nguest)
+                return false;
+        } else {
+            int64_t delta = (int64_t)f.rel_pc_words * 4;
+            if (delta < 0 && (uint64_t)(-delta) > e->pc)
+                return false;
+            uint64_t gpc = (uint64_t)((int64_t)e->pc + delta);
+            if (!contains(s, gpc, 1))
+                return false;
+        }
+    }
+    const uint8_t *fxp = dbt_record_arena_fast_fixups(e, words);
+    for (unsigned k = 0; k < e->nfast_fixups; k++, fxp += sizeof(struct appine_arena_fast_fixup)) {
+        struct appine_arena_fast_fixup fx;
+        memcpy(&fx, fxp, sizeof(fx));
+        if (fx.npin > ARENA_FAST_FIXUP_MAX_PINS || (fx.borrow_mask & (UINT32_C(1) << 31)) ||
+            fx.pad[0] || fx.pad[1] || fx.pad[2])
+            return false;
+        for (unsigned j = 0; j < fx.npin; j++) {
+            if (fx.pin_reg[j] >= 31 || fx.pin_host[j] >= 31)
+                return false;
+        }
+        for (unsigned j = fx.npin; j < ARENA_FAST_FIXUP_MAX_PINS; j++) {
+            if (fx.pin_reg[j] || fx.pin_host[j])
+                return false;
+        }
+    }
+    return true;
 }
 
 static bool valid_entry(const struct record *e, const uint8_t *words, size_t available,
@@ -659,8 +713,9 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
 {
     if ((e->pc & 3) || !e->nguest || e->nguest > MAX_BLOCK_INSNS || !contains(s, e->pc, e->nguest) ||
         e->nhost < ENTRY_CHECK_WORDS + 1 || e->nhost > MAX_BLOCK_WORDS ||
-        e->nrelocs > MAX_RELOCS || e->nlinks > MAX_LINKS || words_bytes(e) > available ||
-        (e->flags & ~RECORD_FLAGS_MASK) ||
+        e->nrelocs > MAX_RELOCS || e->nlinks > MAX_LINKS || e->reserved || e->reserved2 ||
+        e->nfaults > MAX_BLOCK_FAULTS || e->nfast_fixups > MAX_BLOCK_FAST_FIXUPS ||
+        words_bytes(e) > available || (e->flags & ~RECORD_FLAGS_MASK) ||
         (e->flags & (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD)) ==
             (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD) ||
         e->grouped > e->memory ||
@@ -712,7 +767,7 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
                 return false;
         }
     }
-    return true;
+    return valid_arena_meta(e, words, body_off, s, r);
 }
 
 static size_t template_size(const struct record *e)
@@ -925,6 +980,7 @@ int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct app
             .copied = (uint16_t)e->copied, .remapped = (uint16_t)e->remapped,
             .memory = (uint16_t)e->memory, .fallback = (uint16_t)e->fallback,
             .grouped = (uint16_t)e->grouped,
+            .nfaults = e->nfaults, .nfast_fixups = (uint8_t)e->nfast_fixups,
             .fast_loops = fl ? 1u : 0u,
         };
         memcpy(t->words, item.words, words_bytes(&item.e));
@@ -1604,8 +1660,10 @@ bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_
     return found;
 }
 
-#define MAX_RECORD_BYTES \
-    (sizeof(struct record) + 4u * (MAX_BLOCK_INSNS + MAX_BLOCK_WORDS + MAX_RELOCS + 4u * MAX_LINKS))
+#define MAX_RECORD_BYTES                                                                         \
+    (sizeof(struct record) + 4u * (MAX_BLOCK_INSNS + MAX_BLOCK_WORDS + MAX_RELOCS + 4u * MAX_LINKS) + \
+     sizeof(struct dbt_disk_arena_fault) * MAX_BLOCK_FAULTS +                                    \
+     sizeof(struct appine_arena_fast_fixup) * MAX_BLOCK_FAST_FIXUPS)
 
 #define DISK_BUF_GROW_STEP ((size_t)16 << 20)
 
@@ -1794,8 +1852,6 @@ int appine_dbt_export_new_source(struct appine_dbt *d, const struct appine_dbt_s
     *len = 0;
     if (!d || !valid_source(s))
         return APPINE_EINVAL;
-    if (dbt_uses_arena(d))
-        return APPINE_OK;
     return export_source_stream(d, s, regs_of(d), min_blocks, min_host_bytes, true, out, len);
 }
 
@@ -1809,8 +1865,6 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
     *len = 0;
     if (!d || !valid_source(s))
         return APPINE_EINVAL;
-    if (dbt_uses_arena(d))
-        return APPINE_OK;
     enum appine_dbt_regs regs = regs_of(d);
     struct disk_header prior;
     bool merge = validate(base, base_len, s, regs, &prior, NULL);
@@ -2122,7 +2176,7 @@ struct verification {
     uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];
     struct batch *batch;
     size_t start_w;
-    size_t guest, host, cold;
+    size_t guest, host, cold, faults, fast_fixups;
     bool mismatch;
     bool unguarded;
 };
@@ -2176,6 +2230,11 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
         !v->relro.len ||
         relro_immutable_satisfies_mode(d->ro_immutable, v->source, &v->relro, true, v->ro_used_mask);
     const size_t avail_host = prewarm_pick_arena(d, PREWARM_HEADROOM_WORDS, &v->start_w);
+    const bool uses_arena = dbt_uses_arena(d);
+    const size_t nf_now =
+        uses_arena ? atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed) : 0;
+    const size_t nfx_now =
+        uses_arena ? atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed) : 0;
     struct exec_span_view view = EXEC_SPAN_VIEW_INIT;
     const uint8_t *p = v->records;
     for (unsigned i = 0; i < v->entries; i++) {
@@ -2201,7 +2260,10 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
         size_t item_cold = (size_t)item.e.nlinks * COLD_STUB_WORDS;
         if (v->host + item.e.nhost + v->cold + item_cold > avail_host ||
             d->table_count + v->batch->n >= TABLE_LIMIT ||
-            d->words_used + v->guest + item.e.nguest > WORDS_LIMIT)
+            d->words_used + v->guest + item.e.nguest > WORDS_LIMIT ||
+            (uses_arena &&
+             (nf_now + v->faults + item.e.nfaults > ARENA_FAULT_MAX ||
+              nfx_now + v->fast_fixups + item.e.nfast_fixups > ARENA_FAST_FIXUP_MAX)))
             continue;
         uint64_t *slot = batch_slot(v->batch, pc);
         if (*slot)
@@ -2211,6 +2273,8 @@ static enum appine_exit verify_guest(void *ctx, struct appine_cpu *cpu)
         v->guest += item.e.nguest;
         v->host += item.e.nhost;
         v->cold += item_cold;
+        v->faults += item.e.nfaults;
+        v->fast_fixups += item.e.nfast_fixups;
     }
     appine_guard_drop();
     return APPINE_EXIT_NONE;
@@ -2225,10 +2289,13 @@ static void install_verified(struct appine_dbt *d, struct batch *b, size_t start
         d->arena_a_used = d->used_words;
     size_t cold_a_before = d->cold_a_words, cold_b_before = d->cold_b_words;
     uint32_t *start = d->cache + start_w, *code = start;
+    const bool uses_arena = dbt_uses_arena(d);
     bool has_trace_hints = false;
     for (size_t i = 0; i < b->n; i++) {
         b->items[i].code = code;
         stage(d, &b->items[i]);
+        if (uses_arena && b->items[i].e.nfaults)
+            dbt_append_arena_faults_raw_locked(d, code, &b->items[i].e, b->items[i].words);
         code += b->items[i].e.nhost;
         if (b->items[i].e.flags & RECORD_FLAG_TRACE_HEAD)
             has_trace_hints = true;
@@ -2323,7 +2390,12 @@ static int prewarm_checked(struct appine_dbt *d, const struct appine_mmu *mmu, c
         goto done;
     }
     if (!b.n || v.start_w + v.host + v.cold > dbt_cache_arena_end(d, v.start_w) ||
-        d->table_count + b.n > TABLE_LIMIT || d->words_used + v.guest > WORDS_LIMIT)
+        d->table_count + b.n > TABLE_LIMIT || d->words_used + v.guest > WORDS_LIMIT ||
+        (dbt_uses_arena(d) &&
+         (atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed) + v.faults >
+              ARENA_FAULT_MAX ||
+          atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed) + v.fast_fixups >
+              ARENA_FAST_FIXUP_MAX)))
         goto done;
     unsigned bits = d->table->bits;
     if (d->table_occupied + b.n > ((size_t)3 << bits) / 4) {
@@ -2352,8 +2424,6 @@ int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu
     struct disk_header h;
     if (!d || !mmu || !validate(buf, len, s, regs_of(d), &h, NULL))
         return APPINE_EINVAL;
-    if (dbt_uses_arena(d))
-        return APPINE_OK;
     return prewarm_checked(d, mmu, buf, &h, s, out);
 }
 
@@ -2370,8 +2440,6 @@ int appine_dbt_prewarm_validated(struct appine_dbt *d, const struct appine_mmu *
     if (!d || !mmu || !buf || len < sizeof(struct disk_header) || len > APPINE_DBT_DISK_MAX_BYTES ||
         !valid_source(s))
         return APPINE_EINVAL;
-    if (dbt_uses_arena(d))
-        return APPINE_OK;
     struct disk_header h;
     memcpy(&h, buf, sizeof(h));
     if (memcmp(h.magic, "APPDBTC1", 8) || h.version != DISK_VERSION || h.header_size != sizeof(h) ||
@@ -2485,12 +2553,13 @@ static size_t bg_prewarm_count_unresolved(const struct batch *b)
 }
 
 struct bg_prewarm_plan {
-    size_t host, guest, links;
+    size_t host, guest, links, faults, fixups;
     unsigned hinted;
 };
 
 struct bg_prewarm_budget {
     size_t old_used, reserved_start, avail_words, avail_blocks, avail_guest;
+    size_t avail_faults, avail_fixups;
     bool trace_on;
 };
 
@@ -2506,6 +2575,8 @@ static inline void bg_prewarm_pop_tail(struct batch *b, struct bg_prewarm_plan *
     plan->host -= it->e.nhost;
     plan->guest -= it->e.nguest;
     plan->links -= it->e.nlinks;
+    plan->faults -= it->e.nfaults;
+    plan->fixups -= it->e.nfast_fixups;
     if (track_hints && item_is_hinted_trace(it) && plan->hinted > 0)
         plan->hinted--;
 }
@@ -2560,6 +2631,15 @@ static void bg_prewarm_snapshot_budget_locked(const struct appine_dbt *d, size_t
         out->avail_words = bg_rem;
     out->avail_blocks = d->table_count < TABLE_LIMIT ? TABLE_LIMIT - d->table_count : 0;
     out->avail_guest = d->words_used < WORDS_LIMIT ? WORDS_LIMIT - d->words_used : 0;
+    if (dbt_uses_arena(d)) {
+        size_t nf = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+        size_t nfx = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+        out->avail_faults = nf < ARENA_FAULT_MAX ? ARENA_FAULT_MAX - nf : 0;
+        out->avail_fixups = nfx < ARENA_FAST_FIXUP_MAX ? ARENA_FAST_FIXUP_MAX - nfx : 0;
+    } else {
+        out->avail_faults = SIZE_MAX;
+        out->avail_fixups = SIZE_MAX;
+    }
     out->trace_on = dbt_trace_enabled() &&
                     atomic_load_explicit(&d->trace_live, memory_order_relaxed) < TRACE_MAX;
 }
@@ -2569,20 +2649,23 @@ static inline bool bg_prewarm_needs_trim(const struct batch *b, const struct bg_
                                          size_t cold_reserve_words, size_t req_tramp_words)
 {
     return b->n > budget->avail_blocks || plan->guest > budget->avail_guest ||
+           plan->faults > budget->avail_faults || plan->fixups > budget->avail_fixups ||
            plan->host + cold_reserve_words + req_tramp_words > budget->avail_words;
 }
 
 /* Rebuild `b->slots` only if Phase 2 compacted filtered items, count exact intra-batch unresolved
  * links, and trim tail items unlocked until hot code + exact cold stubs + reserved hinted
- * trampolines fit within `(max_blocks, max_guest, max_words)`. Tail trimming relies on
- * `batch_find_active` (`idx <= b->n`) so `batch_rebuild_slots` never runs more than once. */
+ * trampolines fit within `(max_blocks, max_guest, max_faults, max_fixups, max_words)`. Tail
+ * trimming relies on `batch_find_active` (`idx <= b->n`) so `batch_rebuild_slots` never runs more
+ * than once. */
 static bool bg_prewarm_trim_unlocked(const struct appine_dbt *d, struct batch *b,
                                      struct bg_prewarm_plan *plan, bool track_hints,
                                      bool need_slot_rebuild, size_t max_blocks, size_t max_guest,
-                                     size_t max_words, size_t tramp_slot_cap,
-                                     size_t *out_unresolved)
+                                     size_t max_faults, size_t max_fixups, size_t max_words,
+                                     size_t tramp_slot_cap, size_t *out_unresolved)
 {
-    while (b->n > max_blocks || plan->guest > max_guest)
+    while (b->n > max_blocks || plan->guest > max_guest || plan->faults > max_faults ||
+           plan->fixups > max_fixups)
         bg_prewarm_pop_tail(b, plan, track_hints);
     if (!b->n) {
         *out_unresolved = 0;
@@ -2673,7 +2756,8 @@ static bool bg_prewarm_scan_phase1(const struct appine_dbt *d,
                                    const struct appine_dbt_source *s, uint64_t mapped_end,
                                    size_t max_host_words, size_t cap, struct batch *b)
 {
-    size_t sel_host = 0, sel_guest = 0;
+    const bool uses_arena = dbt_uses_arena(d);
+    size_t sel_host = 0, sel_guest = 0, sel_faults = 0, sel_fixups = 0;
     const uint8_t *p = m->base + sizeof(struct disk_header);
     for (unsigned i = 0; i < m->entries && b->n < cap; i++) {
         if ((i & 4095u) == 0 && bg_prewarm_cancelled(d))
@@ -2684,7 +2768,10 @@ static bool bg_prewarm_scan_phase1(const struct appine_dbt *d,
             continue;
         if (item.e.pc < s->start || item.e.pc + 4ull * item.e.nguest > mapped_end)
             continue;
-        if (sel_host + item.e.nhost > max_host_words || sel_guest + item.e.nguest > WORDS_LIMIT)
+        if (sel_host + item.e.nhost > max_host_words || sel_guest + item.e.nguest > WORDS_LIMIT ||
+            (uses_arena &&
+             (sel_faults + item.e.nfaults > ARENA_FAULT_MAX ||
+              sel_fixups + item.e.nfast_fixups > ARENA_FAST_FIXUP_MAX)))
             break;
         uint64_t *slot = batch_slot(b, item.e.pc);
         if (*slot)
@@ -2693,6 +2780,8 @@ static bool bg_prewarm_scan_phase1(const struct appine_dbt *d,
         *slot = batch_slot_tag(b, item.e.pc) | (uint32_t)b->n;
         sel_host += item.e.nhost;
         sel_guest += item.e.nguest;
+        sel_faults += item.e.nfaults;
+        sel_fixups += item.e.nfast_fixups;
     }
     return true;
 }
@@ -2816,6 +2905,52 @@ static void bg_prewarm_rewind_cold_locked(struct appine_dbt *d, bool in_a,
     __atomic_store_n(&d->bg_prewarm_words, d->bg_prewarm_words - dec, __ATOMIC_RELAXED);
 }
 
+/* Append Direct Arena fault and fast-fixup tables for `b` in Phase 2 under `d->lock` before
+ * advancing `d->used_words = reserved_end`. Populating here guarantees `d->arena_faults` stays
+ * strictly sorted by `host_word_off` even if foreground threads compile blocks at `>= reserved_end`
+ * while Phase 3 runs unlocked. */
+static void bg_prewarm_append_arena_faults_locked(struct appine_dbt *d, const struct batch *b,
+                                                  size_t reserved_start, size_t *out_fault_base,
+                                                  size_t *out_fault_end, size_t *out_fx_base,
+                                                  size_t *out_fx_end)
+{
+    size_t fault_base = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+    size_t fx_base = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+    size_t fault_out = fault_base;
+    size_t fx_out = fx_base;
+    size_t cur_off = reserved_start;
+    for (size_t i = 0; i < b->n; i++) {
+        dbt_stage_arena_faults_raw(d, (uint32_t)cur_off, &b->items[i].e, b->items[i].words,
+                                   &fault_out, &fx_out);
+        cur_off += b->items[i].e.nhost;
+    }
+    if (fx_out > fx_base)
+        atomic_store_explicit(&d->arena_fast_fixup_count, fx_out, memory_order_release);
+    if (fault_out > fault_base)
+        atomic_store_explicit(&d->arena_fault_count, fault_out, memory_order_release);
+    *out_fault_base = fault_base;
+    *out_fault_end = fault_out;
+    *out_fx_base = fx_base;
+    *out_fx_end = fx_out;
+}
+
+static void bg_prewarm_rewind_arena_locked(struct appine_dbt *d, size_t fault_base,
+                                           size_t fault_end, size_t fx_base, size_t fx_end)
+{
+    if (fault_end > fault_base &&
+        atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed) == fault_end) {
+        if (fault_end > d->arena_fault_high)
+            d->arena_fault_high = fault_end;
+        atomic_store_explicit(&d->arena_fault_count, fault_base, memory_order_release);
+    }
+    if (fx_end > fx_base &&
+        atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed) == fx_end) {
+        if (fx_end > d->arena_fast_fixup_high)
+            d->arena_fast_fixup_high = fx_end;
+        atomic_store_explicit(&d->arena_fast_fixup_count, fx_base, memory_order_release);
+    }
+}
+
 int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_source *s,
                               size_t max_host_bytes, size_t *out)
 {
@@ -2824,7 +2959,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     *out = 0;
     if (!d || !valid_source(s) || !max_host_bytes)
         return APPINE_EINVAL;
-    if (dbt_uses_arena(d) || bg_prewarm_cancelled(d))
+    if (bg_prewarm_cancelled(d))
         return APPINE_OK;
     const size_t max_host_words = max_host_bytes / 4;
     const size_t scan_budget = bg_prewarm_est_avail_words(d, max_host_words);
@@ -2919,7 +3054,9 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
             (has_nogroup && dbt_nogroup_bloom_hit(d, pc) && dbt_nogroup_key(d, pc)))
             continue;
         if (kept >= budget.avail_blocks || plan.host + it->e.nhost > budget.avail_words ||
-            plan.guest + it->e.nguest > budget.avail_guest)
+            plan.guest + it->e.nguest > budget.avail_guest ||
+            plan.faults + it->e.nfaults > budget.avail_faults ||
+            plan.fixups + it->e.nfast_fixups > budget.avail_fixups)
             break;
         if (kept != i)
             b.items[kept] = *it;
@@ -2937,6 +3074,8 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         plan.host += it->e.nhost;
         plan.guest += it->e.nguest;
         plan.links += it->e.nlinks;
+        plan.faults += it->e.nfaults;
+        plan.fixups += it->e.nfast_fixups;
     }
     bool need_slot_rebuild = (kept != b.n);
     bool need_count = true;
@@ -2969,7 +3108,8 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
         pthread_mutex_unlock(&d->lock);
         bool ok = bg_prewarm_trim_unlocked(d, &b, &plan, budget.trace_on && has_trace_hints,
                                            need_slot_rebuild, budget.avail_blocks,
-                                           budget.avail_guest, trim_words, tramp_cap,
+                                           budget.avail_guest, budget.avail_faults,
+                                           budget.avail_fixups, trim_words, tramp_cap,
                                            &exact_unresolved);
         if (!ok || !b.n) {
             batch_free(&b);
@@ -3028,6 +3168,10 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     if (reserved_end > cold_reserved_end || cold_reserve_words > cold_reserved_end - reserved_end)
         goto done_locked;
     size_t cold_reserved_start = cold_reserved_end - cold_reserve_words;
+    size_t fault_base = 0, fault_end = 0, fx_base = 0, fx_end = 0;
+    if (dbt_uses_arena(d) && plan.faults)
+        bg_prewarm_append_arena_faults_locked(d, &b, budget.reserved_start, &fault_base, &fault_end,
+                                              &fx_base, &fx_end);
     if (budget.reserved_start != budget.old_used)
         d->arena_a_used = budget.old_used;
     __atomic_store_n(&d->used_words, reserved_end, __ATOMIC_RELAXED);
@@ -3073,6 +3217,8 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
                  ro_still_ok;
     if (!valid) {
         if (d->generation == saved_gen) {
+            if (dbt_uses_arena(d) && d->used_words == reserved_end)
+                bg_prewarm_rewind_arena_locked(d, fault_base, fault_end, fx_base, fx_end);
             bg_prewarm_rewind_locked(d, budget.old_used, budget.reserved_start, reserved_end,
                                      budget.reserved_start);
             bg_prewarm_rewind_cold_locked(d, in_a, cold_reserved_start, cold_reserved_end,

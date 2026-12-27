@@ -1880,9 +1880,9 @@ static void template_copy_to_prep(const struct dbt_disk_record *e, const uint8_t
                                   const uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS],
                                   struct prep *p, uint32_t *scratch, struct appine_dbt_stats *st)
 {
-    const uint8_t *host = words + 4 * (size_t)e->nguest;
-    const uint8_t *relocs = host + 4 * (size_t)e->nhost;
-    const uint8_t *links = relocs + 4 * (size_t)e->nrelocs;
+    const uint8_t *host = dbt_record_host_words(e, words);
+    const uint8_t *relocs = dbt_record_relocs(e, words);
+    const uint8_t *links = dbt_record_links(e, words);
     memcpy(scratch, host, 4 * (size_t)e->nhost);
     memcpy(p->relocs, relocs, 4 * (size_t)e->nrelocs);
     p->guest1 = guest1;
@@ -1901,6 +1901,14 @@ static void template_copy_to_prep(const struct dbt_disk_record *e, const uint8_t
         memcpy(p->ro_used_mask, ro_used_mask, sizeof(p->ro_used_mask));
     else
         memset(p->ro_used_mask, 0, sizeof(p->ro_used_mask));
+    if (e->nfaults) {
+        dbt_decode_arena_faults(e->pc, e, words, p->faults, p->fast_fixups);
+        p->nfaults = e->nfaults;
+        p->nfast_fixups = e->nfast_fixups;
+    } else {
+        p->nfaults = 0;
+        p->nfast_fixups = 0;
+    }
     st->insns += e->nguest;
     st->insns_copied += e->copied;
     st->insns_remapped += e->remapped;
@@ -1917,6 +1925,7 @@ static struct dbt_disk_record record_from_template_entry(const struct template *
         .pc = t->pc, .nguest = t->nguest, .nhost = t->nhost, .nrelocs = t->nrelocs,
         .nlinks = t->nlinks, .copied = t->copied, .remapped = t->remapped,
         .memory = t->memory, .fallback = t->fallback, .grouped = t->grouped,
+        .nfaults = t->nfaults, .nfast_fixups = t->nfast_fixups,
         .flags = (t->fast_loops ? RECORD_FLAG_FAST_LOOP : 0) |
                  (t->ro_flags ? RECORD_FLAG_RO_FOLDED : 0) |
                  (t->relro.len ? RECORD_FLAG_RELRO_FOLDED : 0),
@@ -2089,6 +2098,18 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
         !template_lookup_page1(ctx->pc, ctx->mmu, d, true, ctx->view, &ctx->src1, &ctx->tried_src1))
         return false;
     size_t cold_need = (size_t)e.nlinks * COLD_STUB_WORDS;
+    bool uses_arena = dbt_uses_arena(d);
+    if (uses_arena && (e.nfaults || e.nfast_fixups)) {
+        size_t nf_now = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+        size_t nfx_now = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+        if (nf_now + e.nfaults > ARENA_FAULT_MAX ||
+            nfx_now + e.nfast_fixups > ARENA_FAST_FIXUP_MAX) {
+            if (ctx->is_main)
+                ctx->out->need_flush = true;
+            ctx->stop_search = true;
+            return false;
+        }
+    }
     if (ctx->is_main) {
         if (!dbt_cache_fits_need(d, *ctx->cursor, e.nhost, cold_need) ||
             !dbt_make_table_room(d, e.nguest)) {
@@ -2109,9 +2130,9 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
 
     uint32_t *code = d->cache + *ctx->cursor;
     *ctx->cursor += e.nhost;
-    const uint8_t *host = rec_words + 4 * (size_t)e.nguest;
-    const uint8_t *relocs = host + 4 * (size_t)e.nhost;
-    const uint8_t *links_raw = relocs + 4 * (size_t)e.nrelocs;
+    const uint8_t *host = dbt_record_host_words(&e, rec_words);
+    const uint8_t *relocs = dbt_record_relocs(&e, rec_words);
+    const uint8_t *links_raw = dbt_record_links(&e, rec_words);
 
     memcpy(rw(d, code), host, 4 * (size_t)e.nhost);
     for (unsigned j = 0; j < e.nrelocs; j++) {
@@ -2120,6 +2141,8 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
         uint32_t *site = code + (reloc >> 4);
         *rw(d, site) = enc_b((intptr_t)routine(d, reloc & 15) - (intptr_t)site);
     }
+    if (uses_arena && e.nfaults)
+        dbt_append_arena_faults_raw_locked(d, code, &e, rec_words);
     struct prep *p = ctx->out_prep;
     memcpy(p->words, rec_words, 4 * (size_t)e.nguest);
     p->pc = ctx->pc;
@@ -2134,6 +2157,8 @@ static bool stage_mapped_from_image(struct mapped_stage_ctx *ctx,
     p->ro_immutable = ctx->ro_imm;
     memcpy(p->ro_used_mask, used_mask, sizeof(p->ro_used_mask));
     p->nlinks = e.nlinks;
+    p->nfaults = 0;
+    p->nfast_fixups = 0;
 
     unsigned nfollow =
         select_follow_raw(ctx->pc, p->words, e.nguest, links_raw, e.nlinks, ctx->out->follow);
@@ -2732,11 +2757,21 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
                            const struct link *links, unsigned nlinks)
 {
     const struct appine_dbt_stats *after = x->st;
+    unsigned nfaults = dbt_uses_arena(x->d) ? x->nfaults : 0;
+    unsigned nfast_fixups = dbt_uses_arena(x->d) ? x->nfast_fixups : 0;
+    for (unsigned i = 0; i < nfaults; i++) {
+        int64_t rel = (int64_t)(x->faults[i].guest_pc - pc) >> 2;
+        if (rel < INT32_MIN || rel > INT32_MAX || x->faults[i].word_off >= x->n ||
+            (x->faults[i].flags & ~ARENA_FAULT_FLAGS_MASK))
+            return;
+    }
     uint32_t ro_flags = x->ro_folded ? x->ro_flags : 0;
     struct relro_dep relro =
         (x->ro_folded && x->ro_same_file && x->relro_dep.len) ? x->relro_dep : (struct relro_dep){0};
     uint64_t ro_key = (ro_flags || relro.len) && x->text_source ? dbt_source_id_hash(x->text_source) : 0;
-    size_t bytes = sizeof(struct template) + 4 * (nguest + x->n + x->nrelocs + 4 * nlinks);
+    size_t bytes = sizeof(struct template) + 4 * ((size_t)nguest + x->n + x->nrelocs + 4 * nlinks) +
+                   sizeof(struct dbt_disk_arena_fault) * nfaults +
+                   sizeof(struct appine_arena_fast_fixup) * nfast_fixups;
     bytes = (bytes + 7) & ~(size_t)7;
     uint64_t h = template_hash(pc);
     unsigned idx = template_index_from_hash(h);
@@ -2766,6 +2801,8 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
             .memory = (uint16_t)(after->insns_memory - before->insns_memory),
             .fallback = (uint16_t)(after->insns_fallback - before->insns_fallback),
             .grouped = (uint16_t)(after->insns_grouped - before->insns_grouped),
+            .nfaults = (uint16_t)nfaults,
+            .nfast_fixups = (uint8_t)nfast_fixups,
             .fast_loops = (uint8_t)(after->fast_loops - before->fast_loops),
         };
         memcpy(t->words, guest, 4 * nguest);
@@ -2777,6 +2814,20 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
             l[1] = links[i].branch;
             l[2] = (uint32_t)links[i].pc;
             l[3] = (uint32_t)(links[i].pc >> 32);
+        }
+        uint8_t *tail = (uint8_t *)l;
+        for (unsigned i = 0; i < nfaults; i++, tail += sizeof(struct dbt_disk_arena_fault)) {
+            struct dbt_disk_arena_fault f = {
+                .word_off_flags = (uint16_t)(((uint16_t)x->faults[i].flags
+                                              << ARENA_DISK_FAULT_FLAGS_SHIFT) |
+                                             (x->faults[i].word_off & ARENA_DISK_FAULT_OFF_MASK)),
+                .borrow_mask = x->faults[i].borrow_mask,
+                .rel_pc_words = (int32_t)((int64_t)(x->faults[i].guest_pc - pc) >> 2),
+            };
+            memcpy(tail, &f, sizeof(f));
+        }
+        if (nfast_fixups) {
+            memcpy(tail, x->fast_fixups, sizeof(struct appine_arena_fast_fixup) * nfast_fixups);
         }
         publish_template_at(t, idx, tag);
         _Atomic uint64_t *stores = &templates.shards[idx % TEMPLATE_SHARDS].stores;

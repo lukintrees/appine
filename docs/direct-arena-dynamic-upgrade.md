@@ -276,33 +276,44 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
 
 ---
 
-### Phase 5: Tier 2 Templates & Persistent `.dbt` Disk Cache
+### Phase 5: Tier 2 Templates & Persistent `.dbt` Disk Cache (Done)
 
-**Modules touched**: `engine/dbt-cache`, `engine/dbt`, `kernel/dbt-cache`, `kernel/boot`
+**Modules touched**: `engine/dbt-cache`, `engine/dbt`, `kernel/dbt-cache`, `kernel/mmu`
 
 **Goal**: Give Tier 2 the same cold-start speed as Tier 1 by enabling the in-memory template arena and persistent `"APPDBTC1"` `.dbt` disk cache for `DefaultArena`/`GoArena` profiles.
 
 #### Concrete Changes
 
-1. **Metadata serialization for Direct Arena recovery (`core/engine/src/c/dbt_cache.c`, `core/engine/src/c/dbt_disk.c`, `core/engine/src/c/dbt_internal.h`)**:
-   - Direct Arena blocks require `arena_faults` (and `arena_fast_fixups` for `fast_loop` blocks) to recover guest state in `guard.c`.
-   - Extend `struct template` and `"APPDBTC1"` disk records (bump `DISK_VERSION = 3u` or append an optional fault-table payload gated by a header flag) to store per-block compact fault metadata:
-     - Relative word offsets from block `code` start (`uint16_t rel_word_off`), `borrow_mask` / fast-fixup index, `flags`, and `guest_pc` delta from block `pc` (`uint16_t rel_pc_words`)—just 8 bytes per faulting instruction!
-     - Any referenced `appine_arena_fast_fixup` records for `fast_loop` blocks.
-   - `appine_dbt_cache_fingerprint` (`core/engine/src/c/dbt_disk.c`) already distinguishes `DefaultArena` / `GoArena` from `Default` / `Go` (mixing `regs`, `r->arena_base`, and `r->arena_mask` as of Phase 1).
+1. **Metadata serialization for Direct Arena recovery (`core/engine/src/c/dbt_internal.h`, `core/engine/src/c/dbt_cache.c`, `core/engine/src/c/dbt_disk.c`)**:
+   - Bumped `DISK_VERSION` to `3u` while keeping `sizeof(struct disk_header) == 160`, `sizeof(struct template) == 96`, and `sizeof(struct dbt_disk_record) == 48` (with `flags` at offset 44):
+     - Added `uint16_t nfaults; uint8_t nfast_fixups;` to `struct template` (using existing padding bytes) and packed `uint16_t copied, remapped, memory, fallback, grouped, nfaults, nfast_fixups, reserved; uint32_t reserved2, flags;` into `struct dbt_disk_record`.
+     - Appended compact 8-byte `struct dbt_disk_arena_fault` (`word_off_flags` packing 12-bit host word offset + 4-bit `ARENA_FAULT_*` flags, 16-bit `borrow_mask`/fixup index, and signed 32-bit `rel_pc_words = (guest_pc - block_pc) / 4` covering both normal blocks and `±128 MiB` inlined same-file leaf `BL` callees) followed by 24-byte `struct appine_arena_fast_fixup` records in identical trailing layout across `struct template::words[]` and `.dbt` records.
+     - Added shared inline wire helpers (`dbt_record_*`, `dbt_decode_arena_faults`, `dbt_stage_arena_faults_raw`, `dbt_append_arena_faults_raw_locked`) and strict `valid_arena_meta` validation (zero arena metadata on Tier 1; strictly ascending `word_off`, valid flags/fixup indices/`rel_pc_words`/pins/padding on Tier 2).
 
-2. **Template & prewarm path (`dbt_cache.c`, `dbt_disk.c`, `dbt.c`)**:
-   - Remove the `dbt_uses_arena(d)` early returns from `dbt_template_fetch`, `dbt_template_store`, `install_mapped_direct`, `appine_dbt_export_*`, and `appine_dbt_prewarm_*`.
-   - When installing a block from `templates` or `prewarm_mapped` into a Tier 2 `DbtSpace`, relocate its relative fault entries by `+ (code - d->cache)` and append them atomically via `dbt_append_arena_faults_locked` (checking `ARENA_FAULT_MAX` / `ARENA_FAST_FIXUP_MAX` in Phase 2 of background prewarm).
+2. **Template, direct-mapped staging, and eager/background prewarm paths (`dbt_cache.c`, `dbt_disk.c`, `dbt.c`, `core/engine/src/lib.rs`)**:
+   - Removed the `dbt_uses_arena(d)` early returns from `prepare_block` (`dbt_template_fetch`/`dbt_template_store`), `dbt_run` (`install_mapped_direct`), `appine_dbt_export_*`, `appine_dbt_prewarm_source`, `appine_dbt_prewarm_validated`, and `appine_dbt_prewarm_mapped`, and added `DbtSpace::regs()`.
+   - Updated `stage_mapped_from_image` (`install_mapped_direct`), `verify_guest`/`install_verified` (eager prewarm), and `appine_dbt_prewarm_mapped` (4-phase background prewarm) to enforce `ARENA_FAULT_MAX` / `ARENA_FAST_FIXUP_MAX` and populate `d->arena_faults` / `d->arena_fast_fixups` monotonically.
+   - In 4-phase `appine_dbt_prewarm_mapped`, Phase 2 populates Direct Arena fault/fixup entries under `d->lock` via `bg_prewarm_append_arena_faults_locked` *before* advancing `d->used_words = reserved_end` so `d->arena_faults` stays strictly sorted by `host_word_off` even if foreground threads compile concurrently during unlocked Phase 3, with `bg_prewarm_rewind_arena_locked` rewinding counts cleanly on Phase 4 abort.
 
-3. **Kernel disk-cache enablement (`core/kernel/src/machine.rs`, `core/kernel/src/mm.rs`)**:
-   - In `Machine::start`, enable `Kernel::dbt_cache` for `options.tier.uses_dbt()` (`Tier::Dbt | Tier::DirectArena`, not just `Tier::Dbt`).
-   - `DiskKey` already includes `regs as u64` (`core/kernel/src/dbt_cache.rs`), so Tier 1 (`Default`) and Tier 2 (`DefaultArena`) `.dbt` images coexist cleanly in `<store_dir>/dbt-cache/` without conflict.
+3. **Kernel disk-cache enablement (`core/kernel/src/mm.rs`, `core/kernel/src/dbt_cache.rs`)**:
+   - `Machine::start` (`core/kernel/src/machine.rs`) already enabled `Kernel::dbt_cache` for `options.tier.uses_dbt()`, and `DiskKey` already hashed `regs as u64`.
+   - Removed the Tier 2 `!regs.uses_arena()` / `!cs.space.uses_arena()` early-return guards in `Mm::{attach_code_space, persist_after_unlock, live_disk_persist_snapshot, record_disk_sources, found_group, sync_ro_sources}` and switched `detach_code_space`, `live_disk_persist_snapshot`, `take_disk_loads`, and `sync_ro_sources` (`prewarm_relro_sources`) to pass `cs.space.regs()`.
 
-4. **Verification**:
-   - `core/engine/tests/dbt/disk.rs` and `core/kernel/src/dbt_cache.rs::tests`:
-     - Export, validate, merge, import (`mapped_templates`), and prewarm Tier 2 blocks (including blocks with `M_PRE`/`M_POST`, `LDP` aliasing, and `fast_loop`s), then trigger real `SIGSEGV` faults on prewarmed blocks to verify exact `arena_faults` / `arena_fast_fixups` recovery.
-   - On-device benchmark (`SM-S9110`): measure cold vs warm Firefox launch time and Web Content startup time on Tier 2 vs Tier 1.
+4. **Verification (completed on Linux arm64, macOS `!DBT_SUPPORTED`, and Android `aarch64-linux-android` build)**:
+   - `git diff --check`, `cargo fmt --check -p appine-engine -p appine-kernel`, `scripts/dev cargo clippy --tests -p appine-engine -p appine-kernel --no-deps -- -D warnings`, `scripts/dev cargo check --workspace`, and macOS `cargo check --tests -p appine-engine`: clean.
+   - `scripts/dev cargo test -p appine-engine` (Linux arm64): all suites pass (`dbt` `147/147`, including new `disk::direct_arena_templates_disk_export_validate_merge_and_fault_recovery` testing `DefaultArena` and `GoArena` across two distinct 4 GiB arena bases for anonymous templates, export/validate/merge, adversarial arena-metadata corruption, eager `prewarm_validated_source`, `install_mapped_direct`, and concurrent 4-phase `prewarm_mapped_source` with real `SIGSEGV` recovery on `M_PRE`/`M_POST`, `LDP` aliasing, `fast_loop` `arena_fast_fixups`, and inlined same-file leaf `BL` `rel_pc_words`).
+   - `scripts/dev cargo test -p appine-kernel` (Linux arm64): `1091/1091` pass (`dbt_cache` `36/36`, `direct_arena` `34/34`), including new `tier2_direct_arena_store_cache_persists_coexists_with_tier1_and_prewarms` and `tier2_direct_arena_trim_memory_live_persists_and_reloads`.
+   - Real Alpine Linux arm64 `appine-run --tier 2 --stats` (release build, `/bin/busybox sh` 200-iteration loop): cold run translated `2,140` blocks (`447` from Tier 2 templates, `77` fast loops) and persisted `468 KiB` of `.dbt` files (`231 KiB` + `236 KiB`); warm run in a fresh process translated `282` blocks (`-86.8%`, chain exits `1,901 -> 245`, `0` flushes, `0` interp exits).
+   - Physical Android device (`SM-S9110`, Android 16, 39-bit / 512 GiB VA, 4 KiB pages):
+     - Cross-compiled `appine-kernel` tests (`aarch64-linux-android30`) executed natively on device (`umask 0022` — note `adb shell`'s default `000` umask triggers `read_image`'s `0o022` trust check on `fs::write`-created test fixtures): **`70/70` pass** (`dbt_cache` `36/36`, `direct_arena` `34/34`, `5.32 s`).
+     - `./gradlew installDebug connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=io.github.mthli.appine.MachineTest#trimMemoryKeepsTheMachineWorking`: pass (`17 s`).
+     - Cross-compiled release `appine-run` on Alpine minirootfs (`busybox sh` + `seq 1 200 | sha256sum` + `awk` 50k loop):
+       - Tier 2 cold: `2,381` blocks (`1,412` from templates, `91` fast loops, `1,744` chain exits, `0.22 s`), persisted `529 KiB` (`293 KiB` + `236 KiB`) — **11.5% smaller** than Tier 1's `598 KiB` (`322 KiB` + `276 KiB`) on the exact same store.
+       - Tier 2 warm (after delta merge and Tier 1 coexistence on the same store): `376` blocks (`-84.2%`), `170` chain exits (`-90.3%`), `0` flushes, `0` interp exits, `0.16 s` (vs Tier 1 warm `558` blocks, `486` chain exits, `15` interp exits, `0.20 s`), with all 4 Tier 1 + Tier 2 `.dbt` files coexisting cleanly in `store/dbt-cache/`.
+     - Live Firefox `160.0-r0` + `mesa-vulkan-virtio` + `font-dejavu` Wayland launch (`firefox --no-remote --profile /tmp/ffp https://example.com`) in `io.github.mthli.appine.debug`:
+       - **Tier 2 cold** (`32.9°C`): `loaded /usr/lib/firefox/firefox` -> `START DisplayActivity` **6.15 s** (`Displayed` **6.45 s**), `VmRSS 1,784 MiB`, `RssAnon 684.5 MiB`, `RssFile 242.8 MiB`, `371` threads, `0` crashes / `0` `Tier 1:` fallbacks; `am send-trim-memory RUNNING_CRITICAL` live-persisted `263 MiB` across `60` `.dbt` files (including `146 MiB` Tier 2 `regs=2` `libxul.so` coexisting cleanly with `48 MiB` Tier 1 `regs=0` `libxul.so` from ForkServer children during warmup).
+       - **Tier 2 warm** (`35.7°C`, fresh app process after `am force-stop`, zero-copy `MAP_PRIVATE` mapped `.dbt` files): `START DisplayActivity` **5.30 s** (`-0.85 s` / `-13.8%`), `Displayed` **5.47 s** (`-0.98 s` / `-15.1%`), `VmRSS 1,739 MiB`, **`RssAnon 496.8 MiB`** (`-187.6 MiB` / `-27.4%` vs cold Tier 2, and `-511.7 MiB` / `-50.7%` vs cold Tier 1), `RssFile 435.9 MiB` (`+193.1 MiB` from mapped `.dbt`), `266` threads.
+       - **Tier 1 comparison** (same phone and Firefox install, `38.4°C`): cold `START DisplayActivity` **6.45 s** (`Displayed` **6.60 s**), `RssAnon 1,008.5 MiB`, persisted `216 MiB` (`44` `.dbt` files, `libxul.so` **`168 MiB`** — 13% larger than Tier 2's `146 MiB`); warm `START DisplayActivity` **5.08 s** (`Displayed` **5.21 s**), `RssAnon 805.0 MiB` (`-203.5 MiB`), `RssFile 322.6 MiB`. (Note: back-to-back launches pushed battery temperature to `40.5°C` and throttled `cpu7` to `1.71 GHz`, inflating subsequent runs to `7.6–8.4 s`.)
 
 ---
 
@@ -316,7 +327,7 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
 3. **Shared-boundary `64 KiB` guard-band invariant**:
    - *Hard invariant*: Every mirror path (`mirror_fd`, `retain_slab`, `arena_mirror_vma_range`) must reject `[0, 64 KiB)` and `[arena_size - 64 KiB, arena_size)`, and `ARENA_INLINE_IMM_MAX` (`32 KiB`) must stay strictly `< GUARD_BYTES` (`64 KiB`).
 4. **Canonical `.so` window width (`2.5 GiB`)**:
-   - Shrinking the canonical window from `12 GiB` (`[16 GiB, 28 GiB)`) to `2.5 GiB` (`[1 GiB, 3.5 GiB)`, `1,280` 2 MiB slots) fits Firefox (`libscudo.so` 512 MiB + `libxul.so` ~200 MiB + system libs ~300–400 MiB) with `CANONICAL_PROBE_LIMIT = 16`, but very large monolithic `.so` sets (e.g., debug Chromium or multi-GiB LLVM builds) have higher probe-collision rates and should be monitored (increasing `CANONICAL_PROBE_LIMIT` if needed).
+   - Shrinking the canonical window from `12 GiB` (`[16 GiB, 28 GiB)`) to `2.5 GiB` (`[1 GiB, 3.5 GiB)`, `1,280` 2 MiB slots) fits most system libraries with `CANONICAL_PROBE_LIMIT = 16`, but on Firefox `160.0` + `mesa-vulkan-virtio` (`SM-S9110`), huge monolithic libraries (`libxul.so` `102.5 MiB` `.text` and Mesa `165.6 MiB`) were observed falling back out of `[1 GiB, 3.5 GiB)` to top-down `find_free` (`0xe7e54000` / `0xe5600000`). That caused two child `firefox` execs to leave the shared Tier 2 `CodeGroup` (`an executable mapping differs from theirs`) and caused `libxul.so`'s GNU_RELRO hash to alternate between two values across processes (unlike Tier 1's `30 TiB` canonical window, which kept `relro.hash` bit-identical across runs). Increasing `CANONICAL_PROBE_LIMIT` or steering anonymous `find_free` allocations away from `[CANONICAL_LIB_START_DIRECT, CANONICAL_LIB_END_DIRECT)` is a clean follow-up if needed.
 5. **Stack gap clamp (`MIN_GAP_DIRECT = 256 MiB`, `MAX_GAP_DIRECT = 384 MiB`)**:
    - Replacing the 47-bit `1 GiB` `MIN_GAP` with `256–384 MiB` preserves full headroom for default `8 MiB` `RLIMIT_STACK` and keeps all canonical `.so` slots below `mmap_top` even under `RLIMIT_STACK == unlimited`, while bounding main-stack growth to `<= 384 MiB` in Direct Arena layout.
 6. **Memory footprint of lazy anonymous-to-`memfd` promotion on `fork()`**:

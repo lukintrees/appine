@@ -1,4 +1,4 @@
-//! Persistent Tier 1 templates in the host store, outside the guest namespace.
+//! Persistent Tier 1/2 DBT templates in the host store, outside the guest namespace.
 use appine_engine::{
     DbtCacheImage, DbtRegs, DbtSource, DbtSpace, MappedTemplateError, MappedTemplateImport, Mmu,
     ValidatedDbtCacheImage,
@@ -5038,5 +5038,193 @@ mod tests {
             assert_eq!(runner.stats().blocks, 0);
         }
         appine_engine::trim_dbt_pool();
+    }
+
+    fn boot_tier(path: &Path, tier: Tier, expect: i32) -> u64 {
+        let machine = Machine::start(&MachineOptions {
+            tier,
+            rootfs: Some(path.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let pid = machine
+            .spawn(b"/program", &[b"/program".to_vec()], &[], Stdio::Host)
+            .unwrap();
+        assert_eq!(machine.wait(pid), ExitStatus::Exited(expect));
+        machine.dbt_stats().unwrap().blocks
+    }
+
+    // 900-block executable that also performs real stack writeback stores & loads so Tier 2
+    // prewarmed blocks carry and exercise non-empty Direct Arena fault metadata on demand-paged
+    // stack memory.
+    fn direct_arena_mem_executable(blocks: u32, result: u32) -> Vec<u8> {
+        let mut words = vec![
+            0xd280_0000, // mov x0, #0
+            0xd100_83ff, // sub sp, sp, #32
+        ];
+        for _ in 0..blocks {
+            words.extend([
+                0x9100_0400, // add x0, x0, #1
+                0xf81f_0fe0, // str x0, [sp, #-16]! (M_PRE writeback store)
+                0xf841_07e9, // ldr x9, [sp], #16   (M_POST writeback load)
+                0x9100_0529, // add x9, x9, #1
+                0x9100_0529, // add x9, x9, #1
+                0x1400_0001, // b next
+            ]);
+        }
+        words.extend([
+            0x9100_83ff, // add sp, sp, #32
+            0xd100_0000 | ((blocks - result) << 10),
+            0xd280_0ba8, // mov x8, #93 (SYS_exit)
+            0xd400_0001, // svc #0
+        ]);
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        crate::loader::tests::tiny_elf(2, &bytes)
+    }
+
+    #[test]
+    fn tier2_direct_arena_store_cache_persists_coexists_with_tier1_and_prewarms() {
+        if !appine_engine::Dbt::is_supported() || !crate::direct_arena_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        drop(Store::create(&dir.0).unwrap());
+        let cache = dir.0.join("dbt-cache");
+        crate::write_file(
+            &dir.0,
+            "/program",
+            &direct_arena_mem_executable(900, 42),
+            0o755,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Cold Tier 2 run persists a DefaultArena `.dbt` image.
+        appine_engine::trim_dbt_pool();
+        assert!(boot_tier(&dir.0, Tier::DirectArena, 42) >= 900);
+        let t2_files = dbt_files_in(&cache);
+        assert_eq!(t2_files.len(), 1);
+        let t2_path = t2_files[0].path();
+        let t2_ino = fs::metadata(&t2_path).unwrap().ino();
+
+        // Warm Tier 2 run after pool/template trim prewarms with 0 live translations and executes
+        // stack writeback memory accesses cleanly.
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot_tier(&dir.0, Tier::DirectArena, 42), 0);
+        assert_eq!(fs::metadata(&t2_path).unwrap().ino(), t2_ino);
+
+        // Tier 1 cold run on the same store persists a separate Default `.dbt` file alongside
+        // Tier 2 without filename collision.
+        appine_engine::trim_dbt_pool();
+        assert!(boot_tier(&dir.0, Tier::Dbt, 42) >= 900);
+        assert_eq!(dbt_files_in(&cache).len(), 2);
+
+        // Both Tier 1 and Tier 2 warm-prewarm cleanly from their respective `.dbt` files.
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot_tier(&dir.0, Tier::Dbt, 42), 0);
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot_tier(&dir.0, Tier::DirectArena, 42), 0);
+    }
+
+    #[test]
+    fn tier2_direct_arena_trim_memory_live_persists_and_reloads() {
+        if !appine_engine::Dbt::is_supported() || !crate::direct_arena_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        drop(Store::create(&dir.0).unwrap());
+        let cache = dir.0.join("dbt-cache");
+
+        // Program runs 900 stack-writeback blocks; when argc <= 1 it exits 0, and when argc > 1
+        // it creates `/ready` and sleeps so `trim_memory()` must live-persist its Tier 2 space
+        // before `kill_all()`.
+        let mut words = vec![
+            0xd280_0000, // mov x0, #0
+            0xd100_83ff, // sub sp, sp, #32
+        ];
+        for _ in 0..900u32 {
+            words.extend([
+                0x9100_0400, // add x0, x0, #1
+                0xf81f_0fe0, // str x0, [sp, #-16]!
+                0xf841_07e9, // ldr x9, [sp], #16
+                0x9100_0529, // add x9, x9, #1
+                0x9100_0529, // add x9, x9, #1
+                0x1400_0001, // b next
+            ]);
+        }
+        words.extend([
+            0xf940_13e1, // ldr x1, [sp, #32] (argc)
+            0xf100_043f, // cmp x1, #1
+            0x5400_00ac, // b.gt stay_alive (+5 insns)
+            0x9100_83ff, // add sp, sp, #32
+            0xd280_0000, // mov x0, #0
+            0xd280_0ba8, // mov x8, #93 (SYS_exit)
+            0xd400_0001, // svc #0
+        ]);
+        // stay_alive: mkdirat(AT_FDCWD=-100, sp, 0o755) with "/ready\0", then nanosleep(60s, 0).
+        words.extend([
+            0xd28e_45e1, // movz x1, #0x722f
+            0xf2ac_2ca1, // movk x1, #0x6165, lsl #16
+            0xf2cf_2c81, // movk x1, #0x7964, lsl #32
+            0xf900_03e1, // str  x1, [sp]
+            0x9280_0c60, // movn x0, #99 (-100 = AT_FDCWD)
+            0x9100_03e1, // mov  x1, sp
+            0xd280_3da2, // movz x2, #0x1ed (0o755)
+            0xd280_0448, // movz x8, #34 (SYS_mkdirat)
+            0xd400_0001, // svc  #0
+            0xd280_0780, // movz x0, #60
+            0xf900_03e0, // str  x0, [sp]
+            0xf900_07ff, // str  xzr, [sp, #8]
+            0x9100_03e0, // mov  x0, sp
+            0xd280_0001, // movz x1, #0
+            0xd280_0ca8, // movz x8, #101 (SYS_nanosleep)
+            0xd400_0001, // svc  #0
+            0xd280_0000, // movz x0, #0
+            0xd280_0ba8, // movz x8, #93 (SYS_exit)
+            0xd400_0001, // svc  #0
+        ]);
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let elf = crate::loader::tests::tiny_elf(2, &bytes);
+        crate::write_file(&dir.0, "/program", &elf, 0o755, true, 0, 0).unwrap();
+
+        appine_engine::trim_dbt_pool();
+        {
+            let machine = Machine::start(&MachineOptions {
+                tier: Tier::DirectArena,
+                rootfs: Some(dir.0.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+            let _pid = machine
+                .spawn(
+                    b"/program",
+                    &[b"/program".to_vec(), b"stay".to_vec()],
+                    &[],
+                    Stdio::Host,
+                )
+                .unwrap();
+            wait_for_ready(&machine, Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!cache.exists() || dbt_files_in(&cache).is_empty());
+
+            machine.trim_memory();
+            assert_eq!(
+                dbt_files_in(&cache).len(),
+                1,
+                "trim_memory must live-persist the active Tier 2 space before trimming"
+            );
+            machine.kill_all();
+        }
+
+        // Warm Tier 2 boot prewarms the 900 stack-writeback blocks from the live-persisted `.dbt`
+        // (only the unexecuted argc <= 1 exit stub may translate).
+        appine_engine::trim_dbt_pool();
+        let warm_blocks = boot_tier(&dir.0, Tier::DirectArena, 0);
+        assert!(
+            warm_blocks <= 2,
+            "warm Tier 2 boot must prewarm 900+ blocks from live-persisted .dbt (got {warm_blocks})"
+        );
     }
 }

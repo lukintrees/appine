@@ -4,12 +4,14 @@
 > See `.agents/decisions/kernel/dbt-cache.md` for the paired decision history (pre-split decisions are D16–D21 in `.agents/decisions/kernel/mmu.md`).
 >
 > Verified: 2026-12-21 (full refresh: 16 claims independently verified — 11 confirmed, 5 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: enabled Tier 2 Direct Arena persistent .dbt caching, coexistence with Tier 1, and trim_memory live persistence)
 
 ## Responsibilities
 
-`kernel/dbt-cache` manages the per-store persistent on-disk Tier 1 DBT template cache (`<store_dir>/dbt-cache/`, sibling of `objects/` outside the guest namespace and store recovery): tracking eligible executable sources per `DbtSpace`, orchestrating off-BKL disk reads, validation, async mapped-template imports, background prewarming, and 24-hour lazy LRU `mtime` refreshes, snapshotting grown or `!from_disk` delta templates in memory both at address-space teardown and during live quiescent or pre-trim windows without pinning `DbtSpace`, hot-swapping large live-published `.dbt` images into `templates.mapped[]` to reclaim `templates.arena` (`RssAnon -> RssFile`), and serializing `flock`-protected merges, atomic temp-file publication, stale-temp cleanup, and budget-capped eviction.
+`kernel/dbt-cache` manages the per-store persistent on-disk Tier 1/2 DBT template cache (`<store_dir>/dbt-cache/`, sibling of `objects/` outside the guest namespace and store recovery): tracking eligible executable sources per `DbtSpace`, orchestrating off-BKL disk reads, validation, async mapped-template imports, background prewarming, and 24-hour lazy LRU `mtime` refreshes, snapshotting grown or `!from_disk` delta templates in memory both at address-space teardown and during live quiescent or pre-trim windows without pinning `DbtSpace`, hot-swapping large live-published `.dbt` images into `templates.mapped[]` to reclaim `templates.arena` (`RssAnon -> RssFile`), and serializing `flock`-protected merges, atomic temp-file publication, stale-temp cleanup, and budget-capped eviction.
 
-Root: `core/kernel/src/dbt_cache.rs` (implementation and 34 `#[test]` unit/integration tests: 29 isolated subprocess tests and 5 in-process tests).
+Root: `core/kernel/src/dbt_cache.rs` (implementation and 36 `#[test]` unit/integration tests: 31 isolated subprocess tests and 5 in-process tests).
 
 Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_content` capture/invalidation, `DiskLoads`, `Mm::live_disk_persist_snapshot`, and `Mm::drop` teardown (`kernel/mmu`, `kernel/mm`); deferred flush batching in `Unmapped`/`release_unmapped` (`kernel/hostmem`); run-loop `load_disk` orchestration, `Kernel::dbt_quiescent`, and pre-trim `Machine::trim_memory` hook (`kernel/process`); periodic `check_quiescent` polling in `machine::timers` (`kernel/time`); `Machine::start` setup and `Machine::drop` final drain (`kernel/boot`); `Store::dbt_cache_dir` (`kernel/store`); `Executable::ephemeral` tagging for tmpfs and FUSE snapshots (`kernel/exec`, `kernel/vfs`, `kernel/fuse`); binary `.dbt` format, checksum, fingerprint, export, PC merge, anonymous template trim/stats, `from_disk` live marking, and guest-word-verified prewarm (`engine/dbt-cache`, plus `DbtSpace::{reserve_table, cancel_bg_prewarm, seal_startup}` in `engine/dbt`).
 
@@ -56,7 +58,7 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 
 ### Initialization and source eligibility
 
-- `Machine::start` sets `Kernel::dbt_cache = Some(Arc::new(DbtDiskCache::new(vfs.store().dbt_cache_dir())))` only when a store `vfs` is present and `options.tier == Tier::Dbt`, without creating or opening `<store_dir>/dbt-cache` until `lock_cache_dir`.
+- `Machine::start` sets `Kernel::dbt_cache = Some(Arc::new(DbtDiskCache::new(vfs.store().dbt_cache_dir())))` when a store `vfs` is present and `options.tier.uses_dbt()` (`Tier::Dbt`, `Tier::DirectArena`, or `Tier::Native` DBT fallback), without creating or opening `<store_dir>/dbt-cache` until `lock_cache_dir`.
 - `Mm::map` captures `content::disk_version` (`(ctime_ns, mtime_ns, size)` outside the 2-second racy window; `None` for `st_nlink == 0`, racy-tracked inodes, `shared`, `fill.is_some()`, `tmpfs.is_some()`) and omits `Vma::disk_content` for `FileSource::Ephemeral` (and `apply_refill_flags` on ephemeral `mremap`).
 - `Vma::invalidate_file_version` clears `disk_content` on `file_truncated` / `clip_file_mappings` and `refresh_file_extent`; `Mm::found_group` keeps recently modified (`disk_content.is_some() && content.is_none()`) executables private so verified disk template reuse is preserved.
 - `Mm::disk_source` accepts only `!written`, `!WRITE`, executable `PrivateFile` VMAs with `file_id` and `disk_content`, and `Mm::disk_code_sources` (`CoalesceDiskSources`) merges contiguous same-file VMAs such as V8 `mremap(MREMAP_DONTUNMAP)` splits.
@@ -98,7 +100,7 @@ Outside the module: `Mm`/`CodeGroup` source-eligibility hooks, `Vma::disk_conten
 
 ### Unit and integration test suite
 
-- `core/kernel/src/dbt_cache.rs::tests` comprises 34 `#[test]` functions (29 isolated subprocess tests via `isolated()` with `APPINE_ON_BUG=kill` and `APPINE_TEST_DISK_CACHE_CHILD=1`, plus 5 in-process unit tests): 5 end-to-end boot/security/lifecycle tests, 9 queue/eligibility/pool tests, 7 rejection/LRU/eviction/`.tmp`-cleanup tests, 7 carving/V8-`mremap`/proportional-growth/large-template/async/prewarm tests, and 6 live quiescent/pre-trim/hot-swap tests.
+- `core/kernel/src/dbt_cache.rs::tests` comprises 36 `#[test]` functions (31 isolated subprocess tests via `isolated()` with `APPINE_ON_BUG=kill` and `APPINE_TEST_DISK_CACHE_CHILD=1`, plus 5 in-process unit tests): 5 end-to-end boot/security/lifecycle tests, 9 queue/eligibility/pool tests, 7 rejection/LRU/eviction/`.tmp`-cleanup tests, 7 carving/V8-`mremap`/proportional-growth/large-template/async/prewarm tests, 6 live quiescent/pre-trim/hot-swap tests, and 2 Tier 2 Direct Arena coexistence/prewarm/`trim_memory` live-persistence tests.
 - `mremap_dontunmap_unchanged_exec_preserves_ro_immutable_without_flush` lives in `dbt_cache.rs::tests` but exercises `Mm`/`CodeGroup` without instantiating `DbtDiskCache`; `seal_startup` effects are verified in `core/engine/tests/dbt/disk.rs` rather than `dbt_cache.rs::tests`.
 
 ## Dependencies (inbound / outbound)

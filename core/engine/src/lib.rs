@@ -1512,6 +1512,11 @@ impl DbtSpace {
         unsafe { appine_dbt_arena_base(self.raw.as_ptr()) }
     }
 
+    /// Register profile of this space (`Default`/`Go` for Tier 1, `DefaultArena`/`GoArena` for Tier 2).
+    pub const fn regs(&self) -> DbtRegs {
+        self.regs
+    }
+
     /// Whether this space uses a Direct Arena register profile.
     pub const fn uses_arena(&self) -> bool {
         self.regs.uses_arena()

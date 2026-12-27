@@ -863,7 +863,7 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
      * template arena so they never pollute other address spaces or miss the check. In a code group,
      * only shared (tag 0) mappings carry group-admitted memops. */
     uint32_t memop_kind = p->tag ? APPINE_MEMOP_NONE : find_memop(d, pc);
-    if (template_only && (memop_kind || dbt_uses_arena(d)))
+    if (template_only && memop_kind)
         return false;
     p->memop_kind = memop_kind;
     p->from_disk = false;
@@ -877,7 +877,7 @@ static bool prepare_block(struct appine_dbt_thread *t, struct appine_cpu *c, uin
      * that is never persisted to `.dbt` and rarely matches across processes; bypass the global
      * anonymous template arena to avoid hundreds of MiB of anon RSS bloat and shard contention. */
     unsigned copied = 0;
-    if (!memop_kind && !writable && !dbt_uses_arena(d) &&
+    if (!memop_kind && !writable &&
         dbt_template_fetch(pc, guest, p->words, &copied, limit, c->mmu, d, p->immutable,
                            p->ro_immutable, key, d->r, !p->tag, p, scratch, max_host, view,
                            &t->stats)) {
@@ -1163,7 +1163,7 @@ retry_prepare:
     /* A concurrent FIFO replacement must not put code under a different nogroup key. */
     atomic_thread_fence(memory_order_acquire);
     bool block_writable = writable || (total_nguest > x->limit0 && x->src1_writable);
-    if (!memop_kind && !block_writable && !dbt_uses_arena(d) && !(p->inval_seq & 1) &&
+    if (!memop_kind && !block_writable && !(p->inval_seq & 1) &&
         p->inval_seq == atomic_load_explicit(&d->inval_seq, memory_order_relaxed) &&
         (!x->ro_folded || (x->ro_same_file && (x->ro_flags != 0 || x->relro_dep.len != 0))))
         dbt_template_store(pc, p->words, total_nguest, key, x, &before, x->links, x->nlinks);
@@ -3999,7 +3999,7 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
             /* Fast path: stage verified immutable mapped `.dbt` templates straight into d->cache
              * under d->lock -> single shard lock, avoiding t->scratch/p->relocs double-copies. */
             const struct immutable_sources *imm = __atomic_load_n(&d->immutable, __ATOMIC_ACQUIRE);
-            if (!uses_arena && !(c->pc & (3 | ~PC_MASK)) && !t->private_only &&
+            if (!(c->pc & (3 | ~PC_MASK)) && !t->private_only &&
                 dbt_mapped_might_contain(c->pc) && (!t->tag || in_shared(d, c->pc)) &&
                 immutable_source_contains(imm, c->pc) &&
                 find_memop(d, c->pc) == APPINE_MEMOP_NONE && !dbt_nogroup_bloom_hit(d, c->pc)) {
