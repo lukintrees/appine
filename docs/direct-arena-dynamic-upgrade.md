@@ -160,48 +160,42 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
 
 ---
 
-### Phase 2: Dynamic Host VA Buddy Pool, 4 GiB Layout, and Elastic Relocation
+### Phase 2: Dynamic Host VA Buddy Pool, 4 GiB Layout, and Elastic Relocation (Done)
 
-**Modules touched**: `kernel/mm`, `kernel/mmu`, `kernel/exec`, `kernel/process`
+**Modules touched**: `kernel/mm`, `kernel/mmu`, `kernel/exec`, `kernel/process`, `kernel/cow`
 
-**Goal**: Replace the fixed `4 x 32 GiB` pool with a lazy multi-superblock buddy pool (`4 GiB` minimum block, `128 GiB` default soft cap on 39-bit hosts / `256 GiB` on 48-bit hosts), anchor initial guest layout below `4 GiB - 64 KiB`, and implement live arena expansion/relocation (`4 GiB -> 8 GiB -> 16 GiB -> 32 GiB`) without demoting to Tier 1.
+**Goal**: Replace the fixed `4 x 32 GiB` pool with a lazy multi-superblock buddy pool (`4 GiB` minimum block, `128 GiB` default soft cap on 39-bit hosts / `256 GiB` on 48-bit hosts), anchor initial guest layout below `4 GiB - 64 KiB`, and implement live arena expansion/relocation (`4 GiB -> 8 GiB -> 16 GiB -> 32/64 GiB`) without demoting to Tier 1.
 
 #### Concrete Changes
 
 1. **Buddy `ArenaPool` (`core/kernel/src/direct_arena.rs`)**:
-   - Define `MIN_ARENA_SIZE = 4 GiB`, `MAX_ARENA_SIZE = 32 GiB` (or `64 GiB` when a `64 GiB` superblock is available), `GUARD_BYTES = 64 KiB`, `POOL_SOFT_CAP_39BIT = 128 GiB`, and `POOL_SOFT_CAP_48BIT = 256 GiB`.
-   - Acquire power-of-two superblocks (`32 GiB` / `64 GiB`, with `16 GiB` best-effort fallback on fragmented 39-bit devices, each flanked by outer `±64 KiB` `PROT_NONE` guards) **lazily on demand** via `MAP_FIXED_NOREPLACE` / unhinted probing while enforcing a host VA headroom floor (leaving `>= 128 GiB` free on 39-bit hosts).
-   - Support releasing completely idle secondary superblocks back to the host in `trim_memory` (keeping poisoned blocks leaked so freed VA is never recycled unsafely).
-   - Manage free blocks per order (`order 0 = 4 GiB`, `order 1 = 8 GiB`, `order 2 = 16 GiB`, `order 3 = 32 GiB`, `order 4 = 64 GiB`) with buddy split on `try_acquire(size)` and buddy coalesce on `release(base, size)`.
-   - `ArenaLease` carries `(base, size)` instead of `slot_idx`; `mirror_fd`, `protect`, `unmirror`, `retain_slab`, and `unmirror_all` enforce `gva >= GUARD_BYTES` and `end <= self.size - GUARD_BYTES` (shared-boundary guard invariant). If `unmirror_all` fails on `Drop`, leak only that block (never return it to the buddy free list).
+   - Defined `MIN_ARENA_SIZE = 4 GiB`, `MAX_ARENA_SIZE_39BIT = 32 GiB`, `MAX_ARENA_SIZE = 64 GiB`, `GUARD_BYTES = 64 KiB`, `POOL_SOFT_CAP_39BIT = 128 GiB`, `POOL_SOFT_CAP_48BIT = 256 GiB`, and `HOST_VA_HEADROOM_FLOOR_39BIT = 128 GiB`.
+   - Replaced the fixed `CANDIDATE_BASES` 4-slot table with lazy on-demand unhinted `PROT_NONE | MAP_NORESERVE` superblock reservations flanked by outer `±64 KiB` guards, detecting 39-bit vs 48-bit hosts via `/proc/self/maps` + a `512 GiB` `MAP_FIXED_NOREPLACE` probe, enforcing the `128 GiB` 39-bit free-VA headroom floor, and falling back to smaller power-of-two superblocks on fragmented hosts.
+   - Added per-superblock buddy orders `0..=4` (`4 GiB`..`64 GiB`) with best-fit splitting, exact buddy coalescing on `release`, `mark_poisoned` leak isolation on `unmirror_all` failure, and `trim_idle_superblocks()` wired into `Machine::trim_memory()` (`core/kernel/src/machine.rs`) off-BKL.
+   - Updated `ArenaLease` to carry `(sb_id, base, size, order)`, enforce `[GUARD_BYTES, size - GUARD_BYTES)` across `mirror_fd`/`retain_slab`/`protect`/`unmirror`, and skip `unmirror_all`'s `reset_prot_none` syscall when already empty.
 
 2. **4 GiB guest layout (`core/kernel/src/direct_arena.rs`, `core/kernel/src/loader.rs`, `core/kernel/src/mm.rs`)**:
-   - Update constants:
-     - `STACK_TOP_DIRECT = MIN_ARENA_SIZE - GUARD_BYTES` (`4 GiB - 64 KiB`)
-     - `ET_DYN_BASE_DIRECT = 256 MiB`
-     - `MIN_GAP_DIRECT = 256 MiB`, `MAX_GAP_DIRECT = 384 MiB` (clamping `set_layout` gap between `MIN_GAP_DIRECT` and `MAX_GAP_DIRECT` when `direct_arena_eligible`, instead of the 47-bit `1 GiB` `MIN_GAP`)
-     - `CANONICAL_LIB_START_DIRECT = 1 GiB`, `CANONICAL_LIB_END_DIRECT = 3.5 GiB`
-   - `loader::fits_direct_arena` checks executable + interpreter against `STACK_TOP_DIRECT - STACK_SIZE` (or allows starting directly in an `8 / 16 / 32 GiB` block if an `ET_EXEC` binary sits between `4 GiB` and `32 GiB`).
-   - `Mm::find_free` bottom-up fallback starts at `MIN_ARENA_SIZE` (`4 GiB`) whenever `mmap_top < DEFAULT_MMAP_TOP`.
+   - Updated constants: `STACK_TOP_DIRECT = 4 GiB - 64 KiB`, `ET_DYN_BASE_DIRECT = 256 MiB`, `MIN_GAP_DIRECT = 256 MiB`, `MAX_GAP_DIRECT = 384 MiB`, and `CANONICAL_LIB_START_DIRECT = 1 GiB` / `CANONICAL_LIB_END_DIRECT = 3.5 GiB`.
+   - Added `Mm::compact_layout: bool` (set by `enable_direct_arena_layout` and preserved across `demote_direct_arena` and `Mm::fork`) so `find_canonical_free` uses `[1 GiB, 3.5 GiB)` and `find_free` grows bottom-up from `MIN_ARENA_SIZE` (`4 GiB`) strictly for compact-layout spaces (also fixing the `b3dfd8dd` regression in `find_free_respects_mmap_min_in_intermediate_gaps`).
+   - Updated `loader::fits_direct_arena` against `STACK_TOP_DIRECT - STACK_SIZE` (`4 GiB - 64 KiB - 8 MiB`).
 
-3. **Elastic arena growth / relocation (`core/kernel/src/mm.rs`, `core/kernel/src/task.rs`)**:
-   - Add `arena_generation: Arc<AtomicU64>` (exposed in `Generations`) for lightweight per-thread `(arena_base, arena_size)` reloads without dropping `Dbt` or `CodeSpace`.
-   - Replace `demote_if_above_arena(end)` with `ensure_arena_covers(end, arenas)`:
-     - Fast path: `end <= arena.usable_end()` (`size - 64 KiB`) -> no-op.
-     - Growth path (`end <= MAX_ARENA_SIZE - GUARD_BYTES`):
-       1. Compute `target_size = (end + GUARD_BYTES).next_power_of_two().max(MIN_ARENA_SIZE)`.
-       2. Acquire a `target_size` `ArenaLease` from `ArenaPool` (evicting cold owners if needed—see Phase 3).
-       3. `quiesce_except(None)` (holding BKL) so no thread executes with the old `ARENA_BASE`.
-       4. Swap `self.direct_arena = Some(new_lease)`, call `self.arena_mirror_all_vmas()`, drop the old lease (calling `unmirror_all()` and returning it to the buddy pool).
-       5. Bump `arena_generation` (`SeqCst`) and `dirty = true`—**keeping `self.code_space` intact!**
-     - Overflow path (`end > MAX_ARENA_SIZE - GUARD_BYTES` or allocation failure): fall back to `demote_direct_arena()`.
-   - In `task::run`, when `arena_generation` changes (`now.arena != seen.arena`) and `dbt` is attached to an arena space, call `d.set_arena(base, size)` under a brief BKL read without detaching `Dbt` or losing `t->rs` / `dbt_jump_cache`.
+3. **Elastic arena growth / relocation (`core/kernel/src/mm.rs`, `core/kernel/src/kernel.rs`, `core/kernel/src/task.rs`)**:
+   - Added `Mm::arena_generation: Arc<AtomicU64>` (exposed in `Generations::arena`), switched `Kernel::direct_arenas` to `Rc<RefCell<ArenaOwners>>` (retained on `Mm::direct_arenas` while attached), and switched `Mm::code_space_with_arenas` to `DbtSpace::new(exe, self.dbt_regs.with_arena())` + `Dbt::set_arena(base, size)` in `task::run`.
+   - Replaced `demote_if_above_arena` with `Mm::ensure_arena_covers(end)` across `install_vma`, `place_moved_vma`, `grow_tail`, `move_range`, and `grow_heap`: crossing `usable_end()` (`size - 64 KiB`) within `max_arena_size() - 64 KiB` acquires the next power-of-two buddy lease (evicting sleeping owners if needed), bumps `arena_generation` (`SeqCst`), calls `quiesce_except(None)`, swaps `direct_arena`, mirrors all present VMAs (`arena_mirror_all_vmas()`), drops the old lease back into `POOL`, and keeps `code_space` intact.
+   - Updated `task::run` (`SpaceAttachment` + `now.3 != seen.3`) to reload `(ARENA_BASE, ARENA_MASK)` via `Dbt::set_arena(base, size)` under a brief BKL read without detaching `Dbt` or discarding `CodeSpace` / jump cache / return stack.
 
-4. **Verification**:
-   - Kernel unit tests in `core/kernel/src/direct_arena.rs`:
-     - Buddy split/coalesce across `4G / 8G / 16G / 32G` orders, poisoned-block leak isolation, outer and shared-boundary `64 KiB` guard-band checks (`gva < 64 KiB` stays unmirrored; `end > L - 64 KiB` triggers growth or stays unmirrored).
-     - Live `4 GiB -> 8 GiB -> 16 GiB -> 32 GiB` expansion triggered by `mmap` / `mremap` / `brk`, verifying `code_space` pointer identity is preserved and resident data remains coherent across threads.
-   - Smoke test on `SM-S9110` confirming lazy superblocks acquire cleanly up to the `128 GiB` 39-bit soft cap while preserving `>= 250 GiB` of host VA headroom, and verifying idle extra superblocks reclaim on `trim_memory`.
+4. **Verification (completed on Linux arm64 and physical `SM-S9110` 39-bit Android 16)**:
+   - `git diff --check`, `cargo fmt --check -p appine-kernel`, `scripts/dev cargo clippy -p appine-kernel --no-deps -- -D warnings`, `scripts/dev cargo clippy --tests -p appine-kernel --no-deps -- -D warnings`, and `scripts/dev cargo check --workspace`: clean.
+   - `scripts/dev cargo test -p appine-kernel` (Linux arm64 48-bit): `1081/1081` pass (`direct_arena` `26/26`, `mm::tests` `148/148`, `loader::tests` `14/14`), including new unit and end-to-end tests:
+     - `buddy_pool_split_coalesce_poison_and_headroom_unit`: buddy split/coalesce across orders, best-fit placement, poisoned-block isolation, 39-bit headroom floor & fragmented `16 GiB` fallback, idle superblock trim, and `/proc/self/maps` parsing.
+     - `shared_boundary_guard_band_invariants`: low `[0, 64 KiB)` and high `[size - 64 KiB, size)` rejection, straddling `[32 KiB, 128 KiB)` VMA partial mirroring, and `[4 GiB - 64 KiB, 4 GiB)` triggering `4 GiB -> 8 GiB` growth.
+     - `elastic_growth_across_mmap_mremap_and_brk_preserves_code_space`: live `4 GiB -> 8 GiB -> 16 GiB -> 32 GiB` expansion via `mmap`, `mremap` (`grow_tail` + move), `brk` (`grow_heap`), and bottom-up spillover with identical `CodeSpace` pointer identity and `space_generation` unchanged, plus clean demotion past `max_arena_size() - 64 KiB`.
+     - `elastic_growth_evicts_sleeping_owners_when_pool_full`: pool exhaustion growth evicting sleeping owners until an `8 GiB` buddy block coalesces.
+     - `multithreaded_tier2_live_relocation_coherence_end_to_end`: real two-thread `Machine` (`Tier::DirectArena`) AArch64 guest executing live `4 GiB -> 8 GiB` relocation via `mmap` while a sibling thread spins in Tier 2 JIT code, verifying `arena_generation` reload and `< 4 GiB` + `>= 4 GiB` memory coherence.
+   - Physical Android device (`SM-S9110`, Android 16, 39-bit / 512 GiB VA, 4 KiB pages):
+     - Cross-compiled `appine-kernel` tests (`aarch64-linux-android30`) executed natively on device: **`26/26` `direct_arena` tests pass** (`0.33 s`), exercising real 39-bit `128 GiB` soft cap, `4 x 32 GiB` superblock exhaustion + `trim_idle_superblocks()` secondary superblock reclamation, `4 GiB -> 32 GiB` elastic growth, and multithreaded live relocation.
+     - `./gradlew installDebug` + `MachineTest#trimMemoryKeepsTheMachineWorking`: pass (`0.463 s`).
+     - Live Tier 2 Firefox Wayland launch in `io.github.mthli.appine.debug`: initial boot lazily reserved 1 × `32 GiB` superblock (`0x6afcff0000`, `459.16 GiB` free VA headroom); Firefox Main (`pid 135`) started in a `4 GiB` buddy block, survived `gfxtest` + 3 × `bwrap` + `glycin-*` + ForkServer fan-out without eviction, elastically grew `4 GiB -> 8 GiB` (`0x6cfcfe0000`, `end=0x17fc00000`) and then `8 GiB -> 32 GiB` in `8 ms` after lazily reserving superblock #2 (`0x5b7c92a000`, `64 GiB / 128 GiB`), and entered `DisplayActivity` (`dma-buf`) in `~4.5 s` with **`410.75 GiB` free host VA headroom** (`101.25 GiB` mapped, `10,045` host VMAs).
 
 ---
 

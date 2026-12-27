@@ -350,7 +350,7 @@ pub(crate) struct Kernel {
     pub dbt_cache: Option<Arc<crate::dbt_cache::DbtDiskCache>>,
     pub dbt_quiescent: crate::dbt_cache::QuiescentTracker,
     pub code_groups: crate::mm::CodeGroups,
-    pub direct_arenas: RefCell<crate::direct_arena::ArenaOwners>,
+    pub direct_arenas: Rc<RefCell<crate::direct_arena::ArenaOwners>>,
     /// Load average ([`crate::loadavg`]).
     pub load: crate::loadavg::LoadAvg,
     /// Exits of traced threads not yet taken by the tracer's wait ([`crate::ptrace`]).
@@ -532,7 +532,7 @@ impl Kernel {
             dbt_cache: None,
             dbt_quiescent: crate::dbt_cache::QuiescentTracker::new(),
             code_groups: Default::default(),
-            direct_arenas: Default::default(),
+            direct_arenas: Rc::default(),
             load: crate::loadavg::LoadAvg::new(Instant::now()),
             trace_exits: Vec::new(),
             next_tid: INIT + 1,

@@ -792,37 +792,62 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     // Tier 1 translations are shared by the threads in this address space, and may also be
     // shared by several address spaces of the same program (crate::mm::CodeGroup). Mm is accessed
     // only while holding the BKL; attaching (clearing the jump cache and so on) needs no BKL
+    struct SpaceAttachment {
+        space: Option<Arc<CodeSpace>>,
+        pending: Option<DiskLoads>,
+        arena_window: Option<(u64, u64)>,
+    }
     let space_of = |k: &Kernel| match tier {
-        Tier::Interpreter => (None, None),
+        Tier::Interpreter => SpaceAttachment {
+            space: None,
+            pending: None,
+            arena_window: None,
+        },
         Tier::Dbt | Tier::DirectArena | Tier::Native => {
             let state = task.state.borrow();
             let mut mm = state.mm.borrow_mut();
-            let mut arenas = tier
-                .uses_direct_arena()
-                .then(|| k.direct_arenas.borrow_mut());
-            let space = mm.code_space_with_arenas(
-                &k.code_groups,
-                k.dbt_cache.as_ref(),
-                arenas.as_deref_mut(),
-            );
-            (space, mm.take_disk_loads())
+            let arenas = tier.uses_direct_arena().then_some(&k.direct_arenas);
+            let space = mm.code_space_with_arenas(&k.code_groups, k.dbt_cache.as_ref(), arenas);
+            let arena_window = space
+                .as_ref()
+                .filter(|s| s.space.uses_arena())
+                .and_then(|_| mm.direct_arena_window());
+            SpaceAttachment {
+                space,
+                pending: mm.take_disk_loads(),
+                arena_window,
+            }
         }
     };
-    let attach = |(space, pending): (Option<Arc<CodeSpace>>, Option<DiskLoads>)| {
-        if let Some(pending) = pending {
+    let attach = |att: SpaceAttachment| {
+        if let Some(pending) = att.pending {
             load_disk(shared, &task, pending);
         }
-        space.and_then(|s| {
-            let d = if s.private_only {
+        att.space.and_then(|s| {
+            let mut d = if s.private_only {
                 Dbt::attach_private(&s.space, s.tag)
             } else {
                 Dbt::attach(&s.space, s.tag)
-            };
-            d.map(|d| (d, s))
+            }?;
+            if s.space.uses_arena() {
+                let (base, size) = att.arena_window?;
+                // SAFETY: `ArenaLease` reserves `[base - 64 KiB, base + size + 64 KiB)` with
+                // `±64 KiB` `PROT_NONE` guard bands, and both `ensure_arena_covers` and
+                // `demote_direct_arena` bump generations and `quiesce_except` before releasing
+                // any lease.
+                if !unsafe { d.set_arena(base, size) } {
+                    return None;
+                }
+            }
+            Some((d, s))
         })
     };
     let space = if task.native_exec.get() {
-        (None, None)
+        SpaceAttachment {
+            space: None,
+            pending: None,
+            arena_window: None,
+        }
     } else {
         space_of(&k)
     };
@@ -832,6 +857,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             g.tlb.load(Ordering::Relaxed),
             g.code.load(Ordering::Relaxed),
             g.space.load(Ordering::Relaxed),
+            g.arena.load(Ordering::Relaxed),
         )
     };
     let mut seen = load(&generations);
@@ -849,13 +875,15 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             match crate::native::run_loop(shared, &task, cpu, &mut fast) {
                 crate::native::NativeExit::Exit => break,
                 crate::native::NativeExit::ToDbt => {
-                    let space = {
+                    let (space, new_seen) = {
                         let k = shared.lock();
                         generations = task.state.borrow().mm.borrow().generations();
-                        seen = load(&generations);
                         fast.refresh(shared, &task, &task.state.borrow());
-                        space_of(&k)
+                        let space = space_of(&k);
+                        let new_seen = load(&generations);
+                        (space, new_seen)
                     };
+                    seen = new_seen;
                     dbt = attach(space);
                     continue;
                 }
@@ -874,17 +902,57 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             std::sync::atomic::fence(Ordering::SeqCst);
             in_guest = true;
             let now = load(&generations);
-            // The address space has left its shared-translation group (crate::mm::CodeGroup):
-            // switch to its own translations. Leaving did a shootdown, so this thread will not run
-            // the group's translations again
+            // The address space has left its shared-translation group (crate::mm::CodeGroup) or
+            // demoted off Direct Arena: switch to its new translations.
             if now.2 != seen.2 {
                 sync.in_guest.store(false, Ordering::Release);
                 in_guest = false;
                 if dbt.take().is_some() && !task.native_exec.get() {
-                    let space = space_of(&shared.lock());
+                    let (space, new_seen) = {
+                        let k = shared.lock();
+                        let space = space_of(&k);
+                        let new_seen = load(&generations);
+                        (space, new_seen)
+                    };
+                    seen.2 = new_seen.2;
+                    seen.3 = new_seen.3;
                     dbt = attach(space);
+                } else {
+                    seen.2 = now.2;
                 }
-                seen.2 = now.2;
+                continue;
+            }
+            // The Direct Arena window grew or relocated in place: reload `(ARENA_BASE, ARENA_MASK)`
+            // without detaching `Dbt` or discarding `CodeSpace` / jump cache / return stack.
+            if now.3 != seen.3 {
+                sync.in_guest.store(false, Ordering::Release);
+                in_guest = false;
+                let (window, new_space, new_arena) = {
+                    let _k = shared.lock();
+                    let state = task.state.borrow();
+                    let mm = state.mm.borrow();
+                    (
+                        mm.direct_arena_window(),
+                        generations.space.load(Ordering::Relaxed),
+                        generations.arena.load(Ordering::Relaxed),
+                    )
+                };
+                if new_space != seen.2 {
+                    continue;
+                }
+                if let Some((d, space)) = &mut dbt
+                    && space.space.uses_arena()
+                    && let Some((base, size)) = window
+                {
+                    // SAFETY: `ArenaLease` keeps `[base - 64 KiB, base + size + 64 KiB)` reserved
+                    // until the next quiesced relocation or demotion.
+                    let ok = unsafe { d.set_arena(base, size) };
+                    debug_assert!(
+                        ok,
+                        "set_arena failed for valid lease ({base:#x}, {size:#x})"
+                    );
+                }
+                seen.3 = new_arena;
                 continue;
             }
             if now.0 != seen.0 {
@@ -1055,15 +1123,22 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             }
             Flow::Exec => {
                 arena_step_once = false;
-                seen = load(&generations);
                 // The address space changed, so switch to its translations. Release the old ones
                 // first: nobody uses the old address space any more, its translations go back to
                 // the pool, and the new address space most likely gets them. The next exec is
                 // most likely the same program (busybox in a shell script), and the kept
                 // translations are checked and reused
                 if dbt.take().is_some() && !task.native_exec.get() {
-                    let space = space_of(&shared.lock());
+                    let (space, new_seen) = {
+                        let k = shared.lock();
+                        let space = space_of(&k);
+                        let new_seen = load(&generations);
+                        (space, new_seen)
+                    };
+                    seen = new_seen;
                     dbt = attach(space);
+                } else {
+                    seen = load(&generations);
                 }
             }
             Flow::Exit => break,

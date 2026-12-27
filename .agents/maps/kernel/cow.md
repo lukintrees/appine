@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-04 (full source-verified refresh; 14 adversarial claims checked: 11 confirmed, 3 partial patched, 0 refuted, 0 external_unverifiable)
 >
-> Maintained: 2026-12-25 (targeted verification only since the full mapping; latest change: Direct Arena `fork` 47-bit `mmap_top` restore/RO mirror, `memfd_touched_pages` in `lend`/`copy_pinned_anon`, and `repossess`/`cow_break`)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: `Mm::fork` preserves `compact_layout` and `mmap_top` from Direct Arena parents)
 
 ## Responsibilities
 
@@ -43,7 +43,7 @@ Outside: VMA syscalls, fault dispatch, `finish_write_probe`, `copy_private_file`
 ### fork
 
 - After `Mm::quiesce`, `Mm::fork` checks commit unless `OVERCOMMIT_MEMORY == 1`: `commit_too_big(ram_and_swap())` skips `!accounted || dontfork`, merges adjacent runs with `same_vma(last, v)` (including offsets, `has_anon_vma`, `anon`), and returns `ENOMEM` if any exceeds RAM+swap (`limit == 0` disables; mode 2 is not emulated).
-- Child shares `loans`, `files`, `private_files`, starts on soft-MMU (`direct_arena_eligible = false`, `direct_arena = None`), and copies `brk_start`, `brk`, `vdso`/`vdso_svc`, `code`/`data`/`args`/`env`, `membarrier` (until `execve`), `mdwe` via `inherited_mdwe()` (cleared when `PR_MDWE_NO_INHERIT` is set), `memory_merge`, `auxv`, `exe`/`exe_open`, `dbt_regs`, `memops`, `fills`, `start_stack`, `stack_low`; `child.mmap_top` copies `self.mmap_top` unless `self.direct_arena_eligible`, in which case it restores the 47-bit window `(STACK_TOP - MIN_GAP) & !(PAGE_SIZE - 1)` so the child can map above 32 GiB and use 47-bit canonical library slots.
+- Child shares `loans`, `files`, `private_files`, starts on soft-MMU (`direct_arena_eligible = false`, `direct_arena = None`, `direct_arenas = None`), and copies `brk_start`, `brk`, `vdso`/`vdso_svc`, `code`/`data`/`args`/`env`, `membarrier` (until `execve`), `mdwe` via `inherited_mdwe()` (cleared when `PR_MDWE_NO_INHERIT` is set), `memory_merge`, `auxv`, `exe`/`exe_open`, `dbt_regs`, `memops`, `compact_layout`, `mmap_top`, `fills`, `start_stack`, `stack_low` (preserving compact `< 4 GiB` `mmap_top` and `compact_layout` so allocators like Scudo avoid a `128 TiB` VA discontinuity and grow bottom-up from `MIN_ARENA_SIZE` when needed).
 - Private writable `mmap`/`mprotect` sets sticky `accounted` unless `MAP_NORESERVE` (or `MAP_DROPPABLE`, which sets `noreserve`, `wipeonfork`, `dontdump`, unlocked). Dropping write permission keeps `accounted`; forced kernel writes do not set it; splits, moves, extensions, `MREMAP_DONTUNMAP` remnants, and `fork` preserve it.
 - Pre-pass 1 records `spare_below(s)` for each `growsdown` anonymous VMA (free bytes in `v.region` below `v.host` above any lower VMA in the same region; 0 if reserved).
 - Pre-pass 2 carves (`carve`) non-`dontfork`, non-`growsdown`, non-reserved, non-heap anonymous VMAs `<= FORK_PIECE_MAX` (1 MiB) from one `spare::anonymous` (`MAP_NORESERVE`) region at host-page alignment. Heap is the anonymous VMA at `page_up(brk_start)` with `len <= HEAP_RESERVE` (256 MiB).

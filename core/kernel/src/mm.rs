@@ -54,9 +54,10 @@ use appine_engine::{MapError, Mmu, PAGE_SIZE, VA_BITS, prot};
 
 use crate::cell::RefCell;
 use crate::direct_arena::{
-    self, ARENA_SIZE, ArenaBacking, ArenaLease, ArenaMirrorOutcome, ArenaOwners,
-    CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT, ET_DYN_BASE_DIRECT, MAX_GAP_DIRECT,
-    MemfdAlloc, MemfdSlabLease, RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
+    self, ArenaBacking, ArenaLease, ArenaMirrorOutcome, ArenaOwners, CANONICAL_LIB_END_DIRECT,
+    CANONICAL_LIB_START_DIRECT, ET_DYN_BASE_DIRECT, GUARD_BYTES, MAX_GAP_DIRECT, MIN_ARENA_SIZE,
+    MIN_GAP_DIRECT, MemfdAlloc, MemfdSlabLease, RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT,
+    WRITABLE_FILE_MEMFD_MAX,
 };
 use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
@@ -1702,6 +1703,9 @@ pub struct Mm {
     exec_changes: ExecChanges,
     /// Incremented when the Tier 1 translations are replaced ([`Generations::space`]).
     space_generation: Arc<AtomicU64>,
+    /// Incremented when the Direct Arena window grows or relocates without replacing translations
+    /// ([`Generations::arena`]): threads reload `(ARENA_BASE, ARENA_MASK)` via `Dbt::set_arena`.
+    arena_generation: Arc<AtomicU64>,
     /// Commands registered with membarrier(2) (`MEMBARRIER_CMD_REGISTER_*`).
     pub membarrier: i32,
     /// `mlockall(MCL_FUTURE)`: future mappings are locked too.
@@ -1776,10 +1780,16 @@ pub struct Mm {
     /// A mapping read on demand ([`Fill`]) has been made here (or in the parent before fork).
     fills: bool,
     unmapped_fills: Vec<(Rc<Fill>, u64, u64)>,
-    /// Whether this address space uses the `32 GiB` Direct Arena VA layout and `memfd` backing.
+    /// Whether this address space uses the compact `4 GiB` Direct Arena VA layout (preserved
+    /// across demotion and `fork` so allocators like Scudo never see a `128 TiB` VA discontinuity).
+    compact_layout: bool,
+    /// Whether this address space is eligible for Direct Arena mirroring and `memfd` backing.
     direct_arena_eligible: bool,
-    /// Active `32 GiB` hardware-sandboxed Direct Arena slot lease (if currently attached).
+    /// Active buddy-allocated hardware-sandboxed Direct Arena lease (if currently attached).
     direct_arena: Option<ArenaLease>,
+    /// Kernel's shared Direct Arena owner registry, retained while attached so live arena growth
+    /// can evict cold owners and update its record.
+    direct_arenas: Option<Rc<RefCell<ArenaOwners>>>,
     /// Host helper PID when this address space runs under the Native Execution Backend.
     native_pid: Option<i32>,
     /// Lightweight guest metadata & pinned GPU/audio mappings for native processes (keyed by start VA).
@@ -1854,6 +1864,7 @@ impl Mm {
             group_leaves: 0,
             exec_changes: ExecChanges::default(),
             space_generation: Arc::new(AtomicU64::new(0)),
+            arena_generation: Arc::new(AtomicU64::new(0)),
             membarrier: 0,
             lock_future: false,
             lock_onfault: false,
@@ -1884,8 +1895,10 @@ impl Mm {
             private_files: Default::default(),
             fills: false,
             unmapped_fills: Vec::new(),
+            compact_layout: false,
             direct_arena_eligible: false,
             direct_arena: None,
+            direct_arenas: None,
             native_pid: None,
             native_maps: BTreeMap::new(),
             native_unmap_tombstones: std::collections::VecDeque::new(),
@@ -2275,22 +2288,24 @@ impl Mm {
     /// is unlimited Linux switches to bottom-up allocation (the legacy layout); here allocation
     /// stays top-down with a gap of [`MAX_GAP`].
     pub fn set_layout(&mut self, stack_limit: u64) {
-        let max_gap = if self.direct_arena_eligible {
-            MAX_GAP_DIRECT
+        let (min_gap, max_gap) = if self.direct_arena_eligible {
+            (MIN_GAP_DIRECT, MAX_GAP_DIRECT)
         } else {
-            MAX_GAP
+            (MIN_GAP, MAX_GAP)
         };
         let gap = stack_limit
             .saturating_add(STACK_GUARD_GAP)
-            .clamp(MIN_GAP, max_gap);
+            .clamp(min_gap, max_gap);
         self.mmap_top = (self.stack_top() - gap) & !(PAGE_SIZE - 1);
     }
 
-    /// Enables the `32 GiB` Direct Arena virtual-address layout and `memfd` region backing for
-    /// this newly created address space (called during `execve` / `spawn_process`).
+    /// Enables the `4 GiB` initial Direct Arena virtual-address layout (with elastic growth up to
+    /// `max_arena_size()`) and `memfd` region backing for this newly created address space (called
+    /// during `execve` / `spawn_process`).
     pub(crate) fn enable_direct_arena_layout(&mut self) {
         self.direct_arena_eligible = true;
-        self.mmap_top = (STACK_TOP_DIRECT - MIN_GAP) & !(PAGE_SIZE - 1);
+        self.compact_layout = true;
+        self.mmap_top = (STACK_TOP_DIRECT - MIN_GAP_DIRECT) & !(PAGE_SIZE - 1);
     }
 
     #[inline]
@@ -2639,34 +2654,36 @@ impl Mm {
             code: self.code_generation.clone(),
             log: self.code_log.clone(),
             space: self.space_generation.clone(),
+            arena: self.arena_generation.clone(),
         }
     }
 
-    /// This address space's Tier 1 translations, created if missing; None when the host does not
-    /// support Tier 1. Shared with other address spaces of the same program that map consistently
+    /// This address space's Tier 1/2 translations, created if missing; None when the host does not
+    /// support DBT. Shared with other address spaces of the same program that map consistently
     /// ([`CodeGroup`]); otherwise the translations the same program (by executable inode) left in
     /// the pool are preferred, and they are checked block by block before their first run.
     pub(crate) fn code_space_with_arenas(
         &mut self,
         groups: &CodeGroups,
         disk_cache: Option<&Arc<DbtDiskCache>>,
-        mut arenas: Option<&mut ArenaOwners>,
+        arenas: Option<&Rc<RefCell<ArenaOwners>>>,
     ) -> Option<Arc<CodeSpace>> {
         if self.code_space.is_none() {
             self.disk_cache = disk_cache.cloned();
             if self.direct_arena_eligible && self.direct_arena.is_none() {
-                let fits_arena = self
+                let highest_end = self
                     .vmas
                     .last_key_value()
-                    .is_none_or(|(&s, v)| s.saturating_add(v.len) <= ARENA_SIZE);
-                if fits_arena {
-                    let lease = match arenas.as_deref_mut() {
-                        Some(owners) => owners.acquire_or_evict(self.id),
-                        None => ArenaLease::try_acquire(),
+                    .map_or(0, |(&s, v)| s.saturating_add(v.len));
+                if let Some(target_size) = direct_arena::arena_size_for_end(highest_end) {
+                    let lease = match arenas {
+                        Some(owners) => owners.borrow_mut().acquire_or_evict(self.id, target_size),
+                        None => ArenaLease::try_acquire(target_size),
                     };
                     if let Some(lease) = lease {
-                        if let Some(owners) = arenas.as_deref_mut() {
-                            owners.record(lease.slot_idx(), self.id, self.me.clone());
+                        if let Some(owners) = arenas {
+                            owners.borrow_mut().record(self.id, self.me.clone());
+                            self.direct_arenas = Some(Rc::clone(owners));
                         }
                         self.direct_arena = Some(lease);
                         self.arena_mirror_all_vmas();
@@ -2675,21 +2692,13 @@ impl Mm {
                     self.demote_direct_arena();
                 }
             }
-            if let Some(arena) = &self.direct_arena {
-                let arena_base = arena.base();
-                if let Some(owners) = arenas.as_deref_mut() {
-                    owners.touch(self.id);
+            if self.direct_arena.is_some() {
+                if let Some(owners) = arenas {
+                    owners.borrow_mut().touch(self.id);
                 }
-                // SAFETY: `ArenaPool` permanently reserves `[arena_base - 64 KiB, arena_base +
-                // 32 GiB + 64 KiB)` with 64 KiB `PROT_NONE` guard bands on both ends, and
-                // `demote_direct_arena()` quiesces all guest threads before releasing the lease.
-                if let Some(space) = unsafe {
-                    appine_engine::DbtSpace::new_with_arena(
-                        self.exe.unwrap_or(0),
-                        self.dbt_regs,
-                        arena_base,
-                    )
-                } {
+                if let Some(space) =
+                    appine_engine::DbtSpace::new(self.exe.unwrap_or(0), self.dbt_regs.with_arena())
+                {
                     space.trust(&self.code_sources());
                     self.code_space = Some(Arc::new(CodeSpace {
                         space,
@@ -2701,10 +2710,10 @@ impl Mm {
                     self.sync_ro_sources();
                     return self.code_space.clone();
                 }
-                // `DbtSpace::new_with_arena` failed: release the 32 GiB slot and remove our
-                // `ArenaOwners` entry before falling back to soft-MMU so the slot is not leaked.
+                // `DbtSpace::new` failed: release the buddy lease and remove our `ArenaOwners`
+                // entry before falling back to soft-MMU so the block is not leaked.
                 if let Some(owners) = arenas {
-                    owners.remove(self.id);
+                    owners.borrow_mut().remove(self.id);
                 }
                 self.demote_direct_arena();
             }
@@ -2759,16 +2768,27 @@ impl Mm {
         self.direct_arena.as_ref().map_or(0, |a| a.base())
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn direct_arena_size(&self) -> u64 {
+        self.direct_arena.as_ref().map_or(0, |a| a.size())
+    }
+
+    #[inline]
+    pub(crate) fn direct_arena_window(&self) -> Option<(u64, u64)> {
+        self.direct_arena.as_ref().map(|a| (a.base(), a.size()))
+    }
+
     #[inline]
     pub(crate) fn any_user_in_guest(&self) -> bool {
         self.users.iter().any(|u| u.in_guest.load(Ordering::SeqCst))
     }
 
     /// Cleanly demotes this address space off its Direct Arena back to soft-MMU (quiescing any
-    /// running threads before resetting the arena slot to `PROT_NONE`). Keeps `mmap_top` anchored
-    /// below `32 GiB` so allocators with address-span metadata (e.g. Scudo's `PageMap`) never
-    /// suffer a `128 TiB` VA discontinuity; mappings that do not fit below `mmap_top` grow
-    /// contiguously upward from `32 GiB` via [`Mm::find_free`].
+    /// running threads before resetting the buddy block to `PROT_NONE`). Keeps `compact_layout`
+    /// and `mmap_top` anchored below `4 GiB` so allocators with address-span metadata (e.g.
+    /// Scudo's `PageMap`) never suffer a `128 TiB` VA discontinuity; mappings that do not fit
+    /// below `mmap_top` grow contiguously upward from `4 GiB` via [`Mm::find_free`].
     pub(crate) fn demote_direct_arena(&mut self) {
         if self.direct_arena.is_some() {
             self.space_generation.fetch_add(1, Ordering::SeqCst);
@@ -2777,19 +2797,72 @@ impl Mm {
             self.code_space = None;
             self.dirty = true;
         }
+        if let Some(owners) = self.direct_arenas.take()
+            && let Ok(mut o) = owners.try_borrow_mut()
+        {
+            o.remove(self.id);
+        }
         if self.direct_arena_eligible {
             self.direct_arena_eligible = false;
         }
     }
 
-    /// Demotes off the Direct Arena when `end` exceeds [`ARENA_SIZE`]. Returns `true` if demoted.
-    fn demote_if_above_arena(&mut self, end: u64) -> bool {
-        if end > ARENA_SIZE && (self.direct_arena.is_some() || self.direct_arena_eligible) {
-            self.demote_direct_arena();
-            true
-        } else {
-            false
+    /// Ensures the Direct Arena covers guest VAs up to `end` (with its `GUARD_BYTES` high guard).
+    ///
+    /// - If the active lease already covers `end`, returns [`ArenaCover::Covered`] immediately.
+    /// - If `end` exceeds the current lease's usable end (`size - GUARD_BYTES`) but fits within
+    ///   `max_arena_size() - GUARD_BYTES`, acquires a larger power-of-two buddy block, quiesces
+    ///   sibling threads, swaps the lease, mirrors all present VMAs into the new block, drops the
+    ///   old block back to the buddy pool, and bumps `arena_generation` **without dropping
+    ///   `self.code_space` or invalidating any JIT code**.
+    /// - Otherwise (overflow past `max_arena_size() - GUARD_BYTES` or pool exhaustion), demotes
+    ///   cleanly to soft-MMU and returns [`ArenaCover::NotArena`].
+    fn ensure_arena_covers(&mut self, end: u64) -> ArenaCover {
+        if let Some(arena) = &self.direct_arena {
+            if end <= arena.usable_end() {
+                return ArenaCover::Covered;
+            }
+            let Some(target_size) = direct_arena::arena_size_for_end(end) else {
+                self.demote_direct_arena();
+                return ArenaCover::NotArena;
+            };
+            let new_lease = match self.direct_arenas.clone() {
+                Some(owners) => owners.borrow_mut().acquire_or_evict(self.id, target_size),
+                None => ArenaLease::try_acquire(target_size),
+            };
+            let Some(new_lease) = new_lease else {
+                self.demote_direct_arena();
+                return ArenaCover::NotArena;
+            };
+            let (new_base, new_size) = (new_lease.base(), new_lease.size());
+            // Publish `arena_generation` BEFORE `quiesce_except` so any thread entering guest
+            // mode either observes the bump and reloads `(ARENA_BASE, ARENA_MASK)` or is kicked
+            // out by `quiesce_except` before `old_lease` is dropped.
+            self.arena_generation.fetch_add(1, Ordering::SeqCst);
+            self.quiesce_except(None);
+            let old_lease = self.direct_arena.replace(new_lease);
+            if let Some(owners) = &self.direct_arenas
+                && let Ok(mut o) = owners.try_borrow_mut()
+            {
+                o.record(self.id, self.me.clone());
+            }
+            self.arena_mirror_all_vmas();
+            drop(old_lease);
+            self.dirty = true;
+            crate::debug::log(format_args!(
+                "direct_arena: grew mm={} to {} GiB at {new_base:#x} (end={end:#x})",
+                self.id,
+                new_size >> 30
+            ));
+            return ArenaCover::Grew;
         }
+        if self.direct_arena_eligible {
+            if direct_arena::arena_size_for_end(end).is_some() {
+                return ArenaCover::Covered;
+            }
+            self.demote_direct_arena();
+        }
+        ArenaCover::NotArena
     }
 
     /// Fast path for `munmap`: parks a single exclusively owned small slab-backed private
@@ -2988,8 +3061,8 @@ impl Mm {
             return false;
         };
         let end = s + v.contents_len().min(v.len);
-        let lo = lo.max(s);
-        let hi = hi.min(end).min(ARENA_SIZE);
+        let lo = lo.max(s).max(GUARD_BYTES);
+        let hi = hi.min(end).min(arena.usable_end());
         if lo >= hi {
             return false;
         }
@@ -3034,8 +3107,8 @@ impl Mm {
             return false;
         };
         let end = s + v.contents_len().min(v.len);
-        let lo = lo.max(s);
-        let hi = hi.min(end).min(ARENA_SIZE);
+        let lo = lo.max(s).max(GUARD_BYTES);
+        let hi = hi.min(end).min(arena.usable_end());
         if lo >= hi {
             return false;
         }
@@ -3114,7 +3187,11 @@ impl Mm {
             return;
         }
         for (&s, v) in &self.vmas {
-            let p = v.prefill_prot();
+            let p = if v.pages.is_some() {
+                mmu_prot(v.prot)
+            } else {
+                v.prefill_prot()
+            };
             let end = s + v.contents_len().min(v.len);
             if p != 0 && s < end {
                 self.arena_mirror_present_range(s, v, s, end, p);
@@ -3128,11 +3205,11 @@ impl Mm {
         need: u32,
         current: Option<&Arc<TaskSync>>,
     ) -> ArenaMirrorOutcome {
-        if self.direct_arena.is_none() {
+        let Some(usable_end) = self.direct_arena.as_ref().map(|a| a.usable_end()) else {
             return ArenaMirrorOutcome::NotArena;
-        }
+        };
         let page = addr & !(PAGE_SIZE - 1);
-        if page >= ARENA_SIZE {
+        if page < GUARD_BYTES || page >= usable_end {
             return ArenaMirrorOutcome::Unmirrorable;
         }
         if self
@@ -3249,8 +3326,8 @@ impl Mm {
         } else {
             LEAF_SPAN
         };
-        let lo = (page & !(span - 1)).max(s);
-        let hi = ((page | (span - 1)) + 1).min(end).min(ARENA_SIZE);
+        let lo = (page & !(span - 1)).max(s).max(GUARD_BYTES);
+        let hi = ((page | (span - 1)) + 1).min(end).min(arena.usable_end());
         if self.arena_mirror_present_range(s, v, lo, hi, effective)
             && arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
         {
@@ -6422,7 +6499,7 @@ impl Mm {
         if is_ro || self.overlaps_group_ro(end, grow) {
             self.ro_changed = true;
         }
-        if !self.demote_if_above_arena(start.saturating_add(len)) {
+        if self.ensure_arena_covers(start.saturating_add(len)) == ArenaCover::Covered {
             self.arena_evict_retained(end, grow);
             if self.direct_arena.is_some() && added != 0 && added <= EAGER_MAX {
                 let v = &self.vmas[&start];
@@ -6737,7 +6814,7 @@ impl Mm {
             return Err(map_err(e));
         }
         self.arena_unmirror(old, len);
-        self.demote_if_above_arena(dst.saturating_add(len));
+        self.ensure_arena_covers(dst.saturating_add(len));
         let mut moved = Vec::with_capacity(starts.len());
         for s in starts {
             let mut v = self.take_vma(s);
@@ -6982,7 +7059,7 @@ impl Mm {
         let v = self.vmas.get_mut(&s).unwrap();
         v.len += grow;
         v.file_len += grow;
-        if !self.demote_if_above_arena(end.saturating_add(grow)) {
+        if self.ensure_arena_covers(end.saturating_add(grow)) == ArenaCover::Covered {
             self.arena_evict_retained(end, grow);
             if self.direct_arena.is_some() && grow <= EAGER_MAX && prefill_p != 0 {
                 let v = &self.vmas[&s];
@@ -8994,9 +9071,11 @@ impl Mm {
         child.dbt_regs = self.dbt_regs;
         child.memops = self.memops.clone();
         // Forked children start on soft-MMU (`direct_arena_eligible == false`), but preserve the
-        // parent's `mmap_top` so allocators with address-span metadata (e.g. Scudo's `PageMap`)
-        // inherited from a 32 GiB Direct Arena layout do not jump to `128 TiB` on the next `mmap`.
-        // Mappings that do not fit below `mmap_top` grow contiguously upward from `32 GiB`.
+        // parent's `compact_layout` and `mmap_top` so allocators with address-span metadata (e.g.
+        // Scudo's `PageMap`) inherited from a compact Direct Arena layout do not jump to `128 TiB`
+        // on the next `mmap`. Mappings that do not fit below `mmap_top` grow contiguously upward
+        // from `MIN_ARENA_SIZE` (`4 GiB`).
+        child.compact_layout = self.compact_layout;
         child.mmap_top = self.mmap_top;
         child.fills = self.fills;
         child.start_stack = self.start_stack;
@@ -10264,7 +10343,7 @@ impl Mm {
     /// library lands at the same VA across different programs, `dlopen` orders, and `RLIMIT_STACK`
     /// settings (falling back to [`Mm::find_free`] when `mmap_top` or occupancy blocks the window).
     pub(crate) fn find_canonical_free(&self, key: u64, len: u64) -> Option<u64> {
-        let (win_start, win_end) = if self.direct_arena_eligible || self.mmap_top <= ARENA_SIZE {
+        let (win_start, win_end) = if self.compact_layout {
             (CANONICAL_LIB_START_DIRECT, CANONICAL_LIB_END_DIRECT)
         } else {
             (CANONICAL_LIB_START, CANONICAL_LIB_END)
@@ -10321,11 +10400,12 @@ impl Mm {
         if let Some(addr) = search_below(self.mmap_top, floor, PAGE_SIZE) {
             return Some(addr);
         }
-        // If a 32 GiB-layout process (eligible, demoted, or forked from Direct Arena) requests a
-        // mapping that does not fit below `mmap_top`, grow contiguously bottom-up from `ARENA_SIZE`
-        // (`32 GiB`) up to `DEFAULT_MMAP_TOP` rather than jumping top-down from `128 TiB`, avoiding
-        // both spurious ENOMEM and a 128 TiB VA discontinuity for span-indexed allocators (Scudo).
-        if self.mmap_top < DEFAULT_MMAP_TOP {
+        // If a compact-layout process (eligible, demoted, or forked from Direct Arena) requests a
+        // mapping that does not fit below `mmap_top`, grow contiguously bottom-up from
+        // `MIN_ARENA_SIZE` (`4 GiB`) up to `DEFAULT_MMAP_TOP` rather than jumping top-down from
+        // `128 TiB`, avoiding both spurious ENOMEM and a 128 TiB VA discontinuity for span-indexed
+        // allocators (Scudo).
+        if self.compact_layout {
             let search_above = |min_floor: u64, limit_top: u64, align: u64| -> Option<u64> {
                 let mut effective_top = limit_top;
                 if let Some((&s, v)) = self.vmas.range(limit_top..).next()
@@ -10359,7 +10439,7 @@ impl Mm {
                 let end = cur.checked_add(len)?;
                 (end <= effective_top).then_some(cur)
             };
-            let ext_floor = ARENA_SIZE;
+            let ext_floor = MIN_ARENA_SIZE;
             let ext_top = DEFAULT_MMAP_TOP;
             if len >= LEAF_SPAN
                 && let Some(addr) = search_above(ext_floor, ext_top, LEAF_SPAN)
@@ -10821,7 +10901,7 @@ impl Mm {
             && !v.probe_writes.get()
             && v.prot & prot::WRITE != 0;
         self.put_vma(start, v);
-        if !self.demote_if_above_arena(v_end) && self.direct_arena.is_some() {
+        if self.ensure_arena_covers(v_end) == ArenaCover::Covered && self.direct_arena.is_some() {
             let mirrored = if eager != 0 && !skip_eager_ro_anon {
                 let v = &self.vmas[&start];
                 self.arena_mirror_vma_range(start, v, start, start + eager, prefill_p)
@@ -10883,7 +10963,7 @@ impl Mm {
         let prefill_p = v.prefill_prot();
         let eager = v.arena_eager_len(prefill_p);
         self.put_vma(start, v);
-        if !self.demote_if_above_arena(end) {
+        if self.ensure_arena_covers(end) == ArenaCover::Covered {
             self.arena_evict_retained(start, end - start);
             if self.direct_arena.is_some() && eager != 0 {
                 let v = &self.vmas[&start];
@@ -11240,6 +11320,17 @@ impl CodeLog {
     }
 }
 
+/// Result of [`Mm::ensure_arena_covers`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArenaCover {
+    /// Address space is not using Direct Arena (or was just demoted).
+    NotArena,
+    /// Existing arena lease (or pre-attach eligibility) already covers the requested end.
+    Covered,
+    /// Live arena grew/relocated to a larger buddy block and re-mirrored all present VMAs.
+    Grew,
+}
+
 /// Generations users check before re-entering guest code ([`Mm::sync`]).
 pub struct Generations {
     /// TLB shootdown generation.
@@ -11251,6 +11342,9 @@ pub struct Generations {
     /// The Tier 1 translations were replaced (the address space left its shared group,
     /// [`CodeGroup`]): users switch to the new ones before re-entering guest code.
     pub space: Arc<AtomicU64>,
+    /// The Direct Arena window grew or relocated without replacing translations: users reload
+    /// `(ARENA_BASE, ARENA_MASK)` via `Dbt::set_arena` before re-entering guest code.
+    pub arena: Arc<AtomicU64>,
 }
 
 /// An address space's Tier 1 translations, shared by the threads of that address space
@@ -14610,9 +14704,18 @@ impl Mm {
         self.code_space_with_arenas(groups, disk_cache, None)
     }
 
-    pub(crate) fn attach_direct_arena_for_test(&mut self, lease: ArenaLease) {
+    pub(crate) fn attach_direct_arena_for_test(
+        &mut self,
+        lease: ArenaLease,
+        owners: Option<Rc<RefCell<ArenaOwners>>>,
+    ) {
+        self.direct_arenas = owners;
         self.direct_arena = Some(lease);
         self.arena_mirror_all_vmas();
+    }
+
+    pub(crate) fn code_space_ptr_for_test(&self) -> Option<usize> {
+        self.code_space.as_ref().map(|cs| Arc::as_ptr(cs) as usize)
     }
 
     pub(crate) fn arena_is_mirrored_for_test(&self, gva: u64, len: u64) -> bool {

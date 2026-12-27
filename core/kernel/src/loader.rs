@@ -802,8 +802,8 @@ pub fn load(
 }
 
 /// Loads ELF file `file` into `mm` and builds the initial stack by Linux's conventions, enabling
-/// the 32 GiB Direct Arena layout when `direct_arena` is true and the program fits inside the
-/// arena.
+/// the `4 GiB` Direct Arena layout (with elastic expansion) when `direct_arena` is true and the
+/// program fits inside the initial arena.
 ///
 /// When the program has `PT_INTERP`, `read_interp` reads the interpreter file by guest path.
 #[cfg(test)]
@@ -1115,8 +1115,8 @@ pub(crate) fn build_native_stack(
     })
 }
 
-/// Whether `prepared`'s main executable and optional interpreter can fit below the 32 GiB Direct
-/// Arena stack floor (`STACK_TOP_DIRECT - STACK_SIZE`).
+/// Whether `prepared`'s main executable and optional interpreter can fit below the initial `4 GiB`
+/// Direct Arena stack floor (`STACK_TOP_DIRECT - STACK_SIZE`).
 fn fits_direct_arena(prepared: &Prepared<'_>) -> bool {
     let direct_limit = crate::direct_arena::STACK_TOP_DIRECT - STACK_SIZE;
     let exe = &prepared.exe;
@@ -2812,8 +2812,8 @@ pub(crate) mod tests {
         assert!(img.sp > STACK_TOP_DIRECT);
 
         // 3. ET_DYN with low base (0x400000 <= ET_DYN_BASE_DIRECT) whose shifted end exceeds
-        //    STACK_TOP_DIRECT - STACK_SIZE (2 GiB + 31 GiB > 32 GiB - 8 MiB) falls back cleanly.
-        let huge_span = exe(&two_segment_elf(ET_DYN, &code, 31 << 30));
+        //    STACK_TOP_DIRECT - STACK_SIZE (256 MiB + 4 GiB > 4 GiB - 64 KiB - 8 MiB) falls back.
+        let huge_span = exe(&two_segment_elf(ET_DYN, &code, 4 << 30));
         let prep_huge = prepare(&huge_span, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
         assert!(!fits_direct_arena(&prep_huge));
         let mut mm = Mm::new();
