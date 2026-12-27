@@ -1,0 +1,323 @@
+# Tier 2 Direct Arena Dynamic Upgrade Plan
+
+## 1. Context and Problem Statement
+
+Tier 2 (`Tier::DirectArena`) accelerates AArch64-to-AArch64 DBT execution on 4 KiB-page ARM64 hosts by mirroring a guest process's file- and `memfd`-backed VMAs 1:1 into a reserved host VA window `[H_BASE, H_BASE + ARENA_SIZE)` so translated loads and stores bypass the software TLB.
+
+After commit `b3dfd8dd` fixed three correctness and livelock bugs blocking Firefox Wayland startup, device verification on Android (`SM-S9110`, 39-bit / 512 GiB host VA) showed that Firefox launches cleanly in ~5 s—but **all five resident Firefox processes end up running on Tier 1 (soft-MMU)** by the time the first frame renders.
+
+### 1.1 Empirical Observations (`SM-S9110`)
+
+- **Process fan-out during Firefox cold start**: From launch to first Wayland frame (`~3.5 s`), Firefox spawns ~9 processes:
+  - **2 `execve`d Firefox processes**: Main process (`pid 135`) and ForkServer.
+  - **>= 3 `fork()`-only Firefox children** spawned by ForkServer without `execve`: RDD Process (`pid 349`), Socket Process, and Web Content / Privileged About (growing to 6–8+ resident processes as tabs and preallocated content processes start).
+  - **4 short-lived `execve`d helpers**: `gfxtest` (GPU probe) and 3 `bwrap` invocations (2 of which `execve` into `glycin-image-rs` and `glycin-svg`).
+  - Logcat reports `Tier 1: demoted 1 conflicting range(s) in code group of inode 3161 (5 members, 110 ranges remain)`—`CodeGroup` is Tier 1 soft-MMU only, confirming every Firefox process fell back to Tier 1.
+- **Host VA headroom**: Inspecting `/proc/<pid>/maps` on the same 39-bit Android host shows host mappings concentrated below `~3.7 GiB` (`0x00_ebad_7000`) and above `~398 GiB` (`0x63_7c93_a000`), leaving **~394 GiB of contiguous free host VA** in between.
+
+### 1.2 Structural Bottlenecks in the Current Design
+
+1. **Coarse fixed slots (`4 x 32 GiB`)**: `MAX_SLOTS = 4` (`core/kernel/src/direct_arena.rs`) is forced by baking `H_BASE` into single-cycle `ORR Xd, Xn, #imm` instructions (`core/engine/src/c/dbt_translate.c`), which require 32 GiB-aligned contiguous bit-run logical immediates separated by `64 KiB` guard bands. Most processes use < 2 GiB of VA, leaving > 90% of each 32 GiB slot empty while capping concurrency at 4 processes across the entire guest OS.
+2. **Indiscriminate eager allocation + FIFO permanent eviction**:
+   - Every `execve` immediately claims a slot on first instruction in `Mm::code_space_with_arenas` (`core/kernel/src/mm.rs`), so 5 ms helpers (`bwrap`, `glycin-*`, `awk`, `sh`) compete directly with Firefox.
+   - `ArenaOwners::touch` is called only inside `if self.code_space.is_none()` immediately after `record`, so `OWNER_SEQ` never updates after creation—making eviction **FIFO by birth time** rather than LRU. Firefox's main process always has the lowest `seq`.
+   - Victim selection (`!mm.any_user_in_guest()`) treats any foreground process momentarily blocked in `epoll_wait`/`futex`/`poll` (or waiting on `bwrap`) as an evictable sleeping daemon.
+   - Eviction invokes `Mm::demote_direct_arena()`, which **permanently** clears `direct_arena_eligible = false`. Even milliseconds later when `bwrap` exits and all 4 slots sit empty, Firefox stays on Tier 1 forever.
+   - Similarly, if `acquire_or_evict` returns `None` while all 4 slots are actively `in_guest`, `code_space_with_arenas` caches a Tier 1 `CodeSpace` while leaving `direct_arena_eligible = true`—never retrying Tier 2 while still paying `memfd` allocation overhead on every `mmap`.
+3. **Hardcoded `H_BASE` prevents code sharing and disk caching**:
+   - Because each slot's `H_BASE` is baked into translated code (`ORR #imm`, `M_LITERAL`, `dbt_loop.c`, `dbt_routines.c`), Tier 2 skips `CodeGroup`, `templates`, and `DbtDiskCache` completely (`core/kernel/src/mm.rs`, `core/engine/src/c/dbt_disk.c`).
+   - Even if 5 Firefox processes held Tier 2 slots simultaneously, they would duplicate 5x translation CPU time and 5x W^X code-cache memory for `libxul.so`, and lose warm-start `.dbt` prewarming.
+   - Moving a process to another slot requires discarding its entire `DbtSpace`.
+4. **`Mm::fork()` unconditionally excludes child processes**:
+   - `Mm::new()` sets `direct_arena_eligible = false` and `Mm::fork()` never enables it.
+   - Every ForkServer-spawned process (Web Content, RDD, Socket—where the heaviest JS, layout, Canvas, Wasm, and media CPU work lives) is born permanently on Tier 1.
+
+---
+
+## 2. Target Architecture
+
+The upgrade decouples **translated code**, **host VA window placement/size**, and **process lifecycle** along four axes:
+
+### 2.1 Dual-Register Position-Independent Direct Arena Codegen
+
+Instead of baking `H_BASE` and a fixed 35-bit shift into JIT code, Tier 2 uses two dedicated stolen callee-saved registers—**`ARENA_BASE`** and **`ARENA_MASK`**—scoped strictly to Tier 2 register profiles so Tier 1 pays zero register-pressure cost:
+
+| Profile | Existing Stolen Regs (`CTX, T0, T1, T2, SP` + `X18`) | Added Tier 2 Regs (`ARENA_BASE`, `ARENA_MASK`) |
+| --- | --- | --- |
+| `Default` (Tier 1) | `X28, X16, X17, X27, X26` (+ `X18`) | None |
+| `DefaultArena` (Tier 2) | `X28, X16, X17, X27, X26` (+ `X18`) | `X25`, `X24` |
+| `Go` (Tier 1) | `X25, X21, X22, X23, X24` (+ `X18`) | None |
+| `GoArena` (Tier 2) | `X25, X21, X22, X23, X24` (+ `X18`) | `X20`, `X19` |
+
+Notes on register choice and instruction sequence:
+- Measurements documented in `core/engine/src/c/dbt_internal.h` show `X19–X25` combined account for `< 1.5%` of instructions in C/C++ compilers (register allocators assign from low numbers up); `X24`/`X25` are the coldest callee-saved GPRs in AAPCS64.
+- `emit_operands_slow` in `core/engine/src/c/dbt_translate.c` already handles > 3 distinct stolen operands cleanly (`if (nmap == 3) return false;` -> Tier 0 fallback).
+- Guest loads/stores must **not** modify `NZCV`. Using `ARENA_MASK = arena_size - 1` (for any power-of-two `arena_size` in `{4 GiB, 8 GiB, 16 GiB, 32 GiB, 64 GiB}`):
+
+```asm
+bic  T1, Rn, ARENA_MASK   ; non-zero iff Rn >= arena_size, kernel VA, or TBI0-tagged; preserves NZCV
+cbnz T1, R_INTERP         ; bail to Tier 0; preserves NZCV
+add  T2, Rn, ARENA_BASE   ; arbitrary alignment (no ORR logical-immediate constraint); preserves NZCV
+ldr  Rt, [T2, #imm]
+```
+
+This matches the current `lsr + cbnz + orr` in instruction count (3 instructions), latency, and NZCV preservation while delivering three properties:
+1. `ARENA_BASE` requires no ARM64 logical-immediate contiguous bit-run alignment.
+2. `arena_size` can grow dynamically (`4 GiB -> 8 GiB -> 16 GiB -> 32 GiB`) with **zero JIT invalidation**.
+3. Processes with different `ARENA_BASE` and `ARENA_MASK` values execute **bit-identical machine code**, enabling full cross-process `CodeGroup` and `.dbt` disk-cache sharing.
+
+### 2.2 Dynamic Host VA Buddy Pool (4 GiB Baseline, Adaptive Superblocks, Shared-Boundary Guards)
+
+Replace the fixed 4-slot `ArenaPool` with a lazy, multi-superblock power-of-two **buddy allocator** sized safely for mainstream 39-bit Android devices as well as 48-bit hosts:
+
+- **Adaptive lazy superblock budget (zero extra VA risk vs. today)**:
+  - Rather than grabbing `256 GiB` up front (which could squeeze host mappings on 39-bit Android devices where OEM GPU drivers, Scudo, or ASLR already consume `180–220 GiB`), reserve power-of-two superblocks **lazily on demand** (`32 GiB` or `64 GiB` chunks, falling back to `16 GiB` superblocks on heavily fragmented 39-bit devices, each flanked by outer `64 KiB` `PROT_NONE` guards).
+  - **39-bit host soft cap**: **`128 GiB`** default (identical total VA footprint to the existing `4 x 32 GiB` pool already proven on Android, while unlocking up to **32 concurrent `4 GiB` arenas**, or e.g. `1 x 32 GiB + 2 x 16 GiB + 2 x 8 GiB + 12 x 4 GiB = 17` mixed concurrent arenas). Optionally extend up to `160–192 GiB` only when probing confirms `>= 128–160 GiB` of host VA headroom remains free.
+  - **48-bit host soft cap**: **`256 GiB+`** (ample headroom inside 256 TiB).
+  - **Graceful degradation & reclamation**: Even if a fragmented 39-bit device can only reserve `64 GiB`, the buddy pool still serves **16 concurrent `4 GiB` arenas**. Completely idle superblocks beyond the primary superblock can be `munmap`ped back to the host during `trim_memory`.
+- **Exact power-of-two coalescing with zero wasted guard gaps**:
+  - Every arena block `[base, base + L)` enforces a mirrorable interior `[64 KiB, L - 64 KiB)` (`GUARD_BYTES = 64 KiB`).
+  - `[0, 64 KiB)` is never mirrored (already unmapped for standard Linux processes; any `CAP_SYS_RAWIO` mapping below `64 KiB` cleanly stays unmirrored and single-steps via Tier 0).
+  - `[L - 64 KiB, L)` is never mirrored (`STACK_TOP_DIRECT` is capped at `L - 64 KiB` and `mirror_fd` rejects `end > L - 64 KiB`).
+  - Because `ARENA_INLINE_IMM_MAX = 32 KiB < 64 KiB`, an out-of-bounds positive offset from adjacent block A (`base_A + L_A - 1 + 32 KiB < base_B + 64 KiB`) lands inside block B's unmirrored `[0, 64 KiB)` `PROT_NONE` band, and a negative offset from block B (`base_B - 32 KiB >= base_A + L_A - 64 KiB`) lands inside block A's unmirrored `[L_A - 64 KiB, L_A)` `PROT_NONE` band.
+  - Because `guard.c` checks `si_addr` against the **faulting thread's own** `[arena_base - 64 KiB, arena_base + arena_size + 64 KiB)`, guard-band faults always attribute cleanly to the faulting thread (`APPINE_ARENA_RECOVER_STEP_TIER0`) with zero cross-process leakage.
+
+### 2.3 Compact 4 GiB Initial Guest Layout and Elastic Relocation
+
+To let every process start in a `4 GiB` arena and grow seamlessly without changing guest pointers or breaking span-indexed allocators like Scudo:
+
+- **Initial guest VA layout** (for all Direct Arena eligible processes):
+  - `MIN_ARENA_SIZE = 4 GiB` (`0x1_0000_0000`), `MAX_ARENA_SIZE = 32 GiB` (or `64 GiB` if a superblock supports it).
+  - `ET_DYN_BASE_DIRECT = 256 MiB` (`0x1000_0000`), leaving `768 MiB` for the main executable and `brk` growth before the canonical `.so` window.
+  - Canonical Build-ID `.so` window: `[1 GiB, 3.5 GiB)` (`2.5 GiB` wide, `1,280` 2 MiB slots—fits Firefox's `libscudo.so` 512 MiB `.bss` + `libxul.so` ~200 MiB + system libraries ~300–400 MiB, while guaranteeing identical `.so` VAs across all processes for `CodeGroup` and `.dbt` sharing).
+  - `STACK_TOP_DIRECT = 4 GiB - 64 KiB` (`0x0_ffff_0000`), `MIN_GAP_DIRECT = 256 MiB`, `MAX_GAP_DIRECT = 384 MiB` (ensuring `mmap_top >= 3.625 GiB - 64 KiB > 3.5 GiB` even under `RLIMIT_STACK == unlimited`, so every canonical `.so` slot always fits below `mmap_top`).
+- **Bottom-up growth and elastic relocation**:
+  - When a process exhausts space below `mmap_top` (`< 4 GiB`), `Mm::find_free` grows contiguously bottom-up from `4 GiB` (already implemented in `b3dfd8dd` for `ARENA_SIZE`).
+  - Whenever an allocation, `mremap`, or `brk` pushes `end > current_arena_size - 64 KiB` (and `end <= MAX_ARENA_SIZE - 64 KiB`), instead of demoting to Tier 1, `Mm::grow_direct_arena(end)` runs:
+    1. Round up target `new_size` to the next power of two (`8 GiB`, `16 GiB`, `32 GiB`, ...).
+    2. Acquire a `new_size` block from the buddy pool (evicting cold owners if needed).
+    3. `quiesce_except(current)` on sibling threads.
+    4. Mirror active VMAs into the new block (`arena_mirror_all_vmas()`—zero data copy, same backing fds/memfds; ~1–3 ms once for a large Firefox process).
+    5. Swap `self.direct_arena` (dropping the old block back into the buddy pool) and bump a lightweight **`arena_generation`** (without dropping `self.code_space` or invalidating any JIT code!).
+    6. Threads reload `(arena_base, arena_size)` on guest re-entry and resume immediately.
+  - Only if `end > MAX_ARENA_SIZE - 64 KiB` or no larger buddy block can be obtained does the process demote to Tier 1.
+
+### 2.4 Demand-Driven Admission, Reversible Eviction, and Lazy `fork()` Promotion
+
+- **Cold start / short-lived processes**: Do not allow newborn/short-lived processes (`bwrap`, `awk`, `sh`) to evict active long-lived processes. When the buddy pool has ample free blocks, `execve`d processes may acquire a `4 GiB` arena immediately (or after a short warmup threshold); when the pool is under contention, admission is gated on recent CPU/execution activity, and eviction selects by **true LRU / activity timestamp** rather than creation-time FIFO.
+- **Reversible eviction & long-idle reclaim**: Split `Mm::evict_direct_arena()` (pool pressure or idle reclaim) from `Mm::demote_direct_arena()` (permanent incompatibility: VA > `MAX_ARENA_SIZE` or host `mmap`/`mprotect` failure). Eviction releases the host VA window and clears `direct_arena`, switching the process temporarily to Tier 1 while keeping `direct_arena_eligible = true` (and leaving shared `CodeGroup` translations intact!) so it automatically re-acquires an arena on demand when it becomes active again. Short millisecond-scale sleeps (`epoll_wait`/`futex`/VSync/IPC) keep their arena to avoid `mmap` thrashing, whereas processes continuously idle beyond a long-sleep threshold (e.g., `30–60 s` with zero guest execution) or all sleeping owners during Android `trim_memory` are proactively reclaimed to coalesce buddy blocks, unmap idle secondary superblocks, and release host VMAs (`vm.max_map_count`).
+- **Lazy `fork()` promotion**:
+  - `Mm::fork()` stays fast (`carve` + CoW lending, zero eager `memfd` conversion or arena allocation), but inherits `arena_promotable = true` whenever the parent had a Direct Arena-compatible layout (`mmap_top <= MAX_ARENA_SIZE` and all VMAs `<= MAX_ARENA_SIZE - 64 KiB`).
+  - Short-lived `fork + exec` children (`sh`, `openrc`, `make`) execute briefly on Tier 1 and `execve` away at zero cost.
+  - Long-lived `fork()` children (Firefox Web Content, RDD, Socket, prefork workers) promote to Tier 2 once they cross a lightweight activity threshold (e.g., translated blocks / run-loop iterations / elapsed CPU time), acquiring a `4 GiB` buddy block (or the smallest power-of-two block covering their current highest VMA), joining the parent's Tier 2 `CodeGroup` immediately, and lazily promoting any legacy non-`memfd` private anonymous VMAs (and CoW breaks) to pooled `memfd` on first fault via `ensure_arena_mirrored_for`.
+
+---
+
+## 3. Phased Implementation Plan
+
+Each phase is self-contained, preserves passing tests across macOS and Linux/Android arm64, and can be landed and benchmarked independently.
+
+---
+
+### Phase 1: Engine Dual-Register Dynamic Direct Arena
+
+**Modules touched**: `engine`, `engine/dbt`, `engine/dbt-opt`
+
+**Goal**: Make all Direct Arena generated code independent of `H_BASE` and `arena_size` via `ARENA_BASE` + `ARENA_MASK`, and decouple per-thread `(arena_base, arena_size)` from shared `DbtSpace` so multiple address spaces can share one `DbtSpace` and relocate arenas without invalidating code.
+
+#### Concrete Changes
+
+1. **Register profiles (`core/engine/include/appine/engine.h`, `core/engine/src/c/dbt.c`, `core/engine/src/c/dbt_internal.h`, `core/engine/src/lib.rs`)**:
+   - Extend `enum appine_dbt_regs` / `DbtRegs` with `APPINE_DBT_REGS_DEFAULT_ARENA` (`ARENA_BASE = X25`, `ARENA_MASK = X24`) and `APPINE_DBT_REGS_GO_ARENA` (`ARENA_BASE = X20`, `ARENA_MASK = X19`).
+   - Add `uint8_t arena_base_reg, arena_mask_reg` (0xFF when unused) to `struct regs`, included in `stolen_mask` only for the `*Arena` profiles.
+   - Replace `appine_dbt_new_arena(key, regs, arena_base)` with `appine_dbt_new(key, regs)` where `regs` determines Tier 1 vs Tier 2 (`regs_uses_arena(r)`), or keep a thin compatibility wrapper until Phase 2 lands.
+
+2. **Per-thread arena binding & `enter` ABI (`dbt_routines.c`, `dbt.c`, `guard.c`, `internal.h`)**:
+   - Store `uint64_t arena_base; uint64_t arena_size;` on `struct appine_dbt_thread` (updated via `appine_dbt_set_arena(t, base, size)` / `Dbt::set_arena(base, size)` without detaching).
+   - Split `struct appine_arena_guard_ctx` (`internal.h`) into:
+     - Space-shared immutable/atomic metadata on `d->arena_ctx`: `cache_start`, `cache_end`, `faults`, `fault_count`, `fast_fixups`, `fast_fixup_count`, `memop_ranges`, `stolen_mask`, `sp_host_reg`, `nmemop_ranges`, `guard_bytes`.
+     - Per-invocation / per-thread `(arena_base, arena_size)` passed to `appine_guard_run_arena(...)` and cached in `struct guard` alongside `g->arena` / `g->arena_cpu`.
+   - Pass `(cpu, code, arena_base, arena_size - 1)` in `x0..x3` into `d->enter`; `enter` moves `x2 -> ARENA_BASE`, `x3 -> ARENA_MASK` (no `struct appine_cpu` pre-`tlb` offset pressure!).
+   - In `guard.c::try_recover_arena_sigsegv`, validate `si_addr` against the thread's `[g->arena_base - guard_bytes, g->arena_base + g->arena_size + guard_bytes)` and unshift `ARENA_FAULT_FAST_LOOP` registers using `g->arena_base`.
+
+3. **Codegen updates**:
+   - `dbt_translate.c`:
+     - Replace `lsr T1, addr, #35; cbnz T1, R_INTERP; orr T2, addr, #imm` in `emit_arena_addr` with `bic T1, addr, ARENA_MASK; cbnz T1, R_INTERP; add T2, addr, ARENA_BASE`.
+     - Update `M_LITERAL` lowering in `emit_memop_direct_arena`: for `addr <= APPINE_DIRECT_ARENA_MIN_SIZE - bytes` (`4 GiB`), emit `emit_mov_const(x, T2, addr); add T2, T2, ARENA_BASE` (unchecked); for larger literals, route through `emit_arena_addr`.
+   - `dbt_routines.c`: Update Direct Arena memop routines (`emit_memop_da_*`) to validate both endpoints with `bic ..., ARENA_MASK; cbnz` and translate with `add ..., ARENA_BASE`.
+   - `dbt_loop.c`: Replace immediate `da_base` shifts and 35-bit bounds checks in Direct Arena fast loops with `ARENA_BASE` (`add`/`sub` in prologue/epilogue) and `bic ..., ARENA_MASK`.
+   - `dbt_trace.c`: Update `emit_trace_hoist_preheader_direct_arena` to validate hoisted bases (`base + lo`, `base + hi`, `da_extra_ok`) via `bic ..., ARENA_MASK; cbnz` and compute host bases via `add ..., ARENA_BASE`.
+
+4. **Verification**:
+   - All existing `dbt`, `dbt_loop`, `dbt_trace`, and `lockstep` tests pass on Linux arm64.
+   - New engine unit tests in `core/engine/tests/dbt.rs`:
+     - Two `Dbt` threads attached to the **same** `DbtSpace` (`DefaultArena`), simultaneously executing against two distinct `(arena_base, arena_size)` windows (`4 GiB` and `16 GiB`), verifying fault recovery, fast loops, traces, memops, and isolation.
+     - Live relocation test: call `Dbt::set_arena(base2, size2)` mid-execution and verify subsequent accesses hit the new window with **0 block retranslations** and exact fault recovery.
+   - Micro-benchmark comparing `DefaultArena` (2-reg `bic + add`) vs current immediate `ORR` on CPU/memory benchmarks to confirm negligible register-pressure impact.
+
+---
+
+### Phase 2: Dynamic Host VA Buddy Pool, 4 GiB Layout, and Elastic Relocation
+
+**Modules touched**: `kernel/mm`, `kernel/mmu`, `kernel/exec`, `kernel/process`
+
+**Goal**: Replace the fixed `4 x 32 GiB` pool with a lazy multi-superblock buddy pool (`4 GiB` minimum block, `128 GiB` default soft cap on 39-bit hosts / `256 GiB` on 48-bit hosts), anchor initial guest layout below `4 GiB - 64 KiB`, and implement live arena expansion/relocation (`4 GiB -> 8 GiB -> 16 GiB -> 32 GiB`) without demoting to Tier 1.
+
+#### Concrete Changes
+
+1. **Buddy `ArenaPool` (`core/kernel/src/direct_arena.rs`)**:
+   - Define `MIN_ARENA_SIZE = 4 GiB`, `MAX_ARENA_SIZE = 32 GiB` (or `64 GiB` when a `64 GiB` superblock is available), `GUARD_BYTES = 64 KiB`, `POOL_SOFT_CAP_39BIT = 128 GiB`, and `POOL_SOFT_CAP_48BIT = 256 GiB`.
+   - Acquire power-of-two superblocks (`32 GiB` / `64 GiB`, with `16 GiB` best-effort fallback on fragmented 39-bit devices, each flanked by outer `±64 KiB` `PROT_NONE` guards) **lazily on demand** via `MAP_FIXED_NOREPLACE` / unhinted probing while enforcing a host VA headroom floor (leaving `>= 128 GiB` free on 39-bit hosts).
+   - Support releasing completely idle secondary superblocks back to the host in `trim_memory` (keeping poisoned blocks leaked so freed VA is never recycled unsafely).
+   - Manage free blocks per order (`order 0 = 4 GiB`, `order 1 = 8 GiB`, `order 2 = 16 GiB`, `order 3 = 32 GiB`, `order 4 = 64 GiB`) with buddy split on `try_acquire(size)` and buddy coalesce on `release(base, size)`.
+   - `ArenaLease` carries `(base, size)` instead of `slot_idx`; `mirror_fd`, `protect`, `unmirror`, `retain_slab`, and `unmirror_all` enforce `gva >= GUARD_BYTES` and `end <= self.size - GUARD_BYTES` (shared-boundary guard invariant). If `unmirror_all` fails on `Drop`, leak only that block (never return it to the buddy free list).
+
+2. **4 GiB guest layout (`core/kernel/src/direct_arena.rs`, `core/kernel/src/loader.rs`, `core/kernel/src/mm.rs`)**:
+   - Update constants:
+     - `STACK_TOP_DIRECT = MIN_ARENA_SIZE - GUARD_BYTES` (`4 GiB - 64 KiB`)
+     - `ET_DYN_BASE_DIRECT = 256 MiB`
+     - `MIN_GAP_DIRECT = 256 MiB`, `MAX_GAP_DIRECT = 384 MiB` (clamping `set_layout` gap between `MIN_GAP_DIRECT` and `MAX_GAP_DIRECT` when `direct_arena_eligible`, instead of the 47-bit `1 GiB` `MIN_GAP`)
+     - `CANONICAL_LIB_START_DIRECT = 1 GiB`, `CANONICAL_LIB_END_DIRECT = 3.5 GiB`
+   - `loader::fits_direct_arena` checks executable + interpreter against `STACK_TOP_DIRECT - STACK_SIZE` (or allows starting directly in an `8 / 16 / 32 GiB` block if an `ET_EXEC` binary sits between `4 GiB` and `32 GiB`).
+   - `Mm::find_free` bottom-up fallback starts at `MIN_ARENA_SIZE` (`4 GiB`) whenever `mmap_top < DEFAULT_MMAP_TOP`.
+
+3. **Elastic arena growth / relocation (`core/kernel/src/mm.rs`, `core/kernel/src/task.rs`)**:
+   - Add `arena_generation: Arc<AtomicU64>` (exposed in `Generations`) for lightweight per-thread `(arena_base, arena_size)` reloads without dropping `Dbt` or `CodeSpace`.
+   - Replace `demote_if_above_arena(end)` with `ensure_arena_covers(end, arenas)`:
+     - Fast path: `end <= arena.usable_end()` (`size - 64 KiB`) -> no-op.
+     - Growth path (`end <= MAX_ARENA_SIZE - GUARD_BYTES`):
+       1. Compute `target_size = (end + GUARD_BYTES).next_power_of_two().max(MIN_ARENA_SIZE)`.
+       2. Acquire a `target_size` `ArenaLease` from `ArenaPool` (evicting cold owners if needed—see Phase 3).
+       3. `quiesce_except(None)` (holding BKL) so no thread executes with the old `ARENA_BASE`.
+       4. Swap `self.direct_arena = Some(new_lease)`, call `self.arena_mirror_all_vmas()`, drop the old lease (calling `unmirror_all()` and returning it to the buddy pool).
+       5. Bump `arena_generation` (`SeqCst`) and `dirty = true`—**keeping `self.code_space` intact!**
+     - Overflow path (`end > MAX_ARENA_SIZE - GUARD_BYTES` or allocation failure): fall back to `demote_direct_arena()`.
+   - In `task::run`, when `arena_generation` changes (`now.arena != seen.arena`) and `dbt` is attached to an arena space, call `d.set_arena(base, size)` under a brief BKL read without detaching `Dbt` or losing `t->rs` / `dbt_jump_cache`.
+
+4. **Verification**:
+   - Kernel unit tests in `core/kernel/src/direct_arena.rs`:
+     - Buddy split/coalesce across `4G / 8G / 16G / 32G` orders, poisoned-block leak isolation, outer and shared-boundary `64 KiB` guard-band checks (`gva < 64 KiB` stays unmirrored; `end > L - 64 KiB` triggers growth or stays unmirrored).
+     - Live `4 GiB -> 8 GiB -> 16 GiB -> 32 GiB` expansion triggered by `mmap` / `mremap` / `brk`, verifying `code_space` pointer identity is preserved and resident data remains coherent across threads.
+   - Smoke test on `SM-S9110` confirming lazy superblocks acquire cleanly up to the `128 GiB` 39-bit soft cap while preserving `>= 250 GiB` of host VA headroom, and verifying idle extra superblocks reclaim on `trim_memory`.
+
+---
+
+### Phase 3: Cross-Process Tier 2 `CodeGroup` Sharing & Demand-Driven Reversible Scheduling
+
+**Modules touched**: `kernel/mmu`, `kernel/mm`, `kernel/process`
+
+**Goal**: Eliminate redundant per-process JIT translation in Tier 2 by re-enabling `CodeGroup`, `sync_memops`, and shared `.rodata`/`GNU_RELRO`, and replace FIFO permanent eviction with true activity-based, reversible arena scheduling.
+
+#### Concrete Changes
+
+1. **Tier 2 `CodeGroup` integration (`core/kernel/src/mm.rs`)**:
+   - Remove the early-return ungrouped path for `self.direct_arena.is_some()` in `Mm::code_space_with_arenas`.
+   - Select `regs = self.effective_dbt_regs()` (`DefaultArena` / `GoArena` when `self.direct_arena.is_some()`, else `Default` / `Go`).
+   - Partition `CodeGroup` lookup/founding by `(exe_inode, regs)` so Tier 1 (`Default`) and Tier 2 (`DefaultArena`) groups never collide on the same executable inode.
+   - Run the unified `join_group` / `found_group` / `sync_memops` / `sync_ro_sources` (`deferred_relro_spans` + `private_only`) lifecycle for Tier 2 spaces too.
+   - On `Dbt::attach` / `attach_private`, immediately bind `d.set_arena(arena.base(), arena.size())`.
+
+2. **True activity tracking and reversible eviction (`core/kernel/src/direct_arena.rs`, `core/kernel/src/mm.rs`, `core/kernel/src/task.rs`)**:
+   - Track a lock-free `last_active: AtomicU64` (updated cheaply on guest-exit / BKL transitions or coarse monotonic counter, plus active guest thread count) per `Mm` instead of frozen creation-time `OWNER_SEQ`.
+   - Add **admission gating** when pool occupancy is high (e.g., `< 25%` free VA or requesting `>= 16 GiB`):
+     - Newborn processes (`execve`d `< N` ms ago or `< K` translated blocks) start on Tier 1 when free buddy blocks are scarce instead of evicting hot foreground processes (`bwrap` can never evict Firefox).
+     - When free `4 GiB` blocks are plentiful (e.g., up to 32 blocks within the `128 GiB` 39-bit budget), `execve`d processes can attach directly—or optionally defer arena acquisition until a tiny warmup threshold (e.g., `>= 64` translated blocks or first `mprotect`/non-trivial run) so 5 ms `sh`/`awk`/`rm`/`bwrap` never even pay `memfd` + `mirror` + `unmirror_all` churn.
+   - Split eviction from permanent demotion:
+     - `Mm::evict_direct_arena()`: bumps `space_generation`, quiesces threads, drops `direct_arena`, clears `code_space`, sets `dirty = true`, **preserves `direct_arena_eligible = true`** and keeps `mmap_top` compact. Because Tier 2 translations are position-independent and shared via `CodeGroup`, evicting a sleeping process throws away no shared JIT code.
+     - `Mm::demote_direct_arena()`: same, plus permanently sets `direct_arena_eligible = false` (used only when VA exceeds `MAX_ARENA_SIZE - GUARD_BYTES` or a host `mmap`/`mprotect` fails).
+   - Add **long-idle arena reclaim (`ArenaOwners::reclaim_idle`)**:
+     - On periodic timer checks (`machine::timers`, alongside `check_quiescent`), sweep owners with `!any_user_in_guest()` whose `last_active` exceeds an idle threshold (e.g., `30–60 s`) and call `evict_direct_arena()`, coalescing freed blocks back into larger buddy orders and lowering host VMA count.
+     - On `Machine::trim_memory`, proactively reclaim all sleeping (`!any_user_in_guest()`) arena owners and `munmap` any completely idle secondary superblocks back to the host.
+   - Fix the `lease == None` stuck-on-Tier-1 bug: if a promotable process is currently running on a Tier 1 `CodeSpace` and later becomes hot while free buddy capacity exists (checked cheaply on periodic tick or syscall slow-path), promote it by acquiring a lease, mirroring VMAs, clearing `code_space`, and bumping `space_generation` so threads switch onto the Tier 2 `CodeGroup`.
+
+3. **Verification**:
+   - Unit tests verifying two Tier 2 processes of the same binary share one `CodeGroup` (`Arc::ptr_eq(&space1, &space2)`), share `memops` and `GNU_RELRO`, and remain isolated from a Tier 1 process of the same binary.
+   - Stress test spawning a burst of 40 short-lived processes while a simulated foreground process sleeps intermittently in syscalls: verify the foreground process is never evicted by newborn children and, if explicitly evicted under pressure, cleanly re-promotes to Tier 2 once slots free up.
+   - Idle-reclaim test verifying that sleeping owners past the idle threshold (or on `trim_memory`) release their buddy blocks and coalesce back into larger orders, then seamlessly re-acquire a Tier 2 arena when woken without recompiling shared `CodeGroup` blocks.
+   - On-device verification (`SM-S9110`): confirm Firefox Main + ForkServer stay in Tier 2 across `bwrap`/`glycin` bursts and share a single Tier 2 `CodeGroup`.
+
+---
+
+### Phase 4: Lazy `fork()` Child Promotion into Tier 2
+
+**Modules touched**: `kernel/cow`, `kernel/mm`, `kernel/mmu`, `kernel/process`
+
+**Goal**: Bring Firefox's ForkServer children (Web Content, RDD, Socket) and other `fork()`-only workers into Tier 2 with **zero regression** on `sh`/`make` `fork + exec` latency.
+
+#### Concrete Changes
+
+1. **Zero-overhead `Mm::fork()` inheritance (`core/kernel/src/mm.rs`)**:
+   - Keep `Mm::fork()`'s existing fast `carve` + CoW lending path unchanged (no eager `memfd` allocation, no buddy allocation at fork time).
+   - Add `arena_promotable: bool` (or keep `direct_arena_eligible` with an `arena_deferred: bool` gate): inherited as `true` when the parent has a compact Direct Arena layout (`mmap_top <= MAX_ARENA_SIZE` and all VMAs end `<= MAX_ARENA_SIZE - GUARD_BYTES`).
+   - Forked children initially attach to Tier 1 (so `fork + exec` pays zero Tier 2 setup/teardown cost).
+
+2. **Promotion trigger (`core/kernel/src/task.rs`, `core/kernel/src/mm.rs`)**:
+   - When a non-`vfork` child with `arena_promotable && direct_arena.is_none()` crosses a lightweight activity threshold (e.g., `>= 256` guest exits / syscalls or `>= 20 ms` process CPU time, checked outside the hot path on timer tick or BKL syscall):
+     1. Acquire a buddy block covering its current highest VMA (`4 GiB` baseline).
+     2. Mirror already-eligible VMAs (`arena_mirror_all_vmas()`).
+     3. Enable `memfd` allocation for all future anonymous / `PrivateFile` `mmap`s and CoW breaks (`direct_arena_eligible = true`).
+     4. Clear Tier 1 `code_space` and bump `space_generation` so threads switch to the Tier 2 `CodeGroup` (immediately reusing the parent's translated `libxul.so` blocks!).
+
+3. **Lazy promotion of inherited non-`memfd` anonymous VMAs (`core/kernel/src/mm.rs`)**:
+   - In `Mm::ensure_arena_mirrored_for`, extend the on-demand promotion pattern (proven in `b3dfd8dd` for shrunk `PrivateFile` VMAs) to cover inherited non-`memfd` `Backing::Anonymous` VMAs (such as `carve`d data/stack/heap pieces from `Mm::fork()`):
+     - Eligibility: `v.backing == Backing::Anonymous && !v.region.is_memfd() && !v.reserved() && !v.foreign() && !v.droppable && !v.region.has_io_write_pins() && v.len <= ANON_PROMOTE_MEMFD_MAX` (e.g., `64 MiB`, and `!cow.borrowed_at(page)`).
+     - Promotion sequence: `quiesce_except(current)` if multi-threaded -> settle any CoW loans on that VMA -> allocate pooled/dedicated `memfd` via `alloc_memfd_region_pooled` -> copy only touched/non-zero pages (`copy_nonzero_pages`) -> replace `v.region`/`v.host`, update soft-MMU PTEs, mark `dirty = true` -> mirror into Direct Arena.
+   - In `Mm::cow_break`, when `self.direct_arena_eligible` is true and a borrowed page is materialized, allocate/target a `memfd`-backed host region (or trigger the lazy VMA promotion above) so post-CoW pages mirror immediately instead of trapping to Tier 0.
+   - Oversized non-`memfd` anonymous VMAs (`> 64 MiB`) remain safely unmirrored and single-step via Tier 0 (or can be split at `LEAF_SPAN` boundaries if needed in practice).
+
+4. **Verification**:
+   - Unit tests in `core/kernel/src/direct_arena.rs`:
+     - Parent in Tier 2 forks child -> child promotes to Tier 2 -> verify both parent (lent RO) and child (borrowed -> CoW break -> RW `memfd`) read/write coherently with zero SIGSEGV storms and shared Tier 2 `CodeGroup`.
+     - `madvise(MADV_DONTNEED)` and `munmap` on promoted forked anonymous VMAs.
+     - `fork + exec` micro-benchmark (`sh -c true` loop) confirming zero regression.
+   - On-device verification (`SM-S9110`): launch Firefox, open a web page, and verify via `/proc/<pid>/maps` + diagnostics that Main, Web Content, and RDD processes are all active in Tier 2 buddy arenas sharing one Tier 2 `CodeGroup`.
+
+---
+
+### Phase 5: Tier 2 Templates & Persistent `.dbt` Disk Cache
+
+**Modules touched**: `engine/dbt-cache`, `engine/dbt`, `kernel/dbt-cache`, `kernel/boot`
+
+**Goal**: Give Tier 2 the same cold-start speed as Tier 1 by enabling the in-memory template arena and persistent `"APPDBTC1"` `.dbt` disk cache for `DefaultArena`/`GoArena` profiles.
+
+#### Concrete Changes
+
+1. **Metadata serialization for Direct Arena recovery (`core/engine/src/c/dbt_cache.c`, `core/engine/src/c/dbt_disk.c`, `core/engine/src/c/dbt_internal.h`)**:
+   - Direct Arena blocks require `arena_faults` (and `arena_fast_fixups` for `fast_loop` blocks) to recover guest state in `guard.c`.
+   - Extend `struct template` and `"APPDBTC1"` disk records (bump `DISK_VERSION = 3u` or append an optional fault-table payload gated by a header flag) to store per-block compact fault metadata:
+     - Relative word offsets from block `code` start (`uint16_t rel_word_off`), `borrow_mask` / fast-fixup index, `flags`, and `guest_pc` delta from block `pc` (`uint16_t rel_pc_words`)—just 8 bytes per faulting instruction!
+     - Any referenced `appine_arena_fast_fixup` records for `fast_loop` blocks.
+   - Update `appine_dbt_cache_fingerprint` (`core/engine/src/c/dbt_disk.c`) to distinguish `DefaultArena` / `GoArena` from `Default` / `Go` (already mixes `regs`).
+
+2. **Template & prewarm path (`dbt_cache.c`, `dbt_disk.c`, `dbt.c`)**:
+   - Remove the `d->direct_arena_base != 0` early returns from `dbt_template_fetch`, `dbt_template_store`, `install_mapped_direct`, `appine_dbt_export_*`, and `appine_dbt_prewarm_*`.
+   - When installing a block from `templates` or `prewarm_mapped` into a Tier 2 `DbtSpace`, relocate its relative fault entries by `+ (code - d->cache)` and append them atomically via `dbt_append_arena_faults_locked` (checking `ARENA_FAULT_MAX` / `ARENA_FAST_FIXUP_MAX` in Phase 2 of background prewarm).
+
+3. **Kernel disk-cache enablement (`core/kernel/src/machine.rs`, `core/kernel/src/mm.rs`)**:
+   - In `Machine::start`, enable `Kernel::dbt_cache` for `options.tier.uses_dbt()` (`Tier::Dbt | Tier::DirectArena`, not just `Tier::Dbt`).
+   - `DiskKey` already includes `regs as u64` (`core/kernel/src/dbt_cache.rs`), so Tier 1 (`Default`) and Tier 2 (`DefaultArena`) `.dbt` images coexist cleanly in `<store_dir>/dbt-cache/` without conflict.
+
+4. **Verification**:
+   - `core/engine/tests/dbt/disk.rs` and `core/kernel/src/dbt_cache.rs::tests`:
+     - Export, validate, merge, import (`mapped_templates`), and prewarm Tier 2 blocks (including blocks with `M_PRE`/`M_POST`, `LDP` aliasing, and `fast_loop`s), then trigger real `SIGSEGV` faults on prewarmed blocks to verify exact `arena_faults` / `arena_fast_fixups` recovery.
+   - On-device benchmark (`SM-S9110`): measure cold vs warm Firefox launch time and Web Content startup time on Tier 2 vs Tier 1.
+
+---
+
+## 4. Key Risks, Invariants, and Open Questions
+
+1. **Register pressure from stealing 2 extra registers (`X24`/`X25` or `X19`/`X20`)**:
+   - *Mitigation*: Measure in Phase 1 before proceeding to Phase 2 (`llama.cpp`, `cc1`, Firefox Speedometer, `go build`). If Go benchmarks regress noticeably from losing `X19`/`X20`, `GoArena` can either fall back to 1 register or keep fixed `32 GiB` shift while `DefaultArena` uses 2 registers.
+2. **Host `vm.max_map_count` pressure**:
+   - Mirroring VMAs for 10–15 concurrent Tier 2 processes (e.g., Firefox with ~500–800 mirrored VMAs each) consumes ~5,000–12,000 host VMAs out of Android's typical `65,530` limit.
+   - *Mitigation*: Demand-driven admission keeps cold/short-lived processes out of arenas, long-idle reclaim (`30–60 s` timer sweep + `trim_memory`) actively sheds sleeping processes' mirrored VMAs, and `ArenaLease::unmirror_all()` collapses released blocks to 1 VMA. If `mirror_fd` ever hits `ENOMEM` (from `vm.max_map_count`), gracefully evict the coldest arena owner or demote that single process to Tier 1.
+3. **Shared-boundary `64 KiB` guard-band invariant**:
+   - *Hard invariant*: Every mirror path (`mirror_fd`, `retain_slab`, `arena_mirror_vma_range`) must reject `[0, 64 KiB)` and `[arena_size - 64 KiB, arena_size)`, and `ARENA_INLINE_IMM_MAX` (`32 KiB`) must stay strictly `< GUARD_BYTES` (`64 KiB`).
+4. **Canonical `.so` window width (`2.5 GiB`)**:
+   - Shrinking the canonical window from `12 GiB` (`[16 GiB, 28 GiB)`) to `2.5 GiB` (`[1 GiB, 3.5 GiB)`, `1,280` 2 MiB slots) fits Firefox (`libscudo.so` 512 MiB + `libxul.so` ~200 MiB + system libs ~300–400 MiB) with `CANONICAL_PROBE_LIMIT = 16`, but very large monolithic `.so` sets (e.g., debug Chromium or multi-GiB LLVM builds) have higher probe-collision rates and should be monitored (increasing `CANONICAL_PROBE_LIMIT` if needed).
+5. **Stack gap clamp (`MIN_GAP_DIRECT = 256 MiB`, `MAX_GAP_DIRECT = 384 MiB`)**:
+   - Replacing the 47-bit `1 GiB` `MIN_GAP` with `256–384 MiB` preserves full headroom for default `8 MiB` `RLIMIT_STACK` and keeps all canonical `.so` slots below `mmap_top` even under `RLIMIT_STACK == unlimited`, while bounding main-stack growth to `<= 384 MiB` in Direct Arena layout.
+6. **Memory footprint of lazy anonymous-to-`memfd` promotion on `fork()`**:
+   - Promoting a forked child's inherited anonymous VMA copies only touched non-zero pages (`copy_nonzero_pages`) and releases the old host slice on swap, avoiding permanent 2x RSS; cap single-VMA promotion at `64 MiB` (matching `WRITABLE_FILE_MEMFD_MAX`) so huge sparse reservations never stall on promotion.
+7. **Mixed Tier 1 / Tier 2 memory budget**:
+   - Under demand-driven promotion, a short-lived process runs on Tier 1 while long-lived processes run on Tier 2. Keeping `pool` (`POOL_SIZE = 16`, `POOL_KEEP_WORDS = 64 MiB`) shared across profiles prevents unbounded code-cache retention across tiers.
