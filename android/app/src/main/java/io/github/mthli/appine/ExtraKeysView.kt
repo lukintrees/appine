@@ -358,12 +358,32 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
         view.setOnTouchListener(Press(key, view).also { presses.add(it) })
     }
 
-    private fun label(text: String) = TextView(context).apply {
-        this.text = text
-        gravity = Gravity.CENTER
-        setTextColor(labelColor)
-        setTextSize(TypedValue.COMPLEX_UNIT_DIP, LABEL_DP)
-        isSingleLine = true
+    /**
+     * Single-character symbols and arrows are centred optically on the `"0"` digit midline so
+     * descenders (`|`, `[`, `]`, `{`, `}`, `;`), high punctuation (`*`, `^`), and fallback-font
+     * arrows align with neighbouring uppercase labels. Backtick (`` ` ``) keeps its natural
+     * baseline position so its top-aligned grave-accent shape stays recognisable without keycap
+     * borders; multi-character uppercase/digit labels already sit on the cap midline.
+     */
+    @SuppressLint("AppCompatCustomView") // The activity is a framework one, like the views it builds
+    private fun label(text: String): TextView {
+        val centerGlyph = text.length == 1 && text != "`"
+        val view = if (centerGlyph) {
+            object : TextView(context) {
+                override fun onDraw(canvas: Canvas) {
+                    drawCenteredGlyph(canvas, this)
+                }
+            }
+        } else {
+            TextView(context)
+        }
+        return view.apply {
+            this.text = text
+            gravity = Gravity.CENTER
+            setTextColor(labelColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, LABEL_DP)
+            isSingleLine = true
+        }
     }
 
     /** A key for the fixed column, laid out to fill a cell of it. */
@@ -648,6 +668,38 @@ internal class ExtraKeysView(context: Context, private val target: Target) : Fra
 
         /** [drawIndicator]'s bounds, reused: drawing must not allocate. Main thread only. */
         private val indicator = RectF()
+
+        /** [drawCenteredGlyph]'s scratch bounds, reused: drawing must not allocate. Main thread only. */
+        private val glyphBounds = Rect()
+        private val digitBounds = Rect()
+
+        /**
+         * Draws [label]'s text with its ink bounding box centred horizontally in the padded bounds
+         * and vertically on the `"0"` digit midline, so symbols with descenders or fallback-font
+         * metrics align optically with neighbouring uppercase/digit labels. Main thread only.
+         */
+        fun drawCenteredGlyph(canvas: Canvas, label: TextView) {
+            val s = label.text
+            if (s.isEmpty()) return
+            val paint = label.paint
+            paint.color = label.currentTextColor
+            paint.getTextBounds(s, 0, s.length, glyphBounds)
+            // Single-line centred TextViews scroll horizontally into a very wide internal layout,
+            // so View.draw translates the canvas by (-scrollX, -scrollY) before calling onDraw.
+            val x = label.scrollX + label.paddingLeft +
+                (label.width - label.paddingLeft - label.paddingRight) / 2f -
+                glyphBounds.exactCenterX()
+            val base = label.baseline
+            val y = label.scrollY + if (base >= 0) {
+                paint.getTextBounds("0", 0, 1, digitBounds)
+                base + digitBounds.exactCenterY() - glyphBounds.exactCenterY()
+            } else {
+                label.paddingTop +
+                    (label.height - label.paddingTop - label.paddingBottom) / 2f -
+                    glyphBounds.exactCenterY()
+            }
+            canvas.drawText(s, 0, s.length, x, y, paint)
+        }
 
         /**
          * Puts where the indicator under [label] lies in [container] ([drawIndicator]) into

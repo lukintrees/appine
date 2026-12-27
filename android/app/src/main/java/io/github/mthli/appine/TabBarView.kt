@@ -500,23 +500,8 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
      */
     @SuppressLint("AppCompatCustomView") // The activity is a framework one, like the views it builds
     private fun button(label: String, onClick: (View) -> Unit): TextView = object : TextView(context) {
-        private val glyphBounds = Rect()
-        private val digitBounds = Rect()
-
         override fun onDraw(canvas: Canvas) {
-            val s = text
-            if (s.isEmpty()) return
-            paint.color = currentTextColor
-            paint.getTextBounds(s, 0, s.length, glyphBounds)
-            val x = paddingLeft + (width - paddingLeft - paddingRight) / 2f - glyphBounds.exactCenterX()
-            val base = baseline
-            val y = if (base >= 0) {
-                paint.getTextBounds("0", 0, 1, digitBounds)
-                base + digitBounds.exactCenterY() - glyphBounds.exactCenterY()
-            } else {
-                paddingTop + (height - paddingTop - paddingBottom) / 2f - glyphBounds.exactCenterY()
-            }
-            canvas.drawText(s, 0, s.length, x, y, paint)
+            ExtraKeysView.drawCenteredGlyph(canvas, this)
         }
     }.apply {
         text = label

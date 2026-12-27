@@ -118,6 +118,9 @@ internal class DisplayExtraKeysView(
         )
 
         for (key in keys) {
+            // Optically centre single-character arrows on the "0" digit midline so fallback-font
+            // arrow metrics align with neighbouring uppercase labels.
+            val centerGlyph = key.label.length == 1
             val tv = object : AppCompatTextView(context) {
                 override fun performClick(): Boolean {
                     super.performClick()
@@ -127,6 +130,14 @@ internal class DisplayExtraKeysView(
                         key.send()
                     }
                     return true
+                }
+
+                override fun onDraw(canvas: Canvas) {
+                    if (centerGlyph) {
+                        ExtraKeysView.drawCenteredGlyph(canvas, this)
+                    } else {
+                        super.onDraw(canvas)
+                    }
                 }
             }.apply {
                 text = key.label

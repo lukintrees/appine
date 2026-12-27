@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/display.md` for the paired decision history.
 >
 > Verified: 2026-12-27 (full refresh: 12 claims independently verified across Kotlin/manifest/native VSync & ADPF parity and 26 Display* JVM unit tests — 7 confirmed, 5 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: optically centred single-character arrow keys in `DisplayExtraKeysView` via `ExtraKeysView.drawCenteredGlyph`)
 
 ## Responsibilities
 
@@ -74,7 +76,7 @@ Outside the module: native EGL/GLES rendering, scaling math, VSync/ADPF native t
 
 ### GUI extra-keys bar
 
-- `DisplayExtraKeysView` lays out 9 keys (`ESC`, `TAB`, `CTRL`, `ALT`, `SUPER`, `←`, `↓`, `↑`, `→`) in a 36 dp `HorizontalScrollView` (minimum 40 dp per cell, scrolling horizontally only when `row.width` exceeds available width).
+- `DisplayExtraKeysView` lays out 9 keys (`ESC`, `TAB`, `CTRL`, `ALT`, `SUPER`, `←`, `↓`, `↑`, `→`) in a 36 dp `HorizontalScrollView` (minimum 40 dp per cell, scrolling horizontally only when `row.width` exceeds available width); single-character arrow keys optically centre their glyphs on the `"0"` digit midline via `ExtraKeysView.drawCenteredGlyph` while multi-character uppercase labels use default `AppCompatTextView` drawing.
 - Modifiers (`CTRL`, `ALT`, `SUPER`) support three states: Off, One-shot (tap toggles, cleared by `modifiersUsed()`), and Locked (long-press toggles, survives `modifiersUsed()`, shows `R.string.modifier_locked` notice and draws a rounded pill bar via `ExtraKeysView.drawIndicator`).
 - Arrow keys repeat every 80 ms after the system long-press timeout; leaving the key's touch slop cancels the press.
 
@@ -99,7 +101,7 @@ Outside the module: native EGL/GLES rendering, scaling math, VSync/ADPF native t
 
 ### Outbound
 
-- `android/native` (`Native.display*`, `DisplayWindow`), `android/gpu` (`GpuService.venusPid` / `VenusPidRegistry`), `android/service` (`TerminalService`, `Settings`), `android/terminal` (`MainActivity`, `Ui.kt` helpers `dp`/`line`/`themeColor`/`touchFeedback`/`showPrivate`), `android/keys` (`ExtraKeysView.indicatorPaint` and `ExtraKeysView.drawIndicator`), `android/privacy` (`Privacy.locked`, `Privacy.addListener`/`removeListener`, `Privacy.protect`), `wayland` protocol contract (`DisplayKeys` evdev scancodes and XKB modifier bits aligned with `core/wayland/src/keymap.rs`, `MOD_SUPER = 1 shl 6`).
+- `android/native` (`Native.display*`, `DisplayWindow`), `android/gpu` (`GpuService.venusPid` / `VenusPidRegistry`), `android/service` (`TerminalService`, `Settings`), `android/terminal` (`MainActivity`, `Ui.kt` helpers `dp`/`line`/`themeColor`/`touchFeedback`/`showPrivate`), `android/keys` (`ExtraKeysView.indicatorPaint`, `ExtraKeysView.drawIndicator`, and `ExtraKeysView.drawCenteredGlyph`), `android/privacy` (`Privacy.locked`, `Privacy.addListener`/`removeListener`, `Privacy.protect`), `wayland` protocol contract (`DisplayKeys` evdev scancodes and XKB modifier bits aligned with `core/wayland/src/keymap.rs`, `MOD_SUPER = 1 shl 6`).
 
 ## Invariants and gotchas
 

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 11 claims independently verified — 11 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: switched display-switcher glyph to `W` and optically centred bar button glyphs on tab-number midline)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: delegated fixed bar button optical glyph centring to `ExtraKeysView.drawCenteredGlyph`)
 
 ## Responsibilities
 
@@ -67,7 +67,7 @@
 
 - `TabBarView.Target` and `TabListView.Target` -> `android/terminal`.
 - `android/vt`: `VtSession` (`id`, `title`, `isRunning`, `progress`, `status`, `describe`).
-- `android/keys`: `ExtraKeysView` (`FADE_DP`, `indicatorPaint`, `drawIndicator`, `indicatorBounds`).
+- `android/keys`: `ExtraKeysView` (`FADE_DP`, `indicatorPaint`, `drawIndicator`, `indicatorBounds`, `drawCenteredGlyph`).
 - `android/terminal`: `Ui.kt` (`dp`, `themeColor`, `terminalBackground`, `terminalControlColor`, `themeDrawable`, `touchFeedback`) and `R.string.*`.
 - AndroidX `RecyclerView` (`DefaultItemAnimator`, `DiffUtil`, `LinearLayoutManager`).
 
@@ -77,7 +77,7 @@
 - `render()` posts `revealCurrentTab()` directly rather than via `returnToCurrentTab`: layout of a shorter row triggers `onScrollChanged` without a touch, which resets the 3 s delayed callback.
 - `TabBarView` assumes sessions are only appended at the end and captures pre-draw bounds at the first `render()` before layout (double renders during current-tab close keep initial positions). `row.overlay` lets closed tabs finish shrinking/fading past the shortened row's bounds.
 - `TabNumber` draws digits manually and manages `BlurMaskFilter` in `ValueAnimator` listeners (clearing `paint.maskFilter` after `onDraw`, skipping blur below `0.5 px`) so `onDraw` never allocates and static digits never shift sub-pixel relative to `TextView` layout rounding.
-- `TabBarView` uses multiplication sign `×` (U+00D7) rather than `✕` (U+2715) so Roboto matches `+` weight/size; `@` and `■` toggle import/cancel, and `W` opens `DisplayActivity`. Fixed bar buttons draw their glyph centred by `paint.getTextBounds` on the `"0"` digit midline (reusing pre-allocated `Rect`s with no `onDraw` allocations) so descender glyphs like `@` and fallback symbols align optically with `TabNumber` digits.
+- `TabBarView` uses multiplication sign `×` (U+00D7) rather than `✕` (U+2715) so Roboto matches `+` weight/size; `@` and `■` toggle import/cancel, and `W` opens `DisplayActivity`. Fixed bar buttons delegate `onDraw` to `ExtraKeysView.drawCenteredGlyph` (centring ink bounds on the `"0"` digit midline using reused main-thread `Rect`s with no `onDraw` allocations) so descender glyphs like `@` and fallback symbols align optically with `TabNumber` digits.
 - Programmatic `TabListView` must assign `verticalScrollbarThumbDrawable = themeDrawable(android.R.attr.scrollbarThumbVertical)` explicitly; enabling the scrollbar alone leaves the thumb unset.
 - `TabListView.close()` clears `adapter`, `rows`, and `recycledViewPool` before reattaching `rows` so closed `VtSession` references cannot linger in pooled `Row` holders.
 
