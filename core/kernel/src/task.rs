@@ -1041,6 +1041,9 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             Some(FastOutcome::InGuest) => continue,
             Some(FastOutcome::LeftGuest) => {
                 in_guest = false;
+                if let Some(act) = &generations.arena_activity {
+                    act.note(crate::direct_arena::monotonic_ms());
+                }
                 continue;
             }
             Some(FastOutcome::Fallback) => {
@@ -1051,6 +1054,9 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 }
                 sync.in_guest.store(false, Ordering::Release);
                 in_guest = false;
+                if let Some(act) = &generations.arena_activity {
+                    act.note(crate::direct_arena::monotonic_ms());
+                }
             }
             None => {
                 sync.in_guest.store(false, Ordering::Release);
@@ -1098,6 +1104,13 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 crate::syscall::flush_at_exit(&mut cx);
             }
             fast.refresh(shared, cx.task, cx.t);
+            if tier.uses_direct_arena() && matches!(flow, Flow::Continue) {
+                let mut mm = cx.mm_mut();
+                if mm.needs_arena_promotion_check() {
+                    let arenas = Rc::clone(&cx.kr().direct_arenas);
+                    mm.maybe_promote_direct_arena(&arenas, Some(&cx.task.sync));
+                }
+            }
             let pending = if dbt.is_some() && matches!(flow, Flow::Continue) {
                 cx.mm_mut().take_disk_loads()
             } else {

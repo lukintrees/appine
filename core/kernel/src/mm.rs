@@ -54,10 +54,10 @@ use appine_engine::{MapError, Mmu, PAGE_SIZE, VA_BITS, prot};
 
 use crate::cell::RefCell;
 use crate::direct_arena::{
-    self, ArenaBacking, ArenaLease, ArenaMirrorOutcome, ArenaOwners, CANONICAL_LIB_END_DIRECT,
-    CANONICAL_LIB_START_DIRECT, ET_DYN_BASE_DIRECT, GUARD_BYTES, MAX_GAP_DIRECT, MIN_ARENA_SIZE,
-    MIN_GAP_DIRECT, MemfdAlloc, MemfdSlabLease, RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT,
-    WRITABLE_FILE_MEMFD_MAX,
+    self, AcquirePolicy, ArenaActivity, ArenaBacking, ArenaLease, ArenaMirrorOutcome, ArenaOwners,
+    CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT, ET_DYN_BASE_DIRECT, GUARD_BYTES,
+    MAX_GAP_DIRECT, MIN_ARENA_SIZE, MIN_GAP_DIRECT, MemfdAlloc, MemfdSlabLease,
+    RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
 };
 use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
@@ -1790,6 +1790,17 @@ pub struct Mm {
     /// Kernel's shared Direct Arena owner registry, retained while attached so live arena growth
     /// can evict cold owners and update its record.
     direct_arenas: Option<Rc<RefCell<ArenaOwners>>>,
+    /// Lock-free execution activity tracker shared with guest threads via [`Generations`] (present
+    /// for Direct Arena-eligible address spaces).
+    arena_activity: Option<Arc<ArenaActivity>>,
+    /// Monotonic creation timestamp (ms) recorded when Direct Arena layout is enabled.
+    arena_created_ms: u64,
+    /// Earliest monotonic timestamp (ms) for the next Tier 1 -> Tier 2 re-promotion retry after a
+    /// failed acquisition.
+    arena_next_promote_ms: u64,
+    /// Whether this address space has previously held a Direct Arena lease (reversibly evicted
+    /// owners count as warm immediately upon waking).
+    arena_ever_attached: bool,
     /// Host helper PID when this address space runs under the Native Execution Backend.
     native_pid: Option<i32>,
     /// Lightweight guest metadata & pinned GPU/audio mappings for native processes (keyed by start VA).
@@ -1899,6 +1910,10 @@ impl Mm {
             direct_arena_eligible: false,
             direct_arena: None,
             direct_arenas: None,
+            arena_activity: None,
+            arena_created_ms: 0,
+            arena_next_promote_ms: 0,
+            arena_ever_attached: false,
             native_pid: None,
             native_maps: BTreeMap::new(),
             native_unmap_tombstones: std::collections::VecDeque::new(),
@@ -2303,9 +2318,13 @@ impl Mm {
     /// `max_arena_size()`) and `memfd` region backing for this newly created address space (called
     /// during `execve` / `spawn_process`).
     pub(crate) fn enable_direct_arena_layout(&mut self) {
+        let now_ms = direct_arena::monotonic_ms();
         self.direct_arena_eligible = true;
         self.compact_layout = true;
         self.mmap_top = (STACK_TOP_DIRECT - MIN_GAP_DIRECT) & !(PAGE_SIZE - 1);
+        self.arena_created_ms = now_ms;
+        self.arena_next_promote_ms = 0;
+        self.arena_activity = Some(Arc::new(ArenaActivity::new(now_ms)));
     }
 
     #[inline]
@@ -2655,13 +2674,143 @@ impl Mm {
             log: self.code_log.clone(),
             space: self.space_generation.clone(),
             arena: self.arena_generation.clone(),
+            arena_activity: self.arena_activity.clone(),
         }
     }
 
+    /// Effective DBT register profile for this address space: Direct Arena profiles (`DefaultArena`
+    /// / `GoArena`) while an [`ArenaLease`] is attached, else soft-MMU (`Default` / `Go`).
+    #[inline]
+    pub(crate) fn effective_dbt_regs(&self) -> appine_engine::DbtRegs {
+        if self.direct_arena.is_some() {
+            self.dbt_regs.with_arena()
+        } else {
+            self.dbt_regs
+        }
+    }
+
+    #[inline]
+    fn highest_vma_end(&self) -> u64 {
+        self.vmas
+            .last_key_value()
+            .map_or(0, |(&s, v)| s.saturating_add(v.len))
+    }
+
+    /// Joins or founds a [`CodeGroup`] (or creates an ungrouped `DbtSpace`) for `regs`, publishes
+    /// memops and immutable `.rodata`/`GNU_RELRO` sources, and triggers Tier 1 disk-cache loading.
+    fn attach_code_space(
+        &mut self,
+        groups: &CodeGroups,
+        regs: appine_engine::DbtRegs,
+    ) -> Option<Arc<CodeSpace>> {
+        self.deferred_relro_spans.clear();
+        let space = match self.join_group(groups, regs) {
+            Some(space) => space,
+            None => {
+                let space = appine_engine::DbtSpace::new(self.exe.unwrap_or(0), regs)?;
+                // With translations a previous user left in the pool, blocks in program files
+                // of the same version need no further check
+                space.trust(&self.code_sources());
+                self.found_group(groups, &space, regs);
+                let writable_relro: Vec<(u64, u64)> = space
+                    .relro_spans()
+                    .into_iter()
+                    .filter(|&(s, e)| self.has_writable_private_file_overlap(s, e))
+                    .collect();
+                if !writable_relro.is_empty() {
+                    if self.code_tag == 0
+                        && let Some(priv_tag) = space.new_tag()
+                    {
+                        self.code_tag = priv_tag;
+                    }
+                    if self.code_tag != 0 {
+                        self.deferred_relro_spans = writable_relro;
+                    }
+                }
+                space
+            }
+        };
+        let private_only = !self.deferred_relro_spans.is_empty() && self.code_tag != 0;
+        self.code_space = Some(Arc::new(CodeSpace {
+            space,
+            tag: self.code_tag,
+            private_only,
+            seen: Mutex::new(self.code_generation.load(Ordering::SeqCst)),
+        }));
+        self.memops_dirty = true;
+        self.sync_memops();
+        self.ro_changed = true;
+        self.sync_ro_sources();
+        if self.disk_cache.is_some() && !regs.uses_arena() {
+            self.record_disk_sources(!self.code_space.as_ref()?.space.has_blocks());
+        }
+        self.code_space.clone()
+    }
+
+    /// Detaches this address space from its active `CodeSpace` and `CodeGroup` cleanly (preserving
+    /// shared tag-0 translations when peer members remain, or recording file sources for engine
+    /// pool reuse on last-member / ungrouped detach). Caller must have quiesced all guest threads
+    /// of this address space (or be running inside `Drop`).
+    fn detach_code_space(&mut self) {
+        self.pending_disk_loads.clear();
+        self.deferred_relro_spans.clear();
+        self.relro_prewarm.clear();
+        let cs = self.code_space.take();
+        if let Some(group) = self.code_group.take() {
+            if let Some(cs) = &cs
+                && cs.private_only
+                && cs.tag != 0
+            {
+                cs.space.retire_tag(cs.tag);
+            }
+            let remaining = group.members.get() - 1;
+            group.members.set(remaining);
+            group.claims.borrow_mut().retain(|c| c.0 != self.code_tag);
+            // Record the group's registered file sources only when the last member drops and the
+            // shared DbtSpace returns to the pool, so an exiting/leaving member never clobbers the
+            // space's sources for surviving members or drops ranges registered by other members.
+            if remaining == 0 {
+                group.space.set_sources(&group.file_sources());
+                self.persist_after_unlock(
+                    &group.space,
+                    group.regs,
+                    group.disk_sources.borrow().iter().copied(),
+                );
+            }
+        } else if let Some(cs) = cs {
+            cs.space.set_sources(&self.code_sources());
+            let regs = if cs.space.uses_arena() {
+                self.dbt_regs.with_arena()
+            } else {
+                self.dbt_regs
+            };
+            self.persist_after_unlock(&cs.space, regs, self.disk_code_sources());
+        }
+        self.code_tag = 0;
+    }
+
+    /// Installs an acquired [`ArenaLease`], registers ownership in `owners` (if provided), and
+    /// mirrors all currently present eligible VMAs into the window.
+    fn install_direct_arena(
+        &mut self,
+        lease: ArenaLease,
+        owners: Option<&Rc<RefCell<ArenaOwners>>>,
+    ) {
+        if let Some(owners) = owners {
+            owners.borrow_mut().record(self.id, self.me.clone());
+            self.direct_arenas = Some(Rc::clone(owners));
+        }
+        self.direct_arena = Some(lease);
+        self.arena_ever_attached = true;
+        self.arena_next_promote_ms = 0;
+        self.arena_mirror_all_vmas();
+    }
+
     /// This address space's Tier 1/2 translations, created if missing; None when the host does not
-    /// support DBT. Shared with other address spaces of the same program that map consistently
-    /// ([`CodeGroup`]); otherwise the translations the same program (by executable inode) left in
-    /// the pool are preferred, and they are checked block by block before their first run.
+    /// support DBT. Shared with other address spaces of the same program and register profile that
+    /// map consistently ([`CodeGroup`]); otherwise the translations the same program (by
+    /// executable inode and profile) left in the pool are preferred, and they are checked block by
+    /// block before their first run.
     pub(crate) fn code_space_with_arenas(
         &mut self,
         groups: &CodeGroups,
@@ -2670,93 +2819,46 @@ impl Mm {
     ) -> Option<Arc<CodeSpace>> {
         if self.code_space.is_none() {
             self.disk_cache = disk_cache.cloned();
-            if self.direct_arena_eligible && self.direct_arena.is_none() {
-                let highest_end = self
-                    .vmas
-                    .last_key_value()
-                    .map_or(0, |(&s, v)| s.saturating_add(v.len));
+            if self.direct_arena.is_some() {
+                self.arena_ever_attached = true;
+                if let Some(owners) = arenas {
+                    owners.borrow_mut().touch(self.id);
+                }
+            } else if self.direct_arena_eligible {
+                let now_ms = direct_arena::monotonic_ms();
+                let highest_end = self.highest_vma_end();
                 if let Some(target_size) = direct_arena::arena_size_for_end(highest_end) {
+                    let warm = self.is_warm_for_arena(now_ms);
                     let lease = match arenas {
-                        Some(owners) => owners.borrow_mut().acquire_or_evict(self.id, target_size),
+                        Some(owners) => owners.borrow_mut().acquire_with_policy(
+                            self.id,
+                            target_size,
+                            AcquirePolicy::Admit { warm },
+                            now_ms,
+                        ),
                         None => ArenaLease::try_acquire(target_size),
                     };
                     if let Some(lease) = lease {
-                        if let Some(owners) = arenas {
-                            owners.borrow_mut().record(self.id, self.me.clone());
-                            self.direct_arenas = Some(Rc::clone(owners));
-                        }
-                        self.direct_arena = Some(lease);
-                        self.arena_mirror_all_vmas();
+                        self.install_direct_arena(lease, arenas);
+                    } else {
+                        self.arena_next_promote_ms =
+                            now_ms.saturating_add(direct_arena::PROMOTE_RETRY_COOLDOWN_MS);
                     }
                 } else {
                     self.demote_direct_arena();
                 }
             }
+            let regs = self.effective_dbt_regs();
+            if let Some(cs) = self.attach_code_space(groups, regs) {
+                return Some(cs);
+            }
             if self.direct_arena.is_some() {
-                if let Some(owners) = arenas {
-                    owners.borrow_mut().touch(self.id);
-                }
-                if let Some(space) =
-                    appine_engine::DbtSpace::new(self.exe.unwrap_or(0), self.dbt_regs.with_arena())
-                {
-                    space.trust(&self.code_sources());
-                    self.code_space = Some(Arc::new(CodeSpace {
-                        space,
-                        tag: 0,
-                        private_only: false,
-                        seen: Mutex::new(self.code_generation.load(Ordering::SeqCst)),
-                    }));
-                    self.ro_changed = true;
-                    self.sync_ro_sources();
-                    return self.code_space.clone();
-                }
-                // `DbtSpace::new` failed: release the buddy lease and remove our `ArenaOwners`
-                // entry before falling back to soft-MMU so the block is not leaked.
-                if let Some(owners) = arenas {
-                    owners.borrow_mut().remove(self.id);
-                }
+                // `DbtSpace::new` failed for the arena profile: release the buddy lease before
+                // falling back to soft-MMU so the block is not leaked.
                 self.demote_direct_arena();
+                return self.attach_code_space(groups, self.dbt_regs);
             }
-            let space = match self.join_group(groups) {
-                Some(space) => space,
-                None => {
-                    let space = appine_engine::DbtSpace::new(self.exe.unwrap_or(0), self.dbt_regs)?;
-                    // With translations a previous user left in the pool, blocks in program files
-                    // of the same version need no further check
-                    space.trust(&self.code_sources());
-                    self.found_group(groups, &space);
-                    let writable_relro: Vec<(u64, u64)> = space
-                        .relro_spans()
-                        .into_iter()
-                        .filter(|&(s, e)| self.has_writable_private_file_overlap(s, e))
-                        .collect();
-                    if !writable_relro.is_empty() {
-                        if self.code_tag == 0
-                            && let Some(priv_tag) = space.new_tag()
-                        {
-                            self.code_tag = priv_tag;
-                        }
-                        if self.code_tag != 0 {
-                            self.deferred_relro_spans = writable_relro;
-                        }
-                    }
-                    space
-                }
-            };
-            let private_only = !self.deferred_relro_spans.is_empty() && self.code_tag != 0;
-            self.code_space = Some(Arc::new(CodeSpace {
-                space,
-                tag: self.code_tag,
-                private_only,
-                seen: Mutex::new(self.code_generation.load(Ordering::SeqCst)),
-            }));
-            self.memops_dirty = true;
-            self.sync_memops();
-            self.ro_changed = true;
-            self.sync_ro_sources();
-            if self.disk_cache.is_some() {
-                self.record_disk_sources(!self.code_space.as_ref()?.space.has_blocks());
-            }
+            return None;
         }
         self.code_space.clone()
     }
@@ -2774,9 +2876,44 @@ impl Mm {
         self.direct_arena.as_ref().map_or(0, |a| a.size())
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_direct_arena_eligible(&self) -> bool {
+        self.direct_arena_eligible
+    }
+
     #[inline]
     pub(crate) fn direct_arena_window(&self) -> Option<(u64, u64)> {
         self.direct_arena.as_ref().map(|a| (a.base(), a.size()))
+    }
+
+    #[inline]
+    pub(crate) fn arena_last_active_ms(&self) -> u64 {
+        self.arena_activity
+            .as_ref()
+            .map_or(self.arena_created_ms, |a| a.last_active_ms())
+    }
+
+    /// Whether this address space has demonstrated enough activity (or was previously attached to
+    /// Tier 2 before a reversible eviction) to qualify for Tier 2 admission under pool pressure.
+    #[inline]
+    pub(crate) fn is_warm_for_arena(&self, now_ms: u64) -> bool {
+        if self.arena_ever_attached {
+            return true;
+        }
+        let exits = self.arena_activity.as_ref().map_or(0, |a| a.exits());
+        if exits >= direct_arena::WARMUP_ACTIVITY_EXITS {
+            return true;
+        }
+        now_ms.saturating_sub(self.arena_created_ms) >= direct_arena::WARMUP_AGE_MS
+            && (exits > 0 || self.any_user_in_guest())
+    }
+
+    /// Cheap inline predicate checked on BKL syscall exit and periodic maintenance to detect a
+    /// Tier 2-eligible address space currently running on Tier 1 that should attempt promotion.
+    #[inline]
+    pub(crate) fn needs_arena_promotion_check(&self) -> bool {
+        self.direct_arena_eligible && self.direct_arena.is_none() && self.code_space.is_some()
     }
 
     #[inline]
@@ -2784,17 +2921,18 @@ impl Mm {
         self.users.iter().any(|u| u.in_guest.load(Ordering::SeqCst))
     }
 
-    /// Cleanly demotes this address space off its Direct Arena back to soft-MMU (quiescing any
-    /// running threads before resetting the buddy block to `PROT_NONE`). Keeps `compact_layout`
-    /// and `mmap_top` anchored below `4 GiB` so allocators with address-span metadata (e.g.
-    /// Scudo's `PageMap`) never suffer a `128 TiB` VA discontinuity; mappings that do not fit
-    /// below `mmap_top` grow contiguously upward from `4 GiB` via [`Mm::find_free`].
-    pub(crate) fn demote_direct_arena(&mut self) {
+    /// Shared teardown for reversible eviction (`permanent = false`) and permanent demotion
+    /// (`permanent = true`). Leaves the active Tier 2 `CodeGroup` cleanly without retiring shared
+    /// translations for surviving peers, drops the buddy lease back into `POOL`, and keeps
+    /// `compact_layout` and `mmap_top` anchored below `4 GiB` so allocators like Scudo never see
+    /// a `128 TiB` VA discontinuity.
+    fn release_direct_arena(&mut self, permanent: bool) {
         if self.direct_arena.is_some() {
             self.space_generation.fetch_add(1, Ordering::SeqCst);
+            self.generation.fetch_add(1, Ordering::SeqCst);
             self.quiesce_except(None);
+            self.detach_code_space();
             let _ = self.direct_arena.take();
-            self.code_space = None;
             self.dirty = true;
         }
         if let Some(owners) = self.direct_arenas.take()
@@ -2802,9 +2940,95 @@ impl Mm {
         {
             o.remove(self.id);
         }
-        if self.direct_arena_eligible {
+        if permanent {
             self.direct_arena_eligible = false;
+        } else {
+            self.arena_next_promote_ms = 0;
         }
+    }
+
+    /// Reversibly evicts this address space off its Direct Arena back to Tier 1 while preserving
+    /// `direct_arena_eligible = true` so it automatically re-acquires a Tier 2 buddy block and
+    /// rejoins its shared Tier 2 [`CodeGroup`] when active again.
+    pub(crate) fn evict_direct_arena(&mut self) {
+        self.release_direct_arena(false);
+    }
+
+    /// Permanently demotes this address space off Direct Arena back to soft-MMU (used when a
+    /// mapping exceeds `max_arena_size() - GUARD_BYTES` or a host arena syscall fails).
+    pub(crate) fn demote_direct_arena(&mut self) {
+        self.release_direct_arena(true);
+    }
+
+    /// Promotes a Tier 2-eligible address space currently running on Tier 1 into a Direct Arena
+    /// lease if a buddy block can be acquired under `AcquirePolicy::Admit { warm: true }`.
+    /// Returns `true` when promoted (`space_generation` bumped so threads re-attach to the Tier 2
+    /// `CodeGroup` before re-entering guest code).
+    pub(crate) fn try_promote_direct_arena(
+        &mut self,
+        owners: &Rc<RefCell<ArenaOwners>>,
+        current: Option<&Arc<TaskSync>>,
+        now_ms: u64,
+    ) -> bool {
+        if !self.needs_arena_promotion_check() {
+            return false;
+        }
+        let highest_end = self.highest_vma_end();
+        let Some(target_size) = direct_arena::arena_size_for_end(highest_end) else {
+            self.demote_direct_arena();
+            return false;
+        };
+        let lease = owners.borrow_mut().acquire_with_policy(
+            self.id,
+            target_size,
+            AcquirePolicy::Admit { warm: true },
+            now_ms,
+        );
+        let Some(lease) = lease else {
+            self.arena_next_promote_ms =
+                now_ms.saturating_add(direct_arena::PROMOTE_RETRY_COOLDOWN_MS);
+            return false;
+        };
+        let (base, size) = (lease.base(), lease.size());
+        self.space_generation.fetch_add(1, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.quiesce_except(current);
+        self.detach_code_space();
+        self.install_direct_arena(lease, Some(owners));
+        crate::debug::log(format_args!(
+            "direct_arena: promoted mm={} to {} GiB at {base:#x}",
+            self.id,
+            size >> 30
+        ));
+        true
+    }
+
+    /// Checks warmup and retry-cooldown gates before calling [`Mm::try_promote_direct_arena`].
+    pub(crate) fn maybe_promote_direct_arena_at(
+        &mut self,
+        owners: &Rc<RefCell<ArenaOwners>>,
+        current: Option<&Arc<TaskSync>>,
+        now_ms: u64,
+    ) -> bool {
+        if !self.needs_arena_promotion_check()
+            || now_ms < self.arena_next_promote_ms
+            || !self.is_warm_for_arena(now_ms)
+        {
+            return false;
+        }
+        self.try_promote_direct_arena(owners, current, now_ms)
+    }
+
+    pub(crate) fn maybe_promote_direct_arena(
+        &mut self,
+        owners: &Rc<RefCell<ArenaOwners>>,
+        current: Option<&Arc<TaskSync>>,
+    ) -> bool {
+        if !self.needs_arena_promotion_check() {
+            return false;
+        }
+        let now_ms = direct_arena::monotonic_ms();
+        self.maybe_promote_direct_arena_at(owners, current, now_ms)
     }
 
     /// Ensures the Direct Arena covers guest VAs up to `end` (with its `GUARD_BYTES` high guard).
@@ -2815,8 +3039,10 @@ impl Mm {
     ///   sibling threads, swaps the lease, mirrors all present VMAs into the new block, drops the
     ///   old block back to the buddy pool, and bumps `arena_generation` **without dropping
     ///   `self.code_space` or invalidating any JIT code**.
-    /// - Otherwise (overflow past `max_arena_size() - GUARD_BYTES` or pool exhaustion), demotes
-    ///   cleanly to soft-MMU and returns [`ArenaCover::NotArena`].
+    /// - If `end` fits `max_arena_size() - GUARD_BYTES` but no larger buddy block can be obtained
+    ///   right now, reversibly evicts to Tier 1 ([`Mm::evict_direct_arena`]) so it can re-promote
+    ///   once space frees up.
+    /// - If `end` exceeds `max_arena_size() - GUARD_BYTES`, permanently demotes to soft-MMU.
     fn ensure_arena_covers(&mut self, end: u64) -> ArenaCover {
         if let Some(arena) = &self.direct_arena {
             if end <= arena.usable_end() {
@@ -2826,12 +3052,20 @@ impl Mm {
                 self.demote_direct_arena();
                 return ArenaCover::NotArena;
             };
+            let now_ms = direct_arena::monotonic_ms();
             let new_lease = match self.direct_arenas.clone() {
-                Some(owners) => owners.borrow_mut().acquire_or_evict(self.id, target_size),
+                Some(owners) => owners.borrow_mut().acquire_with_policy(
+                    self.id,
+                    target_size,
+                    AcquirePolicy::Grow,
+                    now_ms,
+                ),
                 None => ArenaLease::try_acquire(target_size),
             };
             let Some(new_lease) = new_lease else {
-                self.demote_direct_arena();
+                self.evict_direct_arena();
+                self.arena_next_promote_ms =
+                    now_ms.saturating_add(direct_arena::PROMOTE_RETRY_COOLDOWN_MS);
                 return ArenaCover::NotArena;
             };
             let (new_base, new_size) = (new_lease.base(), new_lease.size());
@@ -3342,8 +3576,13 @@ impl Mm {
         self.ensure_arena_mirrored_for(addr, need, None)
     }
 
-    /// Joins a consistently mapped group of the same program and returns its translations.
-    fn join_group(&mut self, groups: &CodeGroups) -> Option<Arc<appine_engine::DbtSpace>> {
+    /// Joins a consistently mapped group of the same program and register profile and returns its
+    /// translations.
+    fn join_group(
+        &mut self,
+        groups: &CodeGroups,
+        regs: appine_engine::DbtRegs,
+    ) -> Option<Arc<appine_engine::DbtSpace>> {
         self.deferred_relro_spans.clear();
         let key = self.exe.filter(|_| !self.unshareable)?;
         let (layout, private) = self.exec_split();
@@ -3351,7 +3590,7 @@ impl Mm {
             .borrow()
             .iter()
             .filter_map(Weak::upgrade)
-            .filter(|g| g.key == key && !g.closed.get())
+            .filter(|g| g.key == key && g.regs == regs && !g.closed.get())
             .collect();
         for group in candidates {
             let Some(tag) = group.admit_new(&layout, &private) else {
@@ -3408,10 +3647,14 @@ impl Mm {
     fn persist_after_unlock(
         &self,
         space: &Arc<appine_engine::DbtSpace>,
+        regs: appine_engine::DbtRegs,
         final_sources: impl Iterator<Item = DiskSource>,
     ) {
+        if regs.uses_arena() {
+            return;
+        }
         if let Some(cache) = &self.disk_cache
-            && cache.enqueue_persist(space, self.dbt_regs, final_sources)
+            && cache.enqueue_persist(space, regs, final_sources)
             && !with_deferred(|u| u.disk_cache = Some(cache.clone()))
         {
             cache.flush_pending();
@@ -3423,16 +3666,22 @@ impl Mm {
     pub(crate) fn live_disk_persist_snapshot(&self) -> Option<crate::dbt_cache::LiveSpaceSnapshot> {
         let _ = self.disk_cache.as_ref()?;
         if let Some(group) = &self.code_group {
+            if group.regs.uses_arena() {
+                return None;
+            }
             let sources: Vec<DiskSource> = group.disk_sources.borrow().iter().copied().collect();
             if sources.is_empty() {
                 return None;
             }
             Some(crate::dbt_cache::LiveSpaceSnapshot {
                 space: Arc::downgrade(&group.space),
-                regs: self.dbt_regs,
+                regs: group.regs,
                 sources,
             })
         } else if let Some(cs) = &self.code_space {
+            if cs.space.uses_arena() {
+                return None;
+            }
             let sources: Vec<DiskSource> = self.disk_code_sources().collect();
             if sources.is_empty() {
                 return None;
@@ -3530,6 +3779,9 @@ impl Mm {
         let (Some(cs), Some(cache)) = (&self.code_space, &self.disk_cache) else {
             return;
         };
+        if cs.space.uses_arena() {
+            return;
+        }
         if let Some(group) = &self.code_group {
             let has_rwx_file = self.vmas.values().any(Vma::is_rwx_private_file);
             let ranges = group.ranges.borrow();
@@ -3605,7 +3857,7 @@ impl Mm {
         }
         Some(DiskLoads {
             space: self.code_space.clone()?,
-            regs: self.dbt_regs,
+            regs: self.effective_dbt_regs(),
             cache: self.disk_cache.clone()?,
             sources: std::mem::take(&mut self.pending_disk_loads),
         })
@@ -3633,14 +3885,20 @@ impl Mm {
     }
 
     /// Just created its own translations: opens a group for other address spaces of the same
-    /// program to join.
-    fn found_group(&mut self, groups: &CodeGroups, space: &Arc<appine_engine::DbtSpace>) {
+    /// program and register profile to join.
+    fn found_group(
+        &mut self,
+        groups: &CodeGroups,
+        space: &Arc<appine_engine::DbtSpace>,
+        regs: appine_engine::DbtRegs,
+    ) {
         let Some(key) = self.exe.filter(|_| !self.unshareable) else {
             return;
         };
         // A recently modified image cannot share tag-zero translations across address spaces.
         // Give it a private instance so its verified disk templates can still be used on this boot.
         if self.disk_cache.is_some()
+            && !regs.uses_arena()
             && self.vmas.values().any(|v| {
                 v.prot & prot::EXEC != 0 && v.disk_content.is_some() && v.content.is_none()
             })
@@ -3653,7 +3911,7 @@ impl Mm {
         let open_for_key = groups
             .iter()
             .filter_map(Weak::upgrade)
-            .filter(|g| g.key == key && !g.closed.get())
+            .filter(|g| g.key == key && g.regs == regs && !g.closed.get())
             .count();
         if open_for_key >= CodeGroup::MAX_GROUPS_PER_KEY {
             return;
@@ -3670,6 +3928,7 @@ impl Mm {
         space.share(&layout);
         let group = Rc::new(CodeGroup {
             key,
+            regs,
             space: space.clone(),
             members: Cell::new(1),
             ranges: RefCell::new(layout),
@@ -4183,7 +4442,7 @@ impl Mm {
             self.dirty = true;
         }
         if !relro_prewarm.is_empty()
-            && self.direct_arena.is_none()
+            && !cs.space.uses_arena()
             && self.deferred_relro_spans.is_empty()
             && let Some(cache) = &self.disk_cache
         {
@@ -4301,8 +4560,13 @@ impl Mm {
             AdmitOutcome::Rejected => {}
         }
         crate::debug::log(format_args!(
-            "Tier 1: an address space leaves the shared translations of inode {} ({} members): \
+            "{}: an address space leaves the shared translations of inode {} ({} members): \
              an executable mapping differs from theirs",
+            if group.regs.uses_arena() {
+                "Tier 2"
+            } else {
+                "Tier 1"
+            },
             group.key,
             group.members.get()
         ));
@@ -4329,6 +4593,7 @@ impl Mm {
         // Other threads may be running the group's translations: kick them (the shootdown of
         // [`Mm::sync`]); they see the new generation and switch before re-entering guest code
         self.pending_disk_loads.clear();
+        self.deferred_relro_spans.clear();
         self.code_space = None;
         self.space_generation.fetch_add(1, Ordering::SeqCst);
         self.dirty = true;
@@ -11213,23 +11478,11 @@ impl Drop for Mm {
         if !self.unmapped_fills.is_empty() {
             UNMAPPED_FILLS.fetch_sub(self.unmapped_fills.len(), Ordering::Relaxed);
         }
-        if let Some(group) = self.code_group.take() {
-            let remaining = group.members.get() - 1;
-            group.members.set(remaining);
-            group.claims.borrow_mut().retain(|c| c.0 != self.code_tag);
-            // Record the group's registered file sources only when the last member drops and the
-            // shared DbtSpace returns to the pool, so an exiting member never clobbers the space's
-            // sources for surviving members or drops ranges registered by other members.
-            if remaining == 0 {
-                group.space.set_sources(&group.file_sources());
-                self.persist_after_unlock(
-                    &group.space,
-                    group.disk_sources.borrow().iter().copied(),
-                );
-            }
-        } else if let Some(cs) = &self.code_space {
-            cs.space.set_sources(&self.code_sources());
-            self.persist_after_unlock(&cs.space, self.disk_code_sources());
+        self.detach_code_space();
+        if let Some(owners) = self.direct_arenas.take()
+            && let Ok(mut o) = owners.try_borrow_mut()
+        {
+            o.remove(self.id);
         }
         for v in self.vmas.values() {
             if v.ino != 0 && v.fill.is_none() {
@@ -11345,6 +11598,9 @@ pub struct Generations {
     /// The Direct Arena window grew or relocated without replacing translations: users reload
     /// `(ARENA_BASE, ARENA_MASK)` via `Dbt::set_arena` before re-entering guest code.
     pub arena: Arc<AtomicU64>,
+    /// Lock-free execution activity tracker for Direct Arena-eligible address spaces (`None` for
+    /// non-arena address spaces).
+    pub arena_activity: Option<Arc<ArenaActivity>>,
 }
 
 /// An address space's Tier 1 translations, shared by the threads of that address space
@@ -11520,6 +11776,9 @@ impl ExecChanges {
 pub struct CodeGroup {
     /// The program (the executable's inode, the same as the pool key).
     key: u64,
+    /// DBT register profile (`Default`/`Go` vs `DefaultArena`/`GoArena`) partitioning Tier 1 and
+    /// Tier 2 groups on the same executable inode.
+    regs: appine_engine::DbtRegs,
     space: Arc<appine_engine::DbtSpace>,
     members: Cell<usize>,
     /// Executable mappings shared across members, sorted by `start`; one identity is registered
@@ -12134,8 +12393,13 @@ impl CodeGroup {
             self.space.set_memops(&gops);
         }
         crate::debug::log(format_args!(
-            "Tier 1: demoted {} conflicting range(s) in code group of inode {} \
+            "{}: demoted {} conflicting range(s) in code group of inode {} \
              ({} members, {} ranges remain)",
+            if self.regs.uses_arena() {
+                "Tier 2"
+            } else {
+                "Tier 1"
+            },
             removed_count,
             self.key,
             self.members.get(),
@@ -14711,7 +14975,59 @@ impl Mm {
     ) {
         self.direct_arenas = owners;
         self.direct_arena = Some(lease);
+        self.arena_ever_attached = true;
         self.arena_mirror_all_vmas();
+    }
+
+    pub(crate) fn set_arena_activity_for_test(
+        &mut self,
+        exits: u64,
+        last_active_ms: u64,
+        created_ms: u64,
+    ) {
+        self.arena_created_ms = created_ms;
+        if let Some(act) = &self.arena_activity {
+            act.set_for_test(exits, last_active_ms);
+        } else {
+            let act = Arc::new(ArenaActivity::new(last_active_ms));
+            act.set_for_test(exits, last_active_ms);
+            self.arena_activity = Some(act);
+        }
+    }
+
+    pub(crate) fn code_group_members_for_test(&self) -> Option<usize> {
+        self.code_group.as_ref().map(|g| g.members.get())
+    }
+
+    pub(crate) fn code_group_memops_len_for_test(&self) -> Option<usize> {
+        self.code_group.as_ref().map(|g| g.memops.borrow().len())
+    }
+
+    pub(crate) fn code_group_ro_ranges_len_for_test(&self) -> Option<usize> {
+        self.code_group.as_ref().map(|g| g.ro_ranges.borrow().len())
+    }
+
+    pub(crate) fn has_deferred_relro_for_test(&self) -> bool {
+        !self.deferred_relro_spans.is_empty()
+    }
+
+    pub(crate) fn set_vma_trust_for_test(
+        &mut self,
+        va: u64,
+        file_id: (u64, u64, u64),
+        content: (u64, u64),
+    ) {
+        if let Some(v) = self.vmas.get_mut(&va) {
+            v.file_id = Some(file_id);
+            v.content = Some(content);
+            v.disk_content = Some((content.0, 0, content.1));
+            self.ro_changed = true;
+        }
+    }
+
+    pub(crate) fn push_memop_for_test(&mut self, memop: appine_engine::DbtMemop) {
+        self.memops.push(memop);
+        self.memops_dirty = true;
     }
 
     pub(crate) fn code_space_ptr_for_test(&self) -> Option<usize> {
@@ -15290,6 +15606,7 @@ pub(crate) mod tests {
         }
         Some(CodeGroup {
             key,
+            regs: appine_engine::DbtRegs::Default,
             space,
             members: Cell::new(members),
             ranges: RefCell::new(ranges),

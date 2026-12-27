@@ -11,12 +11,13 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use appine_engine::{PAGE_SIZE, prot};
 
@@ -76,6 +77,81 @@ const HOST_VA_LIMIT_39BIT: u64 = 1 << 39;
 
 /// Minimum host VA headroom kept free on 39-bit hosts before reserving an additional superblock.
 const HOST_VA_HEADROOM_FLOOR_39BIT: u64 = 128 << 30;
+
+/// Minimum arena request size (`16 GiB`) that requires a process to be warm before claiming or
+/// expanding the buddy pool during initial admission.
+const NEWBORN_MAX_IMMEDIATE_SIZE: u64 = 16 << 30;
+
+/// Number of guest-to-kernel exits after which a newborn process counts as warm for Tier 2
+/// admission/promotion under pool pressure.
+pub(crate) const WARMUP_ACTIVITY_EXITS: u64 = 64;
+
+/// Process age (ms) after which a process with observed guest execution counts as warm for Tier 2
+/// admission/promotion under pool pressure.
+pub(crate) const WARMUP_AGE_MS: u64 = 200;
+
+/// Minimum backoff (ms) between failed Tier 1 -> Tier 2 re-promotion attempts while the pool is
+/// saturated.
+pub(crate) const PROMOTE_RETRY_COOLDOWN_MS: u64 = 250;
+
+/// Minimum continuous idle duration (ms) before a warm admission/promotion may evict another
+/// sleeping arena owner, preventing thrashing across brief `epoll_wait`/`futex`/VSync sleeps.
+pub(crate) const EVICT_MIN_IDLE_MS: u64 = 1_000;
+
+/// Continuous idle duration (ms) after which periodic maintenance reclaims a sleeping owner's
+/// Direct Arena to coalesce buddy blocks and shed host VMAs.
+pub(crate) const IDLE_RECLAIM_MS: u64 = 45_000;
+
+/// Poll interval for periodic timer promotion checks while an active (in-guest) process is still
+/// running on Tier 1 waiting for buddy capacity.
+const PROMOTE_TIMER_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Monotonic millisecond timestamp (always `>= 1`) relative to process start.
+#[inline]
+pub(crate) fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(Instant::now).elapsed().as_millis();
+    (elapsed.min(u64::MAX as u128 - 1) as u64) + 1
+}
+
+/// Lock-free per-`Mm` activity tracker shared with guest threads via [`crate::mm::Generations`] so
+/// `task::run` can record execution activity on guest exits without taking the BKL.
+pub struct ArenaActivity {
+    exits: AtomicU64,
+    last_active_ms: AtomicU64,
+}
+
+impl ArenaActivity {
+    #[inline]
+    pub(crate) fn new(now_ms: u64) -> Self {
+        Self {
+            exits: AtomicU64::new(0),
+            last_active_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note(&self, now_ms: u64) {
+        self.exits.fetch_add(1, Ordering::Relaxed);
+        self.last_active_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn exits(&self) -> u64 {
+        self.exits.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn last_active_ms(&self) -> u64 {
+        self.last_active_ms.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, exits: u64, last_active_ms: u64) {
+        self.exits.store(exits, Ordering::Relaxed);
+        self.last_active_ms.store(last_active_ms, Ordering::Relaxed);
+    }
+}
 
 #[inline]
 const fn order_size(order: usize) -> u64 {
@@ -655,6 +731,29 @@ impl ArenaPool {
         self.try_acquire_with(size, reserve_superblock_raw, probe_free_va_39bit)
     }
 
+    /// Whether admitting a newborn process for `size` bytes leaves comfortable (`>= 25%` of
+    /// `soft_cap`) free pool budget without consuming scarce headroom needed by warm or growing
+    /// processes.
+    fn has_newborn_headroom(&mut self, size: u64) -> bool {
+        if size >= NEWBORN_MAX_IMMEDIATE_SIZE {
+            return false;
+        }
+        self.ensure_configured();
+        let Some(want_order) = order_for_size(size) else {
+            return false;
+        };
+        if want_order > self.host_max_order {
+            return false;
+        }
+        let in_use: u64 = self
+            .superblocks
+            .iter()
+            .map(|sb| sb.allocated_bytes + sb.poisoned_bytes)
+            .sum();
+        let remaining_after = self.soft_cap.saturating_sub(in_use.saturating_add(size));
+        remaining_after >= self.soft_cap / 4
+    }
+
     fn release(&mut self, sb_id: usize, base: u64, order: usize) {
         if let Some(sb) = self.superblocks.iter_mut().find(|sb| sb.id == sb_id) {
             sb.release(base, order);
@@ -715,6 +814,13 @@ pub(crate) fn trim_idle_superblocks() -> usize {
         ));
     }
     count
+}
+
+/// Whether the buddy pool currently has enough free VA budget (`>= 25%` of `soft_cap` after
+/// `size`, and `size < NEWBORN_MAX_IMMEDIATE_SIZE`) to admit a newborn process immediately.
+pub(crate) fn has_newborn_headroom(size: u64) -> bool {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.has_newborn_headroom(size)
 }
 
 #[cfg(test)]
@@ -1318,9 +1424,24 @@ impl Drop for ArenaLease {
     }
 }
 
+/// Admission and eviction policy for [`ArenaOwners::acquire_with_policy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcquirePolicy {
+    /// Initial attachment or re-promotion from Tier 1 to Tier 2.
+    ///
+    /// - `warm == false` (newborn): admits immediately only while the pool has comfortable
+    ///   headroom (`>= 25%` free and `size < 16 GiB`) and **never** evicts existing owners.
+    /// - `warm == true` (established / previously attached): may claim any free block and evict
+    ///   cold sleeping owners idle for at least [`EVICT_MIN_IDLE_MS`] in LRU order.
+    Admit { warm: bool },
+    /// Live elastic growth of an already-attached Tier 2 owner (`ensure_arena_covers`).
+    /// Prefers sleeping victims idle `>= EVICT_MIN_IDLE_MS`, falling back to the coldest sleeping
+    /// owner overall before giving up.
+    Grow,
+}
+
 /// Per-`Kernel` (BKL-only) tracker of live `Mm`s currently holding Direct Arena leases, enabling
-/// eviction of sleeping (`!in_guest`) owners when a newly launched or growing workload needs a
-/// buddy block.
+/// true activity-based LRU eviction, long-idle reclaim, and `trim_memory` reclamation.
 #[derive(Default)]
 pub(crate) struct ArenaOwners {
     owners: Vec<OwnerEntry>,
@@ -1335,6 +1456,11 @@ struct OwnerEntry {
 static OWNER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl ArenaOwners {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.owners.is_empty()
+    }
+
     pub(crate) fn record(&mut self, mm_id: u64, mm: Weak<crate::cell::RefCell<Mm>>) {
         let seq = OWNER_SEQ.fetch_add(1, Ordering::Relaxed);
         self.owners
@@ -1354,11 +1480,8 @@ impl ArenaOwners {
             .retain(|e| e.mm_id != mm_id && e.mm.strong_count() > 0);
     }
 
-    /// Acquires a `size`-byte buddy arena lease, or evicts sleeping (`!any_user_in_guest`) owners
-    /// with `mm_id != requester_id` in oldest-seq order until a `size`-byte block becomes
-    /// available (including via buddy coalescing) or no sleeping victim remains.
-    pub(crate) fn acquire_or_evict(&mut self, requester_id: u64, size: u64) -> Option<ArenaLease> {
-        // Prune dropped Mms and entries that already self-demoted (no longer hold an arena).
+    /// Prunes dropped `Mm`s and entries that no longer hold a live `ArenaLease`.
+    fn prune(&mut self) {
         self.owners.retain(|e| {
             let Some(rc) = e.mm.upgrade() else {
                 return false;
@@ -1366,11 +1489,29 @@ impl ArenaOwners {
             rc.try_borrow()
                 .map_or(true, |mm| mm.direct_arena_base() != 0)
         });
+    }
+
+    /// Acquires a `size`-byte buddy arena lease under `policy`, reversibly evicting cold sleeping
+    /// (`!any_user_in_guest`) owners via [`Mm::evict_direct_arena`] in true LRU (`last_active_ms`)
+    /// order when permitted.
+    pub(crate) fn acquire_with_policy(
+        &mut self,
+        requester_id: u64,
+        size: u64,
+        policy: AcquirePolicy,
+        now_ms: u64,
+    ) -> Option<ArenaLease> {
+        self.prune();
+        if matches!(policy, AcquirePolicy::Admit { warm: false }) {
+            if !has_newborn_headroom(size) {
+                return None;
+            }
+            return ArenaLease::try_acquire(size);
+        }
         loop {
             if let Some(lease) = ArenaLease::try_acquire(size) {
                 return Some(lease);
             }
-            // Pick oldest sleeping owner (0 threads currently in guest mode) still holding a lease.
             let victim_pos = self
                 .owners
                 .iter()
@@ -1379,17 +1520,222 @@ impl ArenaOwners {
                 .filter_map(|(i, e)| {
                     let rc = e.mm.upgrade()?;
                     let mm = rc.try_borrow().ok()?;
-                    (mm.direct_arena_base() != 0 && !mm.any_user_in_guest()).then_some((i, e.seq))
+                    if mm.direct_arena_base() == 0 || mm.any_user_in_guest() {
+                        return None;
+                    }
+                    let last_ms = mm.arena_last_active_ms();
+                    let idle_ms = now_ms.saturating_sub(last_ms);
+                    match policy {
+                        AcquirePolicy::Admit { warm: true } => {
+                            (idle_ms >= EVICT_MIN_IDLE_MS).then_some((i, 0u8, last_ms, e.seq))
+                        }
+                        AcquirePolicy::Grow => {
+                            let tier = u8::from(idle_ms < EVICT_MIN_IDLE_MS);
+                            Some((i, tier, last_ms, e.seq))
+                        }
+                        AcquirePolicy::Admit { warm: false } => None,
+                    }
                 })
-                .min_by_key(|&(_, seq)| seq)
-                .map(|(i, _)| i)?;
+                .min_by_key(|&(_, tier, last_ms, seq)| (tier, last_ms, seq))
+                .map(|(i, _, _, _)| i)?;
             let victim = self.owners.remove(victim_pos);
             if let Some(rc) = victim.mm.upgrade()
                 && let Ok(mut mm) = rc.try_borrow_mut()
             {
-                mm.demote_direct_arena();
+                mm.evict_direct_arena();
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquire_or_evict(&mut self, requester_id: u64, size: u64) -> Option<ArenaLease> {
+        self.acquire_with_policy(requester_id, size, AcquirePolicy::Grow, monotonic_ms())
+    }
+
+    /// Removes and returns sleeping owners idle for at least `idle_threshold_ms`, along with the
+    /// soonest remaining idle duration (ms) among surviving owners (or `None` if no owners remain).
+    fn take_idle_victims(
+        &mut self,
+        now_ms: u64,
+        idle_threshold_ms: u64,
+    ) -> (Vec<Rc<crate::cell::RefCell<Mm>>>, Option<u64>) {
+        let mut victims = Vec::new();
+        let mut soonest: Option<u64> = None;
+        let mut kept = Vec::with_capacity(self.owners.len());
+        for entry in self.owners.drain(..) {
+            let Some(rc) = entry.mm.upgrade() else {
+                continue;
+            };
+            let decision = match rc.try_borrow() {
+                Ok(mm) => {
+                    if mm.direct_arena_base() == 0 {
+                        None
+                    } else if mm.any_user_in_guest() {
+                        Some(Err(idle_threshold_ms))
+                    } else {
+                        let idle_ms = now_ms.saturating_sub(mm.arena_last_active_ms());
+                        if idle_ms >= idle_threshold_ms {
+                            Some(Ok(()))
+                        } else {
+                            Some(Err(idle_threshold_ms - idle_ms))
+                        }
+                    }
+                }
+                Err(_) => Some(Err(idle_threshold_ms)),
+            };
+            match decision {
+                None => {}
+                Some(Ok(())) => victims.push(rc),
+                Some(Err(rem_ms)) => {
+                    soonest = Some(soonest.map_or(rem_ms, |s| s.min(rem_ms)));
+                    kept.push(entry);
+                }
+            }
+        }
+        self.owners = kept;
+        (victims, soonest)
+    }
+
+    /// Removes and returns all currently sleeping (`!any_user_in_guest`) owners.
+    fn take_all_sleeping(&mut self) -> Vec<Rc<crate::cell::RefCell<Mm>>> {
+        let mut victims = Vec::new();
+        let mut kept = Vec::with_capacity(self.owners.len());
+        for entry in self.owners.drain(..) {
+            let Some(rc) = entry.mm.upgrade() else {
+                continue;
+            };
+            let sleeping = match rc.try_borrow() {
+                Ok(mm) => {
+                    if mm.direct_arena_base() == 0 {
+                        continue;
+                    }
+                    !mm.any_user_in_guest()
+                }
+                Err(_) => false,
+            };
+            if sleeping {
+                victims.push(rc);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.owners = kept;
+        victims
+    }
+}
+
+/// Reversibly evicts each still-sleeping victim, re-registering any owner whose thread entered
+/// guest mode lock-free after `take_*` so no live arena is ever orphaned from [`ArenaOwners`].
+fn evict_sleeping_victims(
+    owners: &Rc<crate::cell::RefCell<ArenaOwners>>,
+    victims: Vec<Rc<crate::cell::RefCell<Mm>>>,
+) -> usize {
+    let mut evicted = 0usize;
+    for rc in victims {
+        if let Ok(mut mm) = rc.try_borrow_mut()
+            && mm.direct_arena_base() != 0
+        {
+            if !mm.any_user_in_guest() {
+                mm.evict_direct_arena();
+                evicted += 1;
+            } else {
+                owners.borrow_mut().record(mm.id, Rc::downgrade(&rc));
+            }
+        }
+    }
+    evicted
+}
+
+/// Reversibly evicts sleeping Direct Arena owners idle for at least `idle_threshold_ms` as of
+/// `now_ms`, trims newly idle secondary superblocks, and returns `(evicted_count,
+/// soonest_remaining_ms)`.
+pub(crate) fn reclaim_idle_at(
+    owners: &Rc<crate::cell::RefCell<ArenaOwners>>,
+    now_ms: u64,
+    idle_threshold_ms: u64,
+) -> (usize, Option<u64>) {
+    let (victims, soonest) = owners
+        .borrow_mut()
+        .take_idle_victims(now_ms, idle_threshold_ms);
+    let evicted = evict_sleeping_victims(owners, victims);
+    if evicted > 0 {
+        trim_idle_superblocks();
+        crate::debug::log(format_args!(
+            "direct_arena: reclaimed {evicted} idle owner(s) (threshold={} ms)",
+            idle_threshold_ms
+        ));
+    }
+    (evicted, soonest)
+}
+
+/// Reversibly evicts all currently sleeping (`!any_user_in_guest`) Direct Arena owners under the
+/// BKL (invoked from [`crate::Machine::trim_memory`] before trimming the DBT pool and idle
+/// superblocks).
+pub(crate) fn reclaim_all_sleeping(owners: &Rc<crate::cell::RefCell<ArenaOwners>>) -> usize {
+    let victims = owners.borrow_mut().take_all_sleeping();
+    let evicted = evict_sleeping_victims(owners, victims);
+    if evicted > 0 {
+        crate::debug::log(format_args!(
+            "direct_arena: trim_memory evicted {evicted} sleeping owner(s)"
+        ));
+    }
+    evicted
+}
+
+/// Periodic timer-thread Direct Arena maintenance: reclaims long-idle sleeping arenas and
+/// promotes active (`in_guest`) Tier 2-eligible processes currently running on Tier 1 when buddy
+/// capacity becomes available. Returns `None` once no arenas are held and no active process is
+/// waiting to promote so an idle machine incurs zero wakeups.
+pub(crate) fn check_maintenance(k: &mut crate::kernel::Kernel) -> Option<Instant> {
+    if !k.tier.uses_direct_arena() || k.shutting_down || k.stopping {
+        return None;
+    }
+    let now_ms = monotonic_ms();
+    let owners = Rc::clone(&k.direct_arenas);
+    let (_, mut soonest_ms) = reclaim_idle_at(&owners, now_ms, IDLE_RECLAIM_MS);
+
+    let mut seen_mm = HashSet::new();
+    let mut promotable = Vec::new();
+    for task in k.tasks.values() {
+        let Ok(res) = task.res.try_borrow() else {
+            continue;
+        };
+        let mm = Rc::clone(&res.mm);
+        drop(res);
+        if !seen_mm.insert(Rc::as_ptr(&mm)) {
+            continue;
+        }
+        let Ok(mm_ref) = mm.try_borrow() else {
+            continue;
+        };
+        if mm_ref.needs_arena_promotion_check() && mm_ref.any_user_in_guest() {
+            drop(mm_ref);
+            promotable.push(mm);
+        }
+    }
+
+    let mut still_waiting = false;
+    let mut promoted_any = false;
+    for mm_rc in promotable {
+        if let Ok(mut mm) = mm_rc.try_borrow_mut()
+            && mm.needs_arena_promotion_check()
+        {
+            if mm.maybe_promote_direct_arena_at(&owners, None, now_ms) {
+                promoted_any = true;
+            } else if mm.needs_arena_promotion_check() && mm.any_user_in_guest() {
+                still_waiting = true;
+            }
+        }
+    }
+    if promoted_any && soonest_ms.is_none() && !owners.borrow().is_empty() {
+        soonest_ms = Some(IDLE_RECLAIM_MS);
+    }
+
+    let idle_due = soonest_ms.map(|ms| Instant::now() + Duration::from_millis(ms.max(1_000)));
+    let promote_due = still_waiting.then(|| Instant::now() + PROMOTE_TIMER_INTERVAL);
+    match (idle_due, promote_due) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -4046,5 +4392,729 @@ mod tests {
         }
 
         owners.borrow_mut().remove(mm_rc.borrow().id);
+    }
+
+    #[test]
+    fn tier2_code_group_shares_space_memops_relro_and_isolates_tier1() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        use crate::mm::CodeGroups;
+        use appine_engine::{Cpu, Dbt, DbtMemop, DbtRegs, Exit, MEMOP_MEMCPY, MEMOP_MEMSET};
+
+        // 3-page ELF-like image:
+        //   page 0 (TEXT_VA):  adrp x0, RELRO_VA; ldr x1, [x0]; svc #0
+        //   page 1 (RO_VA):    immutable .rodata
+        //   page 2 (RELRO_VA): writable GNU_RELRO protected to PROT_READ after relocation
+        const TEXT_VA: u64 = 0x1000_0000;
+        const RO_VA: u64 = 0x1000_1000;
+        const RELRO_VA: u64 = 0x1000_2000;
+        const FILE_LEN: u64 = 3 * PAGE_SIZE;
+        const EXE_INO: u64 = 0x7201;
+
+        let f = appine_hal::memfd(c"tier2-code-group-elf").unwrap();
+        let mut img = vec![0u8; FILE_LEN as usize];
+        // adrp x0, +0x2000 (immlo=2 in bits[30:29], immhi=0) -> 0xd000_0000
+        let adrp_x0_relro: u32 = 0xd000_0000;
+        let ldr_x1_x0: u32 = 0xf940_0001; // ldr x1, [x0]
+        let svc_0: u32 = 0xd400_0001; // svc #0
+        img[0..4].copy_from_slice(&adrp_x0_relro.to_le_bytes());
+        img[4..8].copy_from_slice(&ldr_x1_x0.to_le_bytes());
+        img[8..12].copy_from_slice(&svc_0.to_le_bytes());
+        img[PAGE_SIZE as usize..PAGE_SIZE as usize + 8]
+            .copy_from_slice(&0x1122_3344_5566_7788_u64.to_le_bytes());
+        assert_eq!(
+            appine_hal::pwrite(f.as_raw_fd(), &img, 0).unwrap(),
+            img.len()
+        );
+
+        let map_elf = |mm: &mut Mm, ino: u64| {
+            let fixed = flags::MAP_PRIVATE | flags::MAP_FIXED;
+            mm.mmap(
+                TEXT_VA,
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+                fixed,
+                Some((f.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            mm.mmap(
+                RO_VA,
+                PAGE_SIZE,
+                prot::READ,
+                fixed,
+                Some((f.as_raw_fd(), PAGE_SIZE, false)),
+            )
+            .unwrap();
+            mm.mmap(
+                RELRO_VA,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                fixed,
+                Some((f.as_raw_fd(), 2 * PAGE_SIZE, false)),
+            )
+            .unwrap();
+            for (va, off) in [(TEXT_VA, 0), (RO_VA, PAGE_SIZE), (RELRO_VA, 2 * PAGE_SIZE)] {
+                mm.set_vma_trust_for_test(va, (88, ino, off), (1234, FILE_LEN));
+            }
+        };
+
+        let groups: CodeGroups = crate::cell::RefCell::new(Vec::new());
+        let owners = new_owners();
+
+        // 1. First Tier 2 process: relocates GNU_RELRO, publishes RO/RELRO + memop, translates block.
+        let mm1_rc = Mm::new().into_shared();
+        let cs1 = {
+            let mut mm1 = mm1_rc.borrow_mut();
+            mm1.exe = Some(EXE_INO);
+            mm1.enable_direct_arena_layout();
+            map_elf(&mut mm1, EXE_INO);
+            mm1.push_memop_for_test(DbtMemop {
+                pc: TEXT_VA + 0x100,
+                kind: MEMOP_MEMCPY,
+                reserved: 0,
+            });
+            let cs = mm1
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("Tier 2 CodeSpace 1");
+            assert!(cs.space.uses_arena());
+            assert_ne!(mm1.direct_arena_base(), 0);
+            assert_eq!(mm1.code_group_members_for_test(), Some(1));
+            assert_eq!(mm1.code_group_memops_len_for_test(), Some(1));
+
+            mm1.write(
+                UserSlice::new(RELRO_VA, 8),
+                &0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes(),
+            )
+            .unwrap();
+            mm1.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+            mm1.sync_except(None);
+            assert_eq!(
+                mm1.code_group_ro_ranges_len_for_test(),
+                Some(2),
+                "both .rodata and GNU_RELRO must be published to the Tier 2 CodeGroup"
+            );
+
+            let (base1, size1) = mm1.direct_arena_window().unwrap();
+            let mut dbt1 = Dbt::attach(&cs.space, cs.tag).unwrap();
+            assert!(unsafe { dbt1.set_arena(base1, size1) });
+            let mut cpu1 = unsafe { Cpu::new(mm1.mmu()) };
+            cpu1.state_mut().pc = TEXT_VA;
+            assert_eq!(dbt1.run(&mut cpu1), Exit::Svc { imm: 0 });
+            assert_eq!(cpu1.state().x[1], 0xaaaa_bbbb_cccc_dddd);
+            assert_eq!(cs.space.block_count(), 1);
+            cs
+        };
+
+        // 2. Second Tier 2 process with writable GNU_RELRO joins mm1's Tier 2 CodeGroup in
+        //    `private_only` mode (with a distinct arena base), executes its own GOT value safely,
+        //    then promotes to shared tag-0 once RELRO is protected PROT_READ, and merges a second
+        //    memop into the shared Tier 2 CodeGroup.
+        let mm2_rc = Mm::new().into_shared();
+        let cs2 = {
+            let mut mm2 = mm2_rc.borrow_mut();
+            mm2.exe = Some(EXE_INO);
+            mm2.enable_direct_arena_layout();
+            map_elf(&mut mm2, EXE_INO);
+            let cs2_priv = mm2
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("Tier 2 CodeSpace 2 (private_only)");
+            assert!(cs2_priv.space.uses_arena());
+            assert!(
+                Arc::ptr_eq(&cs1.space, &cs2_priv.space),
+                "second Tier 2 process must share first process's Tier 2 CodeGroup"
+            );
+            assert!(cs2_priv.private_only);
+            assert!(mm2.has_deferred_relro_for_test());
+            assert_eq!(mm2.code_group_members_for_test(), Some(2));
+            assert_ne!(mm1_rc.borrow().direct_arena_base(), mm2.direct_arena_base());
+
+            // While RELRO is writable and holds a distinct GOT value, private_only runs safely.
+            mm2.write(
+                UserSlice::new(RELRO_VA, 8),
+                &0xdead_beef_0000_2222_u64.to_le_bytes(),
+            )
+            .unwrap();
+            assert_eq!(
+                mm2.ensure_arena_mirrored(RELRO_VA, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            {
+                let (base2, size2) = mm2.direct_arena_window().unwrap();
+                let mut dbt2_priv = Dbt::attach_private(&cs2_priv.space, cs2_priv.tag).unwrap();
+                assert!(unsafe { dbt2_priv.set_arena(base2, size2) });
+                let mut cpu2 = unsafe { Cpu::new(mm2.mmu()) };
+                cpu2.state_mut().pc = TEXT_VA;
+                assert_eq!(dbt2_priv.run(&mut cpu2), Exit::Svc { imm: 0 });
+                assert_eq!(cpu2.state().x[1], 0xdead_beef_0000_2222);
+            }
+
+            // Finish relocation -> promote out of private_only into shared Tier 2 CodeGroup.
+            mm2.write(
+                UserSlice::new(RELRO_VA, 8),
+                &0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes(),
+            )
+            .unwrap();
+            mm2.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+            mm2.push_memop_for_test(DbtMemop {
+                pc: TEXT_VA + 0x200,
+                kind: MEMOP_MEMSET,
+                reserved: 0,
+            });
+            mm2.sync_except(None);
+            assert!(!mm2.has_deferred_relro_for_test());
+            assert_eq!(mm2.code_group_memops_len_for_test(), Some(2));
+            let cs2_shared = mm2
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("Tier 2 CodeSpace 2 (shared)");
+            assert!(!cs2_shared.private_only);
+            assert!(Arc::ptr_eq(&cs1.space, &cs2_shared.space));
+
+            // Running mm2 on shared tag-0 reuses mm1's compiled block without retranslating!
+            let blocks_before = cs1.space.block_count();
+            let (base2, size2) = mm2.direct_arena_window().unwrap();
+            let mut dbt2 = Dbt::attach(&cs2_shared.space, cs2_shared.tag).unwrap();
+            assert!(unsafe { dbt2.set_arena(base2, size2) });
+            let mut cpu2 = unsafe { Cpu::new(mm2.mmu()) };
+            cpu2.state_mut().pc = TEXT_VA;
+            assert_eq!(dbt2.run(&mut cpu2), Exit::Svc { imm: 0 });
+            assert_eq!(cpu2.state().x[1], 0xaaaa_bbbb_cccc_dddd);
+            assert_eq!(
+                cs1.space.block_count(),
+                blocks_before,
+                "mm2 must execute mm1's shared Tier 2 block with zero new compilations"
+            );
+            cs2_shared
+        };
+        assert!(Arc::ptr_eq(&cs1.space, &cs2.space));
+
+        // 3. Tier 1 soft-MMU process and GoArena process on the EXACT SAME exe inode must stay
+        //    isolated in their own CodeGroups partitioned by `(exe, regs)`.
+        let mm_t1_rc = Mm::new().into_shared();
+        {
+            let mut mm_t1 = mm_t1_rc.borrow_mut();
+            mm_t1.exe = Some(EXE_INO);
+            map_elf(&mut mm_t1, EXE_INO);
+            let cs_t1 = mm_t1
+                .code_space_with_arenas(&groups, None, None)
+                .expect("Tier 1 CodeSpace");
+            assert!(!cs_t1.space.uses_arena());
+            assert!(
+                !Arc::ptr_eq(&cs1.space, &cs_t1.space),
+                "Tier 1 process must never join a Tier 2 CodeGroup on the same inode"
+            );
+            assert_eq!(mm_t1.code_group_members_for_test(), Some(1));
+            assert_eq!(mm1_rc.borrow().code_group_members_for_test(), Some(2));
+        }
+
+        let mm_go_rc = Mm::new().into_shared();
+        {
+            let mut mm_go = mm_go_rc.borrow_mut();
+            mm_go.exe = Some(EXE_INO);
+            mm_go.dbt_regs = DbtRegs::Go;
+            mm_go.enable_direct_arena_layout();
+            map_elf(&mut mm_go, EXE_INO);
+            let cs_go = mm_go
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("Tier 2 GoArena CodeSpace");
+            assert!(cs_go.space.uses_arena());
+            assert!(
+                !Arc::ptr_eq(&cs1.space, &cs_go.space),
+                "GoArena must stay isolated from DefaultArena on the same inode"
+            );
+            assert_eq!(mm_go.code_group_members_for_test(), Some(1));
+        }
+
+        // 4. Reversibly evicting mm2 decrements the Tier 2 CodeGroup cleanly without dropping
+        //    shared translations, and re-attaching rejoins the exact same Tier 2 CodeGroup.
+        let blocks_before_evict = cs1.space.block_count();
+        mm2_rc.borrow_mut().evict_direct_arena();
+        assert_eq!(mm2_rc.borrow().direct_arena_base(), 0);
+        assert!(mm2_rc.borrow().is_direct_arena_eligible());
+        assert_eq!(mm1_rc.borrow().code_group_members_for_test(), Some(1));
+        assert_eq!(cs1.space.block_count(), blocks_before_evict);
+
+        let cs2_rejoined = mm2_rc
+            .borrow_mut()
+            .code_space_with_arenas(&groups, None, Some(&owners))
+            .expect("rejoined Tier 2 CodeSpace");
+        assert!(cs2_rejoined.space.uses_arena());
+        assert!(Arc::ptr_eq(&cs1.space, &cs2_rejoined.space));
+        assert_eq!(mm1_rc.borrow().code_group_members_for_test(), Some(2));
+
+        drop(mm_go_rc);
+        drop(mm_t1_rc);
+        drop(mm2_rc);
+        drop(mm1_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn admission_gating_lru_eviction_and_reversible_repromotion() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        use crate::mm::CodeGroups;
+
+        let groups: CodeGroups = crate::cell::RefCell::new(Vec::new());
+        let owners = new_owners();
+        let rw = prot::READ | prot::WRITE;
+        let t0 = monotonic_ms().saturating_add(100_000);
+
+        // 1. Newborn requesting >= 16 GiB (NEWBORN_MAX_IMMEDIATE_SIZE) starts on Tier 1 even when
+        //    the pool is completely empty.
+        {
+            let big_nb = Mm::new().into_shared();
+            let mut mm = big_nb.borrow_mut();
+            mm.enable_direct_arena_layout();
+            mm.mmap(
+                10u64 << 30,
+                PAGE_SIZE,
+                rw,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+            let cs = mm
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("Tier 1 fallback for newborn >= 16 GiB");
+            assert!(!cs.space.uses_arena());
+            assert_eq!(mm.direct_arena_base(), 0);
+            assert!(mm.is_direct_arena_eligible());
+        }
+
+        // 2. Create foreground process FIRST (lowest birth seq, fresh last_active_ms), then fill
+        //    the rest of the buddy pool with sleeping owners including one cold owner born LATER
+        //    with an older `last_active_ms` (to prove true LRU rather than FIFO).
+        let fg_rc = Mm::new().into_shared();
+        {
+            let mut fg = fg_rc.borrow_mut();
+            fg.exe = Some(0x7301);
+            fg.enable_direct_arena_layout();
+            fg.set_arena_activity_for_test(WARMUP_ACTIVITY_EXITS, t0 - 100, t0 - 10_000);
+            let cs = fg
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("foreground Tier 2");
+            assert!(cs.space.uses_arena());
+            assert_ne!(fg.direct_arena_base(), 0);
+        }
+
+        let cold_rc = Mm::new().into_shared();
+        {
+            let mut cold = cold_rc.borrow_mut();
+            cold.exe = Some(0x7302);
+            cold.enable_direct_arena_layout();
+            cold.set_arena_activity_for_test(10, t0 - 5_000, t0 - 8_000);
+            let cs = cold
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("cold Tier 2");
+            assert!(cs.space.uses_arena());
+            assert_ne!(cold.direct_arena_base(), 0);
+        }
+
+        let mut fillers = Vec::new();
+        for sz in [
+            max_arena_size(),
+            32 << 30,
+            16 << 30,
+            8 << 30,
+            MIN_ARENA_SIZE,
+        ] {
+            while let Some(lease) = ArenaLease::try_acquire(sz) {
+                let f_rc = Mm::new().into_shared();
+                {
+                    let mut fmm = f_rc.borrow_mut();
+                    fmm.enable_direct_arena_layout();
+                    fmm.set_arena_activity_for_test(10, t0 - 100, t0 - 500);
+                    owners
+                        .borrow_mut()
+                        .record(fmm.id, std::rc::Rc::downgrade(&f_rc));
+                    fmm.attach_direct_arena_for_test(lease, Some(std::rc::Rc::clone(&owners)));
+                }
+                fillers.push(f_rc);
+            }
+        }
+        assert!(
+            ArenaLease::try_acquire(MIN_ARENA_SIZE).is_none(),
+            "pool must be saturated before contention burst"
+        );
+
+        // 3. Burst of 40 short-lived newborn processes under saturation: every newborn starts on
+        //    Tier 1 and NEVER evicts the sleeping foreground process or any existing owner.
+        let fg_base_before = fg_rc.borrow().direct_arena_base();
+        let fg_cs_before = fg_rc.borrow().code_space_ptr_for_test();
+        for i in 0..40u64 {
+            let nb_rc = Mm::new().into_shared();
+            let mut nb = nb_rc.borrow_mut();
+            nb.exe = Some(0x7400 + i);
+            nb.enable_direct_arena_layout();
+            let cs = nb
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("newborn Tier 1");
+            assert!(!cs.space.uses_arena());
+            assert_eq!(nb.direct_arena_base(), 0);
+            assert!(nb.is_direct_arena_eligible());
+        }
+        assert_eq!(fg_rc.borrow().direct_arena_base(), fg_base_before);
+        assert_eq!(fg_rc.borrow().code_space_ptr_for_test(), fg_cs_before);
+        assert_ne!(cold_rc.borrow().direct_arena_base(), 0);
+
+        // 4. Warm contender under saturation evicts `cold_rc` (true LRU, idle 5s >= 1s) instead of
+        //    older-born `fg_rc` (idle 100ms < 1s), and `cold_rc` stays reversibly eligible!
+        let warm_rc = Mm::new().into_shared();
+        let warm_lease = owners
+            .borrow_mut()
+            .acquire_with_policy(
+                warm_rc.borrow().id,
+                MIN_ARENA_SIZE,
+                AcquirePolicy::Admit { warm: true },
+                t0,
+            )
+            .expect("warm contender must evict cold LRU owner");
+        assert_eq!(
+            cold_rc.borrow().direct_arena_base(),
+            0,
+            "cold LRU owner must be evicted first"
+        );
+        assert!(
+            cold_rc.borrow().is_direct_arena_eligible(),
+            "evicted owner must stay eligible for reversible re-promotion"
+        );
+        assert_eq!(
+            fg_rc.borrow().direct_arena_base(),
+            fg_base_before,
+            "recently active foreground owner must not be evicted"
+        );
+        {
+            let mut wmm = warm_rc.borrow_mut();
+            wmm.enable_direct_arena_layout();
+            wmm.set_arena_activity_for_test(WARMUP_ACTIVITY_EXITS, t0 - 50, t0 - 500);
+            owners
+                .borrow_mut()
+                .record(wmm.id, std::rc::Rc::downgrade(&warm_rc));
+            wmm.attach_direct_arena_for_test(warm_lease, Some(std::rc::Rc::clone(&owners)));
+        }
+
+        // 5. With all remaining owners idle < EVICT_MIN_IDLE_MS (50-100ms), another warm contender
+        //    must NOT thrash by evicting active/recently-active owners.
+        let contender2 = Mm::new().into_shared();
+        assert!(
+            owners
+                .borrow_mut()
+                .acquire_with_policy(
+                    contender2.borrow().id,
+                    MIN_ARENA_SIZE,
+                    AcquirePolicy::Admit { warm: true },
+                    t0,
+                )
+                .is_none(),
+            "owners idle < EVICT_MIN_IDLE_MS must be protected against anti-thrashing eviction"
+        );
+
+        // 6. Explicitly evict `fg_rc` while the pool stays saturated (plug the freed block with
+        //    `contender2`), let `fg_rc` fall back to a Tier 1 CodeSpace, then free a block and
+        //    verify `fg_rc` cleanly re-promotes back to Tier 2 once cooldown passes!
+        fg_rc.borrow_mut().evict_direct_arena();
+        assert_eq!(fg_rc.borrow().direct_arena_base(), 0);
+        assert!(fg_rc.borrow().is_direct_arena_eligible());
+        let plug = ArenaLease::try_acquire(MIN_ARENA_SIZE).expect("plug freed fg block");
+        let fg_t1_cs = fg_rc
+            .borrow_mut()
+            .code_space_with_arenas(&groups, None, Some(&owners))
+            .expect("fg Tier 1 fallback while pool saturated");
+        assert!(!fg_t1_cs.space.uses_arena());
+        assert!(fg_rc.borrow().needs_arena_promotion_check());
+
+        // Still saturated -> promotion returns false and sets cooldown.
+        assert!(!fg_rc.borrow_mut().maybe_promote_direct_arena_at(
+            &owners,
+            None,
+            t0 + PROMOTE_RETRY_COOLDOWN_MS + 1,
+        ));
+        assert_eq!(fg_rc.borrow().direct_arena_base(), 0);
+
+        // Free capacity -> still respects cooldown until t0 + 2*COOLDOWN + 1, then promotes!
+        drop(plug);
+        let sp_gen_before = fg_rc.borrow().generations().space.load(Ordering::SeqCst);
+        assert!(
+            fg_rc.borrow_mut().maybe_promote_direct_arena_at(
+                &owners,
+                None,
+                t0 + 2 * PROMOTE_RETRY_COOLDOWN_MS + 10,
+            ),
+            "evicted foreground process must re-promote to Tier 2 once capacity frees up"
+        );
+        assert_ne!(fg_rc.borrow().direct_arena_base(), 0);
+        assert_eq!(
+            fg_rc.borrow().generations().space.load(Ordering::SeqCst),
+            sp_gen_before + 1
+        );
+        let fg_t2_cs = fg_rc
+            .borrow_mut()
+            .code_space_with_arenas(&groups, None, Some(&owners))
+            .expect("fg re-promoted Tier 2 CodeSpace");
+        assert!(fg_t2_cs.space.uses_arena());
+        assert!(!fg_rc.borrow().needs_arena_promotion_check());
+
+        drop(warm_rc);
+        drop(fillers);
+        drop(cold_rc);
+        drop(fg_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn idle_reclaim_and_trim_memory_coalesce_and_preserve_tier2_code_group() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        use crate::mm::CodeGroups;
+        use crate::task::TaskSync;
+        use appine_engine::Cpu;
+
+        let groups: CodeGroups = crate::cell::RefCell::new(Vec::new());
+        let owners = new_owners();
+        let now_ms = monotonic_ms().saturating_add(200_000);
+
+        // Shared executable mapping so all 4 owners join one Tier 2 CodeGroup.
+        const TEXT_VA: u64 = 0x1000_0000;
+        const EXE_INO: u64 = 0x7501;
+        let f = appine_hal::memfd(c"idle-reclaim-elf").unwrap();
+        let mut page = vec![0u8; PAGE_SIZE as usize];
+        page[0..4].copy_from_slice(&0xd400_0001_u32.to_le_bytes()); // svc #0
+        assert_eq!(
+            appine_hal::pwrite(f.as_raw_fd(), &page, 0).unwrap(),
+            page.len()
+        );
+
+        let make_owner = |last_active_ms: u64| {
+            let rc = Mm::new().into_shared();
+            {
+                let mut mm = rc.borrow_mut();
+                mm.exe = Some(EXE_INO);
+                mm.enable_direct_arena_layout();
+                mm.mmap(
+                    TEXT_VA,
+                    PAGE_SIZE,
+                    prot::READ | prot::EXEC,
+                    flags::MAP_PRIVATE | flags::MAP_FIXED,
+                    Some((f.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+                mm.set_vma_trust_for_test(TEXT_VA, (99, EXE_INO, 0), (5555, PAGE_SIZE));
+                mm.set_arena_activity_for_test(WARMUP_ACTIVITY_EXITS, last_active_ms, 1);
+                let cs = mm
+                    .code_space_with_arenas(&groups, None, Some(&owners))
+                    .expect("Tier 2 CodeSpace");
+                assert!(cs.space.uses_arena());
+                assert_ne!(mm.direct_arena_base(), 0);
+            }
+            rc
+        };
+
+        // A: actively in_guest (must never be reclaimed even if last_active_ms is old).
+        let owner_a = make_owner(now_ms - IDLE_RECLAIM_MS - 10_000);
+        let cpu_a = unsafe { Cpu::new(owner_a.borrow().mmu()) };
+        let sync_a = Arc::new(TaskSync {
+            in_guest: AtomicBool::new(true),
+            kicker: cpu_a.kicker(),
+            entry: Default::default(),
+            native_host_ids: AtomicU64::new(0),
+        });
+        owner_a.borrow_mut().add_user(sync_a.clone());
+
+        // B: sleeping 10 s (< IDLE_RECLAIM_MS, must survive idle reclaim).
+        let owner_b = make_owner(now_ms - 10_000);
+        // C & D: sleeping 50 s (>= IDLE_RECLAIM_MS, must be reclaimed and coalesce their buddy pair).
+        let owner_c = make_owner(now_ms - IDLE_RECLAIM_MS - 5_000);
+        let owner_d = make_owner(now_ms - IDLE_RECLAIM_MS - 10_000);
+
+        let cs_a = owner_a
+            .borrow_mut()
+            .code_space_with_arenas(&groups, None, Some(&owners))
+            .unwrap();
+        assert_eq!(owner_a.borrow().code_group_members_for_test(), Some(4));
+
+        // Populate 1 compiled block in the shared Tier 2 CodeGroup via owner_a.
+        {
+            let mm_a = owner_a.borrow();
+            let (base_a, size_a) = mm_a.direct_arena_window().unwrap();
+            let mut dbt_a = appine_engine::Dbt::attach(&cs_a.space, cs_a.tag).unwrap();
+            assert!(unsafe { dbt_a.set_arena(base_a, size_a) });
+            let mut run_cpu = unsafe { Cpu::new(mm_a.mmu()) };
+            run_cpu.state_mut().pc = TEXT_VA;
+            assert_eq!(dbt_a.run(&mut run_cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cs_a.space.block_count(), 1);
+        }
+
+        // 1. Periodic idle reclaim sweeps C and D while sparing active A and recently-active B.
+        let (_, reserved_before, alloc_before) = pool_stats_for_test();
+        let (evicted, soonest) = reclaim_idle_at(&owners, now_ms, IDLE_RECLAIM_MS);
+        assert_eq!(evicted, 2, "only long-idle C and D must be reclaimed");
+        assert_eq!(soonest, Some(IDLE_RECLAIM_MS - 10_000));
+        assert_ne!(owner_a.borrow().direct_arena_base(), 0);
+        assert_ne!(owner_b.borrow().direct_arena_base(), 0);
+        assert_eq!(owner_c.borrow().direct_arena_base(), 0);
+        assert_eq!(owner_d.borrow().direct_arena_base(), 0);
+        assert!(owner_c.borrow().is_direct_arena_eligible());
+        assert!(owner_d.borrow().is_direct_arena_eligible());
+        assert_eq!(owner_a.borrow().code_group_members_for_test(), Some(2));
+        assert_eq!(cs_a.space.block_count(), 1);
+
+        let (_, reserved_after_reclaim, alloc_after) = pool_stats_for_test();
+        assert_eq!(alloc_after, alloc_before - 2 * MIN_ARENA_SIZE);
+        assert!(reserved_after_reclaim <= reserved_before);
+
+        // C & D's freed 4 GiB buddy blocks coalesced into >= 8 GiB without growing total_reserved.
+        let coalesced_8g = ArenaLease::try_acquire(8 << 30).expect("coalesced 8 GiB block");
+        let (_, reserved_after_8g, _) = pool_stats_for_test();
+        assert_eq!(reserved_after_8g, reserved_after_reclaim);
+        drop(coalesced_8g);
+
+        // 2. Waking C seamlessly re-acquires Tier 2 and rejoins A & B's Tier 2 CodeGroup with 0
+        //    recompilation.
+        let cs_c_rejoined = owner_c
+            .borrow_mut()
+            .code_space_with_arenas(&groups, None, Some(&owners))
+            .expect("C re-acquired Tier 2");
+        assert!(cs_c_rejoined.space.uses_arena());
+        assert_ne!(owner_c.borrow().direct_arena_base(), 0);
+        assert!(Arc::ptr_eq(&cs_a.space, &cs_c_rejoined.space));
+        assert_eq!(cs_a.space.block_count(), 1);
+        assert_eq!(owner_a.borrow().code_group_members_for_test(), Some(3));
+
+        // 3. `reclaim_all_sleeping` (called by `Machine::trim_memory`) evicts all sleeping owners
+        //    (B and C) regardless of idle age while keeping `in_guest` A untouched.
+        let trim_evicted = reclaim_all_sleeping(&owners);
+        assert_eq!(trim_evicted, 2);
+        assert_ne!(owner_a.borrow().direct_arena_base(), 0);
+        assert_eq!(owner_b.borrow().direct_arena_base(), 0);
+        assert_eq!(owner_c.borrow().direct_arena_base(), 0);
+        assert_eq!(owner_a.borrow().code_group_members_for_test(), Some(1));
+
+        // Waking B after trim_memory rejoins A's Tier 2 CodeGroup cleanly.
+        let cs_b_rejoined = owner_b
+            .borrow_mut()
+            .code_space_with_arenas(&groups, None, Some(&owners))
+            .expect("B re-acquired Tier 2 after trim_memory");
+        assert!(cs_b_rejoined.space.uses_arena());
+        assert!(Arc::ptr_eq(&cs_a.space, &cs_b_rejoined.space));
+
+        sync_a.in_guest.store(false, Ordering::SeqCst);
+        owner_a.borrow_mut().remove_user(&sync_a);
+        drop(cpu_a);
+        drop(owner_d);
+        drop(owner_c);
+        drop(owner_b);
+        drop(owner_a);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn tier2_machine_shared_code_group_survives_trim_memory_end_to_end() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        // Two concurrent Tier 2 processes run the same AArch64 binary, sleep in `nanosleep` while
+        // the host invokes `Machine::trim_memory()` (reversibly evicting both sleeping Direct
+        // Arenas), then wake up, seamlessly re-attach Tier 2 arenas, verify their prior memory
+        // stayed intact, and exit 0.
+        let movz = |d: u32, imm16: u32, shift: u32| 0xd280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let movk = |d: u32, imm16: u32, shift: u32| 0xf280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let movn = |d: u32, imm16: u32, shift: u32| 0x9280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let add_imm = |d: u32, n: u32, imm12: u32| 0x9100_0000 | (imm12 << 10) | (n << 5) | d;
+        let ldr = |t: u32, n: u32, off8: u32| 0xf940_0000 | (off8 << 10) | (n << 5) | t;
+        let str_ = |t: u32, n: u32, off8: u32| 0xf900_0000 | (off8 << 10) | (n << 5) | t;
+        let cmp_reg = |n: u32, m: u32| 0xeb00_001f | (m << 16) | (n << 5);
+        let b_eq = |rel: i32| 0x5400_0000 | (((rel as u32) & 0x7ffff) << 5);
+        const SVC: u32 = 0xd400_0001;
+
+        // 150_000_000 ns = 0x08f0_d180
+        let w: Vec<u32> = vec![
+            // x19 = 0x2000_0000
+            movz(19, 0x2000, 1),
+            // mmap(0x2000_0000, 0x1000, RW, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0)
+            add_imm(0, 19, 0),
+            movz(1, 0x1000, 0),
+            movz(2, 3, 0),
+            movz(3, 0x32, 0),
+            movn(4, 0, 0),
+            movz(5, 0, 0),
+            movz(8, 222, 0),
+            SVC,
+            // [x19 + 0] = 0x5a5a_1234 (pre-trim sentinel)
+            movz(10, 0x1234, 0),
+            movk(10, 0x5a5a, 1),
+            str_(10, 19, 0),
+            // [x19 + 16] = tv_sec = 0, [x19 + 24] = tv_nsec = 150_000_000 (0x08f0_d180)
+            movz(11, 0, 0),
+            str_(11, 19, 2),
+            movz(11, 0xd180, 0),
+            movk(11, 0x08f0, 1),
+            str_(11, 19, 3),
+            // nanosleep(x19 + 16, NULL) (syscall 101)
+            add_imm(0, 19, 16),
+            movz(1, 0, 0),
+            movz(8, 101, 0),
+            SVC,
+            // Verify [x19 + 0] == 0x5a5a_1234 after trim_memory eviction + Tier 2 re-attach.
+            ldr(12, 19, 0),
+            movz(13, 0x1234, 0),
+            movk(13, 0x5a5a, 1),
+            cmp_reg(12, 13),
+            b_eq(4),
+            movz(0, 1, 0),
+            movz(8, 94, 0),
+            SVC,
+            // Write and read back post-wakeup value at [x19 + 8]
+            movz(14, 0x5432, 0),
+            movk(14, 0x9876, 1),
+            str_(14, 19, 1),
+            ldr(15, 19, 1),
+            cmp_reg(14, 15),
+            b_eq(4),
+            movz(0, 2, 0),
+            movz(8, 94, 0),
+            SVC,
+            // exit_group(0)
+            movz(0, 0, 0),
+            movz(8, 94, 0),
+            SVC,
+        ];
+
+        let bytes: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+        let elf = crate::loader::tests::tiny_elf(2, &bytes);
+
+        let dir = std::env::temp_dir().join(format!("appine-da-trim-cg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(crate::Store::create(&dir).unwrap());
+        crate::write_file(&dir, "/prog", &elf, 0o755, true, 0, 0).unwrap();
+        let machine = crate::Machine::start(&crate::MachineOptions {
+            tier: crate::Tier::DirectArena,
+            rootfs: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let pid1 = machine
+            .spawn(b"/prog", &[b"/prog".to_vec()], &[], crate::Stdio::Host)
+            .unwrap();
+        let pid2 = machine
+            .spawn(b"/prog", &[b"/prog".to_vec()], &[], crate::Stdio::Host)
+            .unwrap();
+        // Let both processes enter `nanosleep`, then trigger `trim_memory()` to evict both
+        // sleeping arenas and trim idle superblocks while both are asleep.
+        std::thread::sleep(Duration::from_millis(40));
+        machine.trim_memory();
+        let st1 = machine.wait(pid1);
+        let st2 = machine.wait(pid2);
+        drop(machine);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(st1, crate::ExitStatus::Exited(0), "pid1 failed: {st1:?}");
+        assert_eq!(st2, crate::ExitStatus::Exited(0), "pid2 failed: {st2:?}");
     }
 }

@@ -199,39 +199,40 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
 
 ---
 
-### Phase 3: Cross-Process Tier 2 `CodeGroup` Sharing & Demand-Driven Reversible Scheduling
+### Phase 3: Cross-Process Tier 2 `CodeGroup` Sharing & Demand-Driven Reversible Scheduling (Done)
 
-**Modules touched**: `kernel/mmu`, `kernel/mm`, `kernel/process`
+**Modules touched**: `kernel/mmu`, `kernel/mm`, `kernel/process`, `kernel/time`
 
 **Goal**: Eliminate redundant per-process JIT translation in Tier 2 by re-enabling `CodeGroup`, `sync_memops`, and shared `.rodata`/`GNU_RELRO`, and replace FIFO permanent eviction with true activity-based, reversible arena scheduling.
 
 #### Concrete Changes
 
 1. **Tier 2 `CodeGroup` integration (`core/kernel/src/mm.rs`)**:
-   - Remove the early-return ungrouped path for `self.direct_arena.is_some()` in `Mm::code_space_with_arenas`.
-   - Select `regs = self.effective_dbt_regs()` (`DefaultArena` / `GoArena` when `self.direct_arena.is_some()`, else `Default` / `Go`).
-   - Partition `CodeGroup` lookup/founding by `(exe_inode, regs)` so Tier 1 (`Default`) and Tier 2 (`DefaultArena`) groups never collide on the same executable inode.
-   - Run the unified `join_group` / `found_group` / `sync_memops` / `sync_ro_sources` (`deferred_relro_spans` + `private_only`) lifecycle for Tier 2 spaces too.
-   - On `Dbt::attach` / `attach_private`, immediately bind `d.set_arena(arena.base(), arena.size())`.
+   - Removed the early-return ungrouped Direct Arena branch in `Mm::code_space_with_arenas` and unified Tier 1 and Tier 2 attachment in `Mm::attach_code_space(groups, self.effective_dbt_regs())`.
+   - Added `regs: DbtRegs` to `CodeGroup` and partitioned `join_group` / `found_group` by `(exe_inode, regs)` so `Default`/`Go` and `DefaultArena`/`GoArena` groups never collide on the same executable inode, while keeping Tier 2 `DbtSpace`s out of the Tier 1 `.dbt` disk cache until Phase 5.
+   - Re-enabled `sync_memops`, `sync_ro_sources` (`deferred_relro_spans` + `private_only` promotion), and `Tier 2` diagnostics for Tier 2 `CodeGroup`s, with `Mm::detach_code_space` leaving groups cleanly on eviction/demotion/promotion/`Drop` without retiring shared tag-0 translations for surviving peers.
+   - `task::run` binds `Dbt::set_arena(base, size)` immediately after both `Dbt::attach` and `Dbt::attach_private` whenever `space.uses_arena()`.
 
-2. **True activity tracking and reversible eviction (`core/kernel/src/direct_arena.rs`, `core/kernel/src/mm.rs`, `core/kernel/src/task.rs`)**:
-   - Track a lock-free `last_active: AtomicU64` (updated cheaply on guest-exit / BKL transitions or coarse monotonic counter, plus active guest thread count) per `Mm` instead of frozen creation-time `OWNER_SEQ`.
-   - Add **admission gating** when pool occupancy is high (e.g., `< 25%` free VA or requesting `>= 16 GiB`):
-     - Newborn processes (`execve`d `< N` ms ago or `< K` translated blocks) start on Tier 1 when free buddy blocks are scarce instead of evicting hot foreground processes (`bwrap` can never evict Firefox).
-     - When free `4 GiB` blocks are plentiful (e.g., up to 32 blocks within the `128 GiB` 39-bit budget), `execve`d processes can attach directly—or optionally defer arena acquisition until a tiny warmup threshold (e.g., `>= 64` translated blocks or first `mprotect`/non-trivial run) so 5 ms `sh`/`awk`/`rm`/`bwrap` never even pay `memfd` + `mirror` + `unmirror_all` churn.
-   - Split eviction from permanent demotion:
-     - `Mm::evict_direct_arena()`: bumps `space_generation`, quiesces threads, drops `direct_arena`, clears `code_space`, sets `dirty = true`, **preserves `direct_arena_eligible = true`** and keeps `mmap_top` compact. Because Tier 2 translations are position-independent and shared via `CodeGroup`, evicting a sleeping process throws away no shared JIT code.
-     - `Mm::demote_direct_arena()`: same, plus permanently sets `direct_arena_eligible = false` (used only when VA exceeds `MAX_ARENA_SIZE - GUARD_BYTES` or a host `mmap`/`mprotect` fails).
-   - Add **long-idle arena reclaim (`ArenaOwners::reclaim_idle`)**:
-     - On periodic timer checks (`machine::timers`, alongside `check_quiescent`), sweep owners with `!any_user_in_guest()` whose `last_active` exceeds an idle threshold (e.g., `30–60 s`) and call `evict_direct_arena()`, coalescing freed blocks back into larger buddy orders and lowering host VMA count.
-     - On `Machine::trim_memory`, proactively reclaim all sleeping (`!any_user_in_guest()`) arena owners and `munmap` any completely idle secondary superblocks back to the host.
-   - Fix the `lease == None` stuck-on-Tier-1 bug: if a promotable process is currently running on a Tier 1 `CodeSpace` and later becomes hot while free buddy capacity exists (checked cheaply on periodic tick or syscall slow-path), promote it by acquiring a lease, mirroring VMAs, clearing `code_space`, and bumping `space_generation` so threads switch onto the Tier 2 `CodeGroup`.
+2. **True activity tracking, admission gating, reversible eviction, and idle/`trim_memory` reclaim (`core/kernel/src/direct_arena.rs`, `core/kernel/src/mm.rs`, `core/kernel/src/task.rs`, `core/kernel/src/machine.rs`)**:
+   - Added lock-free `ArenaActivity` (`exits`, `last_active_ms` via `monotonic_ms()`, shared through `Generations::arena_activity` only for Direct Arena-eligible spaces so Tier 0/1/3 pay zero extra allocations), updated in `task::run` on `FastOutcome::LeftGuest` and `FastOutcome::Fallback` (zero overhead on `FastOutcome::InGuest`).
+   - Added `AcquirePolicy::{Admit { warm }, Grow}` and `ArenaPool::has_newborn_headroom`:
+     - Newborn processes (`!is_warm_for_arena`) only acquire immediately when `size < 16 GiB` and `>= 25%` of `soft_cap` remains free, and **never** evict existing owners.
+     - Warm processes (`arena_ever_attached || exits >= 64 || (age >= 200 ms && active)`) may claim any free block and evict sleeping (`!any_user_in_guest()`) owners idle `>= EVICT_MIN_IDLE_MS` (`1 s`) in true `last_active_ms` LRU order (with `seq` tie-breaker); `Grow` prefers `>= 1 s`-idle sleeping victims before falling back to the coldest sleeping owner.
+   - Split reversible `Mm::evict_direct_arena()` (preserves `direct_arena_eligible = true` and `compact_layout`) from permanent `Mm::demote_direct_arena()` (clears `direct_arena_eligible = false`, reserved for VA > `max_arena_size() - 64 KiB` or host `mmap`/`mprotect` failures), and made temporary pool exhaustion during `ensure_arena_covers` reversibly evict rather than permanently demote.
+   - Added `Mm::{try_promote_direct_arena, maybe_promote_direct_arena}` with `PROMOTE_RETRY_COOLDOWN_MS = 250 ms` wired into `task::run` (`Flow::Continue` under BKL, gated on cheap `needs_arena_promotion_check()`) and periodic timer maintenance (`direct_arena::check_maintenance` in `machine::timers`).
+   - Added `direct_arena::reclaim_idle_at` (`IDLE_RECLAIM_MS = 45 s` + `trim_idle_superblocks()`, returning `None` when idle so no battery wakeups occur) and `direct_arena::reclaim_all_sleeping` wired into `Machine::trim_memory` before `trim_dbt_pool()` and `trim_idle_superblocks()`, re-registering any owner whose thread re-entered guest mode lock-free before eviction.
 
-3. **Verification**:
-   - Unit tests verifying two Tier 2 processes of the same binary share one `CodeGroup` (`Arc::ptr_eq(&space1, &space2)`), share `memops` and `GNU_RELRO`, and remain isolated from a Tier 1 process of the same binary.
-   - Stress test spawning a burst of 40 short-lived processes while a simulated foreground process sleeps intermittently in syscalls: verify the foreground process is never evicted by newborn children and, if explicitly evicted under pressure, cleanly re-promotes to Tier 2 once slots free up.
-   - Idle-reclaim test verifying that sleeping owners past the idle threshold (or on `trim_memory`) release their buddy blocks and coalesce back into larger orders, then seamlessly re-acquire a Tier 2 arena when woken without recompiling shared `CodeGroup` blocks.
-   - On-device verification (`SM-S9110`): confirm Firefox Main + ForkServer stay in Tier 2 across `bwrap`/`glycin` bursts and share a single Tier 2 `CodeGroup`.
+3. **Verification (completed on Linux arm64 and physical `SM-S9110` 39-bit Android 16)**:
+   - `git diff --check`, `cargo fmt --check -p appine-kernel`, `scripts/dev cargo clippy -p appine-kernel --no-deps -- -D warnings`, `scripts/dev cargo clippy --tests -p appine-kernel --no-deps -- -D warnings`, and `scripts/dev cargo check --workspace`: clean.
+   - `scripts/dev cargo test -p appine-kernel` (Linux arm64, 48-bit): `1085/1085` pass (`direct_arena` `29/29`, `mm::tests` `148/148`), including 4 new Phase 3 tests:
+     - `tier2_code_group_shares_space_memops_relro_and_isolates_tier1`: verifies two Tier 2 processes share one Tier 2 `CodeGroup` (`Arc::ptr_eq`), `private_only` `GNU_RELRO` isolation & promotion to shared tag-0 with zero recompilation, shared `memops`, isolation from Tier 1 (`Default`) and `GoArena` on the same inode, and clean leave/rejoin across `evict_direct_arena()`.
+     - `admission_gating_lru_eviction_and_reversible_repromotion`: verifies newborn `>= 16 GiB` gating, 40-newborn burst under pool saturation never evicting the sleeping foreground owner, true `last_active_ms` LRU eviction (over birth-order FIFO), `EVICT_MIN_IDLE_MS` anti-thrashing protection, cooldown-respecting Tier 1 -> Tier 2 re-promotion once capacity frees up.
+     - `idle_reclaim_and_trim_memory_coalesce_and_preserve_tier2_code_group`: verifies `reclaim_idle_at` spares `in_guest` and `< 45 s` sleeping owners while reclaiming `>= 45 s` idle owners, coalescing freed `4 GiB` buddy blocks into `8 GiB` and trimming idle secondary superblocks, `reclaim_all_sleeping` sparing `in_guest` owners, and woken owners rejoining the shared Tier 2 `CodeGroup` with zero recompilation.
+     - `tier2_machine_shared_code_group_survives_trim_memory_end_to_end`: real two-process `Machine` (`Tier::DirectArena`) AArch64 guest test running `nanosleep` across `Machine::trim_memory()`, waking, re-attaching Tier 2 arenas, verifying pre-trim memory coherence, and exiting 0.
+   - Physical Android device (`SM-S9110`, Android 16, 39-bit / 512 GiB VA, 4 KiB pages):
+     - Cross-compiled `appine-kernel` tests (`aarch64-linux-android30`) executed natively on device: **`29/29` `direct_arena` tests pass** (`0.47 s`).
+     - `./gradlew installDebug connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=io.github.mthli.appine.MachineTest#trimMemoryKeepsTheMachineWorking`: pass.
+     - Note: live interactive Firefox Wayland UI launch on `SM-S9110` was not manually run in this automated pass (can be checked interactively on the installed debug APK).
 
 ---
 

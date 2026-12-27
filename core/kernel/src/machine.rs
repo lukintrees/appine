@@ -854,6 +854,11 @@ impl Machine {
                 cache.persist_live_spaces_for_trim(&spaces);
             });
         }
+        let _ = crate::bug::host_call("Machine::trim_memory(direct_arena)", || {
+            let k = self.shared.lock();
+            let arenas = std::rc::Rc::clone(&k.direct_arenas);
+            crate::direct_arena::reclaim_all_sleeping(&arenas);
+        });
         appine_engine::trim_dbt_pool();
         crate::direct_arena::trim_idle_superblocks();
         crate::native::clear_exec_cache();
@@ -1373,6 +1378,13 @@ fn timers(shared: Arc<Shared>) {
             Some(None) => {}
             None => crate::bug::report(format_args!(
                 "kernel panic while checking quiescent DBT persistence"
+            )),
+        }
+        match crate::bug::catch(|| crate::direct_arena::check_maintenance(&mut k)) {
+            Some(Some(due)) => next = Some(next.map_or(due, |n| n.min(due))),
+            Some(None) => {}
+            None => crate::bug::report(format_args!(
+                "kernel panic while running Direct Arena maintenance"
             )),
         }
         match crate::bug::catch(|| crate::loadavg::sample(&mut k, &shared)) {
