@@ -10,6 +10,8 @@
 //! bypass the 4 KiB software TLB.
 
 use std::any::Any;
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -626,8 +628,72 @@ fn unmap_superblock_raw(base: u64, sb_size: u64) {
     unsafe { libc::munmap((base - GUARD_BYTES) as *mut libc::c_void, total) };
 }
 
-/// Overwrites `[addr, addr + len)` inside a reserved Direct Arena window with `PROT_NONE`.
-fn reset_prot_none(addr: u64, len: u64) -> bool {
+/// Outcome of a host-VMA Direct Arena operation (`mirror_fd`, `protect`, `unmirror`,
+/// `evict_retained_range`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArenaOpResult {
+    /// Operation succeeded (or was a no-op).
+    Ok,
+    /// Range rejected by guard-band / alignment / length preconditions (no host syscall failed).
+    OutOfBounds,
+    /// A host `mmap`/`mprotect` failed with `ENOMEM` (typically `vm.max_map_count` pressure).
+    OutOfMemory,
+    /// A host `mmap`/`mprotect` failed with a non-`ENOMEM` errno.
+    HostError,
+}
+
+#[inline]
+fn combine_arena_err(a: ArenaOpResult, b: ArenaOpResult) -> ArenaOpResult {
+    match (a, b) {
+        (ArenaOpResult::HostError, _) | (_, ArenaOpResult::HostError) => ArenaOpResult::HostError,
+        (ArenaOpResult::OutOfMemory, _) | (_, ArenaOpResult::OutOfMemory) => {
+            ArenaOpResult::OutOfMemory
+        }
+        (ArenaOpResult::OutOfBounds, _) | (_, ArenaOpResult::OutOfBounds) => {
+            ArenaOpResult::OutOfBounds
+        }
+        (ArenaOpResult::Ok, ArenaOpResult::Ok) => ArenaOpResult::Ok,
+    }
+}
+
+#[inline]
+fn arena_err_from_os() -> ArenaOpResult {
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ENOMEM) => ArenaOpResult::OutOfMemory,
+        _ => ArenaOpResult::HostError,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Thread-local fault injection counter for testing host `vm.max_map_count` (`ENOMEM`)
+    /// recovery without perturbing parallel test threads.
+    static INJECT_ENOMEM_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_injected_enomem() -> bool {
+    INJECT_ENOMEM_COUNT.with(|c| {
+        let n = c.get();
+        if n > 0 {
+            c.set(n - 1);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(not(test))]
+#[inline]
+fn take_injected_enomem() -> bool {
+    false
+}
+
+/// Overwrites `[addr, addr + len)` inside a reserved Direct Arena window with `PROT_NONE`,
+/// bypassing test `ENOMEM` injection (used by whole-arena `unmirror_all` and `evict_all_retained`,
+/// which strictly collapse or preserve host VMA count).
+fn reset_prot_none_raw(addr: u64, len: u64) -> bool {
     // SAFETY: `[addr, addr + len)` lies within an active `ArenaLease`'s reserved window;
     // `MAP_FIXED` atomically replaces only that slice with `PROT_NONE` without releasing the block.
     let ptr = unsafe {
@@ -641,6 +707,41 @@ fn reset_prot_none(addr: u64, len: u64) -> bool {
         )
     };
     ptr != libc::MAP_FAILED
+}
+
+/// Overwrites `[addr, addr + len)` inside a reserved Direct Arena window with `PROT_NONE`,
+/// distinguishing host `ENOMEM` (from splitting a mirrored VMA at `vm.max_map_count`) from other
+/// OS errors.
+fn reset_prot_none_checked(addr: u64, len: u64) -> ArenaOpResult {
+    if take_injected_enomem() {
+        return ArenaOpResult::OutOfMemory;
+    }
+    if reset_prot_none_raw(addr, len) {
+        ArenaOpResult::Ok
+    } else {
+        arena_err_from_os()
+    }
+}
+
+/// Applies `mprotect(target, len, hp)` inside a reserved Direct Arena window, distinguishing host
+/// `ENOMEM` from other OS errors.
+///
+/// # Safety
+/// `[target, target + len)` must lie within an active `ArenaLease`'s usable interior and `hp`
+/// must never include `PROT_EXEC`.
+unsafe fn host_mprotect_checked(
+    target: *mut libc::c_void,
+    len: usize,
+    hp: libc::c_int,
+) -> ArenaOpResult {
+    if take_injected_enomem() {
+        return ArenaOpResult::OutOfMemory;
+    }
+    if unsafe { libc::mprotect(target, len, hp) } == 0 {
+        ArenaOpResult::Ok
+    } else {
+        arena_err_from_os()
+    }
 }
 
 impl ArenaPool {
@@ -966,9 +1067,42 @@ impl ArenaLease {
         hp
     }
 
+    /// Number of non-`PROT_NONE` mirrored intervals plus retained `PROT_NONE` slab mappings held
+    /// by this lease (each consumes at least one distinct host VMA inside the superblock).
+    #[inline]
+    pub(crate) fn host_vma_count(&self) -> usize {
+        self.mirrored.borrow().len() + self.retained.borrow().len()
+    }
+
+    /// Flushes all cached `PROT_NONE` retained slab mappings back to anonymous `PROT_NONE` so
+    /// they coalesce with adjacent arena holes, freeing up to `RETAINED_MAX_ENTRIES` host VMAs
+    /// without affecting any other process. Returns the number of retained slabs freed.
+    pub(crate) fn evict_all_retained(&self) -> usize {
+        let evicted: Vec<(u64, RetainedArenaSlab)> = {
+            let mut ret = self.retained.borrow_mut();
+            if ret.is_empty() {
+                return 0;
+            }
+            *self.retained_bytes.borrow_mut() = 0;
+            std::mem::take(&mut *ret).into_iter().collect()
+        };
+        let mut freed = 0usize;
+        for (s, entry) in evicted {
+            if reset_prot_none_raw(self.base + s, entry.len) {
+                drop(entry.owner);
+                freed += 1;
+            } else {
+                *self.retained_bytes.borrow_mut() += entry.len;
+                self.retained.borrow_mut().insert(s, entry);
+            }
+        }
+        freed
+    }
+
     /// Mirrors `[gva, gva + len)` from `fd` at `fd_offset` into `[base + gva, base + gva + len)`.
     /// Enforces the shared-boundary `GUARD_BYTES` invariant (`[GUARD_BYTES, size - GUARD_BYTES)`).
-    /// Returns `true` on success.
+    /// Returns [`ArenaOpResult::OutOfMemory`] when host `mmap` fails with `ENOMEM` so the caller
+    /// can relieve `vm.max_map_count` pressure and retry.
     pub(crate) fn mirror_fd(
         &self,
         gva: u64,
@@ -977,19 +1111,19 @@ impl ArenaLease {
         fd_offset: u64,
         guest_prot: u32,
         shared: bool,
-    ) -> bool {
+    ) -> ArenaOpResult {
         if len == 0
             || gva < GUARD_BYTES
             || !gva.is_multiple_of(PAGE_SIZE)
             || !len.is_multiple_of(PAGE_SIZE)
         {
-            return false;
+            return ArenaOpResult::OutOfBounds;
         }
         let Some(end) = gva.checked_add(len) else {
-            return false;
+            return ArenaOpResult::OutOfBounds;
         };
         if end > self.usable_end() {
-            return false;
+            return ArenaOpResult::OutOfBounds;
         }
         let hp = Self::host_prot(guest_prot);
         if hp == 0 {
@@ -1014,12 +1148,16 @@ impl ArenaLease {
                     *self.retained_bytes.borrow_mut() -= removed.len;
                     drop(removed.owner);
                     self.note_mirrored(gva, end, hp);
-                    return true;
+                    return ArenaOpResult::Ok;
                 }
             }
         }
-        if !self.evict_retained_overlapping(gva, end) {
-            return false;
+        let evict_res = self.evict_retained_overlapping(gva, end);
+        if evict_res != ArenaOpResult::Ok {
+            return evict_res;
+        }
+        if take_injected_enomem() {
+            return ArenaOpResult::OutOfMemory;
         }
         let flags = if shared {
             libc::MAP_SHARED | libc::MAP_FIXED
@@ -1039,10 +1177,10 @@ impl ArenaLease {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return false;
+            return arena_err_from_os();
         }
         self.note_mirrored(gva, end, hp);
-        true
+        ArenaOpResult::Ok
     }
 
     /// Returns whether `[gva, gva + len)` is completely covered by mirrored mappings (eligible for
@@ -1110,7 +1248,9 @@ impl ArenaLease {
         }
         // Evict overlapping/budget entries BEFORE mprotect(PROT_NONE) and removing `[gva, end)`
         // from `mirrored`, so any error returns with `[gva, end)` still tracked for `unmirror`.
-        if !self.evict_retained_overlapping(gva, end) || !self.evict_retained_for_budget(len) {
+        if self.evict_retained_overlapping(gva, end) != ArenaOpResult::Ok
+            || self.evict_retained_for_budget(len) != ArenaOpResult::Ok
+        {
             return Err(owner);
         }
         // SAFETY: `[self.base + gva, self.base + end)` lies within this lease's usable interior.
@@ -1172,40 +1312,51 @@ impl ArenaLease {
     }
 
     /// Evicts any retained `PROT_NONE` slab mappings overlapping `[gva, gva + len)`.
-    /// Returns `false` if any `reset_prot_none` syscall failed (caller should demote the arena).
-    pub(crate) fn evict_retained_range(&self, gva: u64, len: u64) -> bool {
+    /// Returns [`ArenaOpResult::OutOfMemory`] on host `ENOMEM` so callers can relieve VMA
+    /// pressure and retry; on persistent failure, callers must demote the arena.
+    pub(crate) fn evict_retained_range(&self, gva: u64, len: u64) -> ArenaOpResult {
         if len == 0 {
-            return true;
+            return ArenaOpResult::Ok;
         }
         let lo = gva.max(GUARD_BYTES);
         let Some(end) = gva.checked_add(len).map(|e| e.min(self.usable_end())) else {
-            return true;
+            return ArenaOpResult::Ok;
         };
         if lo < end {
             return self.evict_retained_overlapping(lo, end);
         }
-        true
+        ArenaOpResult::Ok
     }
 
-    fn finish_evict_retained(&self, evicted: Vec<(u64, RetainedArenaSlab)>) -> bool {
-        let mut ok = true;
-        for (s, entry) in evicted {
-            if reset_prot_none(self.base + s, entry.len) {
+    fn finish_evict_retained(&self, evicted: Vec<(u64, RetainedArenaSlab)>) -> ArenaOpResult {
+        let mut err = ArenaOpResult::Ok;
+        let mut iter = evicted.into_iter();
+        while let Some((s, entry)) = iter.next() {
+            let res = reset_prot_none_checked(self.base + s, entry.len);
+            if res == ArenaOpResult::Ok {
                 drop(entry.owner);
             } else {
-                ok = false;
+                err = combine_arena_err(err, res);
                 *self.retained_bytes.borrow_mut() += entry.len;
                 self.retained.borrow_mut().insert(s, entry);
+                if res == ArenaOpResult::OutOfMemory {
+                    // Preserve remaining entries so a retry after VMA-pressure relief evicts them.
+                    for (rem_s, rem_entry) in iter {
+                        *self.retained_bytes.borrow_mut() += rem_entry.len;
+                        self.retained.borrow_mut().insert(rem_s, rem_entry);
+                    }
+                    break;
+                }
             }
         }
-        ok
+        err
     }
 
-    fn evict_retained_overlapping(&self, lo: u64, hi: u64) -> bool {
+    fn evict_retained_overlapping(&self, lo: u64, hi: u64) -> ArenaOpResult {
         let evicted: Vec<(u64, RetainedArenaSlab)> = {
             let mut ret = self.retained.borrow_mut();
             if ret.is_empty() {
-                return true;
+                return ArenaOpResult::Ok;
             }
             let first = ret.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
             let keys: Vec<u64> = ret
@@ -1226,7 +1377,7 @@ impl ArenaLease {
         self.finish_evict_retained(evicted)
     }
 
-    fn evict_retained_for_budget(&self, incoming_len: u64) -> bool {
+    fn evict_retained_for_budget(&self, incoming_len: u64) -> ArenaOpResult {
         let mut evicted = Vec::new();
         {
             let mut ret = self.retained.borrow_mut();
@@ -1253,23 +1404,25 @@ impl ArenaLease {
     /// Unmirrored (`PROT_NONE`) sub-intervals are left untouched so anonymous guard pages are
     /// never accidentally exposed without backing!
     ///
-    /// Returns `true` if every required host protection update succeeded, or `false` if any
-    /// `mprotect`/`unmirror` syscall failed (caller must demote the arena on `false`).
-    pub(crate) fn protect(&self, gva: u64, len: u64, guest_prot: u32) -> bool {
+    /// Returns [`ArenaOpResult::OutOfMemory`] on host `ENOMEM` (preserving already-completed
+    /// sub-interval updates so retrying after VMA-pressure relief is idempotent), or
+    /// [`ArenaOpResult::HostError`] on other failures (caller must demote the arena if relief
+    /// cannot resolve it).
+    pub(crate) fn protect(&self, gva: u64, len: u64, guest_prot: u32) -> ArenaOpResult {
         if len == 0 {
-            return true;
+            return ArenaOpResult::Ok;
         }
         let lo = gva.max(GUARD_BYTES);
         let end = gva.saturating_add(len).min(self.usable_end());
         if lo >= end {
-            return true;
+            return ArenaOpResult::Ok;
         }
         let hp = Self::host_prot(guest_prot);
         if hp == 0 {
             return self.unmirror(lo, end - lo);
         }
         let mut updated = Vec::new();
-        let mut ok = true;
+        let mut err = ArenaOpResult::Ok;
         {
             let map = self.mirrored.borrow();
             let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
@@ -1279,17 +1432,20 @@ impl ArenaLease {
                 if sub_lo < sub_hi && old_hp != hp {
                     // SAFETY: `[self.base + sub_lo, self.base + sub_hi)` is a currently mirrored
                     // sub-interval inside this lease's usable interior.
-                    let rc = unsafe {
-                        libc::mprotect(
+                    let res = unsafe {
+                        host_mprotect_checked(
                             (self.base + sub_lo) as *mut libc::c_void,
                             (sub_hi - sub_lo) as usize,
                             hp,
                         )
                     };
-                    if rc == 0 {
+                    if res == ArenaOpResult::Ok {
                         updated.push((sub_lo, sub_hi));
                     } else {
-                        ok = false;
+                        err = combine_arena_err(err, res);
+                        if res == ArenaOpResult::OutOfMemory {
+                            break;
+                        }
                     }
                 }
             }
@@ -1297,25 +1453,27 @@ impl ArenaLease {
         for (sub_lo, sub_hi) in updated {
             self.note_mirrored(sub_lo, sub_hi, hp);
         }
-        ok
+        err
     }
 
     /// Unmaps mirrored sub-intervals of `[gva, gva + len)` back to `PROT_NONE`, preserving the
     /// underlying buddy reservation.
     ///
-    /// Returns `true` if every overlapping interval was reset to `PROT_NONE`. Any interval whose
-    /// `mmap(MAP_FIXED)` fails is kept in `self.mirrored` and `false` is returned so the caller
-    /// can demote the arena.
-    pub(crate) fn unmirror(&self, gva: u64, len: u64) -> bool {
+    /// Any interval whose `mmap(MAP_FIXED)` fails is kept in `self.mirrored` so retrying after
+    /// `ENOMEM` VMA-pressure relief is idempotent; on persistent failure, callers must demote.
+    pub(crate) fn unmirror(&self, gva: u64, len: u64) -> ArenaOpResult {
         if len == 0 {
-            return true;
+            return ArenaOpResult::Ok;
         }
         let lo_bound = gva.max(GUARD_BYTES);
         let end = gva.saturating_add(len).min(self.usable_end());
         if lo_bound >= end {
-            return true;
+            return ArenaOpResult::Ok;
         }
-        let mut ok = self.evict_retained_overlapping(lo_bound, end);
+        let mut err = self.evict_retained_overlapping(lo_bound, end);
+        if err == ArenaOpResult::OutOfMemory {
+            return err;
+        }
         let mut map = self.mirrored.borrow_mut();
         let first = map
             .range(..=lo_bound)
@@ -1329,9 +1487,15 @@ impl ArenaLease {
         for (s, e, hp) in overlaps {
             let lo = lo_bound.max(s);
             let hi = end.min(e);
-            if lo < hi && !reset_prot_none(self.base + lo, hi - lo) {
-                ok = false;
-                continue;
+            if lo < hi {
+                let res = reset_prot_none_checked(self.base + lo, hi - lo);
+                if res != ArenaOpResult::Ok {
+                    err = combine_arena_err(err, res);
+                    if res == ArenaOpResult::OutOfMemory {
+                        break;
+                    }
+                    continue;
+                }
             }
             map.remove(&s);
             if s < lo {
@@ -1341,7 +1505,7 @@ impl ArenaLease {
                 map.insert(hi, (e, hp));
             }
         }
-        ok
+        err
     }
 
     /// Resets the usable interior `[GUARD_BYTES, size - GUARD_BYTES)` back to a single `PROT_NONE`
@@ -1354,7 +1518,7 @@ impl ArenaLease {
         if self.mirrored.borrow().is_empty() && self.retained.borrow().is_empty() {
             return true;
         }
-        if !reset_prot_none(self.base + GUARD_BYTES, self.size - 2 * GUARD_BYTES) {
+        if !reset_prot_none_raw(self.base + GUARD_BYTES, self.size - 2 * GUARD_BYTES) {
             return false;
         }
         let retained = {
@@ -1683,6 +1847,79 @@ fn evict_sleeping_victims(
         }
     }
     evicted
+}
+
+/// Reversibly evicts the coldest sleeping (`!any_user_in_guest`) Direct Arena owner other than
+/// `requester_id` that currently holds mirrored or retained host VMAs (`arena_host_vma_count() >
+/// 0`), collapsing its arena back to a single `PROT_NONE` VMA to relieve host `vm.max_map_count`
+/// (`ENOMEM`) pressure.
+///
+/// Prefers sleeping owners idle `>= EVICT_MIN_IDLE_MS` in true `last_active_ms` LRU order before
+/// falling back to the coldest sleeping owner overall. Re-registers any candidate that entered
+/// guest mode lock-free before eviction so no live arena is ever orphaned.
+pub(crate) fn evict_for_vma_pressure(
+    owners: &Rc<crate::cell::RefCell<ArenaOwners>>,
+    requester_id: u64,
+    now_ms: u64,
+) -> bool {
+    loop {
+        let victim = {
+            let Ok(mut o) = owners.try_borrow_mut() else {
+                return false;
+            };
+            o.prune();
+            let pos = o
+                .owners
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.mm_id != requester_id)
+                .filter_map(|(i, e)| {
+                    let rc = e.mm.upgrade()?;
+                    let mm = rc.try_borrow_mut().ok()?;
+                    if mm.direct_arena_base() == 0
+                        || mm.any_user_in_guest()
+                        || mm.arena_host_vma_count() == 0
+                    {
+                        return None;
+                    }
+                    let last_ms = mm.arena_last_active_ms();
+                    let idle_ms = now_ms.saturating_sub(last_ms);
+                    let tier = u8::from(idle_ms < EVICT_MIN_IDLE_MS);
+                    Some((i, tier, last_ms, e.seq))
+                })
+                .min_by_key(|&(_, tier, last_ms, seq)| (tier, last_ms, seq))
+                .map(|(i, _, _, _)| i);
+            let Some(pos) = pos else {
+                return false;
+            };
+            o.owners.remove(pos)
+        };
+        let Some(rc) = victim.mm.upgrade() else {
+            continue;
+        };
+        let Ok(mut mm) = rc.try_borrow_mut() else {
+            if let Ok(mut o) = owners.try_borrow_mut() {
+                o.record(victim.mm_id, victim.mm);
+            }
+            return false;
+        };
+        if mm.direct_arena_base() == 0 {
+            continue;
+        }
+        if mm.any_user_in_guest() || mm.arena_host_vma_count() == 0 {
+            if let Ok(mut o) = owners.try_borrow_mut() {
+                o.record(mm.id, Rc::downgrade(&rc));
+            }
+            continue;
+        }
+        let victim_id = mm.id;
+        let vmas = mm.arena_host_vma_count();
+        mm.evict_direct_arena();
+        crate::debug::log(format_args!(
+            "direct_arena: evicted mm={victim_id} ({vmas} host VMAs) under ENOMEM pressure (requester mm={requester_id})"
+        ));
+        return true;
+    }
 }
 
 /// Reversibly evicts sleeping Direct Arena owners idle for at least `idle_threshold_ms` as of
@@ -2180,42 +2417,60 @@ mod tests {
         assert_eq!(lease.usable_end(), MIN_ARENA_SIZE - GUARD_BYTES);
 
         // Low guard [0, GUARD_BYTES) must be rejected by mirror_fd.
-        assert!(!lease.mirror_fd(0, PAGE_SIZE, raw, 0, prot::READ, false));
-        assert!(!lease.mirror_fd(
-            GUARD_BYTES - PAGE_SIZE,
-            PAGE_SIZE,
-            raw,
-            0,
-            prot::READ,
-            false
-        ));
+        assert_eq!(
+            lease.mirror_fd(0, PAGE_SIZE, raw, 0, prot::READ, false),
+            ArenaOpResult::OutOfBounds
+        );
+        assert_eq!(
+            lease.mirror_fd(
+                GUARD_BYTES - PAGE_SIZE,
+                PAGE_SIZE,
+                raw,
+                0,
+                prot::READ,
+                false
+            ),
+            ArenaOpResult::OutOfBounds
+        );
         // High guard [size - GUARD_BYTES, size) must be rejected by mirror_fd.
-        assert!(!lease.mirror_fd(
-            MIN_ARENA_SIZE - GUARD_BYTES,
-            PAGE_SIZE,
-            raw,
-            0,
-            prot::READ,
-            false
-        ));
-        assert!(!lease.mirror_fd(
-            MIN_ARENA_SIZE - GUARD_BYTES - PAGE_SIZE,
-            2 * PAGE_SIZE,
-            raw,
-            0,
-            prot::READ,
-            false
-        ));
+        assert_eq!(
+            lease.mirror_fd(
+                MIN_ARENA_SIZE - GUARD_BYTES,
+                PAGE_SIZE,
+                raw,
+                0,
+                prot::READ,
+                false
+            ),
+            ArenaOpResult::OutOfBounds
+        );
+        assert_eq!(
+            lease.mirror_fd(
+                MIN_ARENA_SIZE - GUARD_BYTES - PAGE_SIZE,
+                2 * PAGE_SIZE,
+                raw,
+                0,
+                prot::READ,
+                false
+            ),
+            ArenaOpResult::OutOfBounds
+        );
         // Exact interior edges must succeed.
-        assert!(lease.mirror_fd(GUARD_BYTES, PAGE_SIZE, raw, 0, prot::READ, false));
-        assert!(lease.mirror_fd(
-            MIN_ARENA_SIZE - GUARD_BYTES - PAGE_SIZE,
-            PAGE_SIZE,
-            raw,
-            0,
-            prot::READ,
-            false
-        ));
+        assert_eq!(
+            lease.mirror_fd(GUARD_BYTES, PAGE_SIZE, raw, 0, prot::READ, false),
+            ArenaOpResult::Ok
+        );
+        assert_eq!(
+            lease.mirror_fd(
+                MIN_ARENA_SIZE - GUARD_BYTES - PAGE_SIZE,
+                PAGE_SIZE,
+                raw,
+                0,
+                prot::READ,
+                false
+            ),
+            ArenaOpResult::Ok
+        );
         drop(lease);
 
         // End-to-end Mm check: mapping straddling GUARD_BYTES ([32 KiB, 128 KiB)) keeps
@@ -6143,5 +6398,356 @@ mod tests {
             below_gd + PAGE_SIZE <= CANONICAL_LIB_START_DIRECT - (256 * PAGE_SIZE),
             "find_free violated STACK_GUARD_GAP below growsdown VMA at 1 GiB: {below_gd:#x}"
         );
+    }
+
+    struct EnomemInjectGuard;
+
+    impl EnomemInjectGuard {
+        fn new(count: usize) -> Self {
+            INJECT_ENOMEM_COUNT.with(|c| c.set(count));
+            Self
+        }
+    }
+
+    impl Drop for EnomemInjectGuard {
+        fn drop(&mut self) {
+            INJECT_ENOMEM_COUNT.with(|c| c.set(0));
+        }
+    }
+
+    #[test]
+    fn enomem_vma_pressure_relief_eviction_and_clean_demotion() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        use crate::mm::CodeGroups;
+        use crate::task::TaskSync;
+        use crate::uaccess::UserSlice;
+        use appine_engine::Cpu;
+
+        let groups: CodeGroups = crate::cell::RefCell::new(Vec::new());
+        let owners = new_owners();
+        let rw = prot::READ | prot::WRITE;
+        let now = monotonic_ms();
+
+        let make_owner = |last_active_ms: u64, with_mirror: bool| {
+            let rc = Mm::new().into_shared();
+            {
+                let mut mm = rc.borrow_mut();
+                mm.enable_direct_arena_layout();
+                mm.set_arena_activity_for_test(WARMUP_ACTIVITY_EXITS, last_active_ms, 1);
+                let cs = mm
+                    .code_space_with_arenas(&groups, None, Some(&owners))
+                    .expect("Tier 2 CodeSpace");
+                assert!(cs.space.uses_arena());
+                assert_ne!(mm.direct_arena_base(), 0);
+                if with_mirror {
+                    let va = mm
+                        .mmap(
+                            0x2000_0000,
+                            PAGE_SIZE,
+                            rw,
+                            flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                            None,
+                        )
+                        .unwrap();
+                    mm.write(UserSlice::new(va, 8), &[0x5a; 8]).unwrap();
+                    assert_eq!(
+                        mm.ensure_arena_mirrored(va, rw),
+                        ArenaMirrorOutcome::Mirrored
+                    );
+                    assert!(mm.arena_host_vma_count() > 0);
+                } else {
+                    assert_eq!(mm.arena_host_vma_count(), 0);
+                }
+            }
+            rc
+        };
+
+        // Peers with distinct states:
+        // - active: in_guest=true, oldest timestamp, holds mirrored VMA (must NEVER be evicted)
+        // - empty_sleeper: sleeping, oldest timestamp, 0 host VMAs (must be skipped)
+        // - cold_sleeper / warm_sleeper / hot_sleeper: sleeping, hold mirrored VMAs (LRU order)
+        let active_rc = make_owner(now.saturating_sub(60_000), true);
+        let cpu_active = unsafe { Cpu::new(active_rc.borrow().mmu()) };
+        let sync_active = Arc::new(TaskSync {
+            in_guest: AtomicBool::new(true),
+            kicker: cpu_active.kicker(),
+            entry: Default::default(),
+            native_host_ids: AtomicU64::new(0),
+        });
+        active_rc.borrow_mut().add_user(sync_active.clone());
+
+        let empty_sleeper = make_owner(now.saturating_sub(50_000), false);
+        let cold_sleeper = make_owner(now.saturating_sub(40_000), true);
+        let warm_sleeper = make_owner(now.saturating_sub(20_000), true);
+        let hot_sleeper = make_owner(now.saturating_sub(5_000), true);
+
+        let req_rc = make_owner(now, true);
+
+        // 1. Self-retained slab flush resolves ENOMEM BEFORE evicting any peer owner.
+        {
+            let mut req = req_rc.borrow_mut();
+            let slab_va = req
+                .mmap(
+                    0x2200_0000,
+                    64 << 10,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            req.write(UserSlice::new(slab_va, 16), &[0x11; 16]).unwrap();
+            assert_eq!(
+                req.ensure_arena_mirrored(slab_va, rw),
+                ArenaMirrorOutcome::Mirrored
+            );
+            req.munmap(slab_va, 64 << 10).unwrap();
+            assert_eq!(req.arena_retained_count_for_test(), 1);
+
+            let _inj = EnomemInjectGuard::new(1);
+            let other_va = req
+                .mmap(
+                    0x2300_0000,
+                    PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            req.write(UserSlice::new(other_va, 8), &[0x22; 8]).unwrap();
+            assert_eq!(
+                req.ensure_arena_mirrored(other_va, rw),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert_eq!(
+                req.arena_retained_count_for_test(),
+                0,
+                "self retained slabs must be flushed first on ENOMEM"
+            );
+        }
+        assert_ne!(
+            cold_sleeper.borrow().direct_arena_base(),
+            0,
+            "cold sleeper must not be evicted when self retained flush relieved ENOMEM"
+        );
+
+        // 2. ENOMEM on demand mirror_fd inside ensure_arena_mirrored evicts cold_sleeper
+        //    (reversibly), skipping active and empty_sleeper, and keeps requester on Tier 2.
+        let demand_va = 0x2400_0000;
+        {
+            let mut req = req_rc.borrow_mut();
+            req.mmap(
+                demand_va,
+                2 << 20,
+                rw,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+            // Fault read-only first so the page is mirrored RO; then demand-upgrade to RW under
+            // injected ENOMEM to exercise ensure_arena_mirrored's mirror_fd relief path.
+            assert!(req.try_fault_in(demand_va, prot::READ).unwrap());
+            assert!(!req.arena_is_mirrored_with_prot_for_test(demand_va, PAGE_SIZE, rw));
+            let _inj = EnomemInjectGuard::new(1);
+            assert_eq!(
+                req.ensure_arena_mirrored(demand_va, rw),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert_ne!(req.direct_arena_base(), 0);
+            assert!(req.arena_is_mirrored_with_prot_for_test(demand_va, PAGE_SIZE, rw));
+        }
+        assert_eq!(cold_sleeper.borrow().direct_arena_base(), 0);
+        assert!(cold_sleeper.borrow().is_direct_arena_eligible());
+        assert_ne!(active_rc.borrow().direct_arena_base(), 0);
+        assert_ne!(empty_sleeper.borrow().direct_arena_base(), 0);
+        assert_ne!(warm_sleeper.borrow().direct_arena_base(), 0);
+        assert_ne!(hot_sleeper.borrow().direct_arena_base(), 0);
+
+        // 3. ENOMEM on mprotect (arena_protect) evicts warm_sleeper and completes protection
+        //    without demoting requester.
+        {
+            let mut req = req_rc.borrow_mut();
+            let _inj = EnomemInjectGuard::new(1);
+            req.mprotect(demand_va, PAGE_SIZE, prot::READ).unwrap();
+            assert_ne!(req.direct_arena_base(), 0);
+            assert!(req.arena_is_mirrored_with_prot_for_test(demand_va, PAGE_SIZE, prot::READ));
+            assert!(!req.arena_is_mirrored_with_prot_for_test(demand_va, PAGE_SIZE, rw));
+        }
+        assert_eq!(warm_sleeper.borrow().direct_arena_base(), 0);
+        assert!(warm_sleeper.borrow().is_direct_arena_eligible());
+        assert_ne!(hot_sleeper.borrow().direct_arena_base(), 0);
+
+        // 4. ENOMEM on munmap (arena_unmirror) evicts hot_sleeper and completes unmirror without
+        //    demoting requester.
+        {
+            let mut req = req_rc.borrow_mut();
+            let _inj = EnomemInjectGuard::new(1);
+            req.munmap(demand_va, PAGE_SIZE).unwrap();
+            assert_ne!(req.direct_arena_base(), 0);
+            assert!(!req.arena_is_mirrored_for_test(demand_va, PAGE_SIZE));
+        }
+        assert_eq!(hot_sleeper.borrow().direct_arena_base(), 0);
+        assert!(hot_sleeper.borrow().is_direct_arena_eligible());
+        assert_ne!(active_rc.borrow().direct_arena_base(), 0);
+        assert_ne!(empty_sleeper.borrow().direct_arena_base(), 0);
+
+        // 5. Persistent ENOMEM with no remaining sleeping peers holding host VMAs cleanly demotes
+        //    only requester to Tier 1, preserving guest memory coherence and sparing active +
+        //    empty_sleeper.
+        let sentinel = 0xdead_beef_cafe_1234_u64.to_le_bytes();
+        {
+            let mut req = req_rc.borrow_mut();
+            req.write(UserSlice::new(0x2000_0000, sentinel.len()), &sentinel)
+                .unwrap();
+            let unmirrored_va = 0x2600_0000;
+            req.mmap(
+                unmirrored_va,
+                2 << 20,
+                rw,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+            let sp_gen_before = req.generations().space.load(Ordering::SeqCst);
+
+            // Mirror real `task::handle` flow: `try_fault_in` populates the soft-MMU PTE (its
+            // best-effort arena mirror hits persistent ENOMEM and leaves the page unmirrored),
+            // and `ensure_arena_mirrored` then demotes requester cleanly to Tier 1.
+            let _inj = EnomemInjectGuard::new(100);
+            assert!(req.try_fault_in(unmirrored_va, rw).unwrap());
+            assert_eq!(
+                req.ensure_arena_mirrored(unmirrored_va, rw),
+                ArenaMirrorOutcome::NotArena
+            );
+            assert_eq!(req.direct_arena_base(), 0);
+            assert!(!req.is_direct_arena_eligible());
+            assert!(req.needs_sync());
+            assert_eq!(
+                req.generations().space.load(Ordering::SeqCst),
+                sp_gen_before + 1
+            );
+            let mut buf = [0u8; 8];
+            req.read(UserSlice::new(0x2000_0000, buf.len()), &mut buf)
+                .unwrap();
+            assert_eq!(buf, sentinel);
+        }
+        assert_ne!(active_rc.borrow().direct_arena_base(), 0);
+        assert_ne!(empty_sleeper.borrow().direct_arena_base(), 0);
+
+        // 6. Persistent ENOMEM during eager mmap (insert_vma) demotes cleanly while keeping the
+        //    guest mapping intact on soft-MMU.
+        let eager_rc = make_owner(now, false);
+        {
+            let mut mm = eager_rc.borrow_mut();
+            let _inj = EnomemInjectGuard::new(100);
+            let va = mm
+                .mmap(
+                    0x2800_0000,
+                    PAGE_SIZE,
+                    prot::READ,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(mm.direct_arena_base(), 0);
+            assert!(!mm.is_direct_arena_eligible());
+            let mut zero = [0xffu8; 8];
+            mm.read(UserSlice::new(va, zero.len()), &mut zero).unwrap();
+            assert_eq!(zero, [0u8; 8]);
+        }
+
+        // 7. Persistent ENOMEM during try_promote_direct_arena (arena_mirror_all_vmas) first
+        //    evicts sleeping peers with host VMAs (parent_rc), then fails cleanly and demotes
+        //    child without leaking a buddy lease.
+        let parent_rc = make_owner(now, true);
+        let child_rc = parent_rc.borrow_mut().fork().unwrap();
+        let ro_file = appine_hal::memfd(c"promo-enomem-file").unwrap();
+        assert_eq!(
+            appine_hal::pwrite(ro_file.as_raw_fd(), &vec![0x33u8; PAGE_SIZE as usize], 0).unwrap(),
+            PAGE_SIZE as usize
+        );
+        {
+            let mut child = child_rc.borrow_mut();
+            child.set_arena_activity_for_test(FORK_PROMOTE_EXITS, now, 1);
+            let t1_cs = child
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("fork child starts on Tier 1");
+            assert!(!t1_cs.space.uses_arena());
+            // Map a mirrorable RO file VMA (eagerly filled by mmap) so `arena_mirror_all_vmas`
+            // issues `mirror_fd_checked` during promotion.
+            child
+                .mmap(
+                    0x2c00_0000,
+                    PAGE_SIZE,
+                    prot::READ,
+                    flags::MAP_PRIVATE | flags::MAP_FIXED,
+                    Some((ro_file.as_raw_fd(), 0, false)),
+                )
+                .unwrap();
+
+            let _inj = EnomemInjectGuard::new(100);
+            assert!(
+                !child.try_promote_direct_arena(&owners, None, now),
+                "promotion hitting persistent ENOMEM in arena_mirror_all_vmas must fail cleanly"
+            );
+            assert_eq!(child.direct_arena_base(), 0);
+            assert!(!child.is_direct_arena_eligible());
+            assert!(!child.is_arena_promotable());
+        }
+        assert_eq!(
+            parent_rc.borrow().direct_arena_base(),
+            0,
+            "sleeping parent with mirrored VMAs should have been reversibly evicted under ENOMEM"
+        );
+        assert!(parent_rc.borrow().is_direct_arena_eligible());
+        drop(child_rc);
+        drop(parent_rc);
+        drop(ro_file);
+
+        // 8. Persistent ENOMEM during elastic growth (4 GiB -> 8 GiB): old lease drops first,
+        //    re-mirror fails cleanly and demotes to Tier 1 while preserving < 4 GiB and >= 4 GiB
+        //    guest data.
+        let grow_rc = make_owner(now, true);
+        {
+            let mut mm = grow_rc.borrow_mut();
+            mm.write(UserSlice::new(0x2000_0000, sentinel.len()), &sentinel)
+                .unwrap();
+            let _inj = EnomemInjectGuard::new(100);
+            let high_va = mm
+                .mmap(
+                    MIN_ARENA_SIZE,
+                    PAGE_SIZE,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            mm.write(UserSlice::new(high_va, 8), &[0x77; 8]).unwrap();
+            assert_eq!(mm.direct_arena_base(), 0);
+            assert!(!mm.is_direct_arena_eligible());
+            let mut lo_buf = [0u8; 8];
+            let mut hi_buf = [0u8; 8];
+            mm.read(UserSlice::new(0x2000_0000, lo_buf.len()), &mut lo_buf)
+                .unwrap();
+            mm.read(UserSlice::new(high_va, hi_buf.len()), &mut hi_buf)
+                .unwrap();
+            assert_eq!(lo_buf, sentinel);
+            assert_eq!(hi_buf, [0x77; 8]);
+        }
+
+        // Cleanup active_rc user before dropping cpu_active.
+        active_rc.borrow_mut().remove_user(&sync_active);
+        drop(cpu_active);
+        drop(grow_rc);
+        drop(eager_rc);
+        drop(req_rc);
+        drop(hot_sleeper);
+        drop(warm_sleeper);
+        drop(cold_sleeper);
+        drop(empty_sleeper);
+        drop(active_rc);
+        trim_idle_superblocks();
     }
 }

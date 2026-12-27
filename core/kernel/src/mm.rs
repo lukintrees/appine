@@ -55,11 +55,11 @@ use appine_engine::{MapError, Mmu, PAGE_SIZE, VA_BITS, prot};
 use crate::cell::RefCell;
 use crate::direct_arena::{
     self, ANON_PROMOTE_MEMFD_MAX, AcquirePolicy, ArenaActivity, ArenaBacking, ArenaLease,
-    ArenaMirrorOutcome, ArenaOwners, CANONICAL_LARGE_START_DIRECT, CANONICAL_LIB_END_DIRECT,
-    CANONICAL_LIB_START_DIRECT, CANONICAL_MEDIUM_LIB_MAX, CANONICAL_MEDIUM_START_DIRECT,
-    CANONICAL_SMALL_LIB_MAX, ET_DYN_BASE_DIRECT, GUARD_BYTES, MAX_GAP_DIRECT, MIN_ARENA_SIZE,
-    MIN_GAP_DIRECT, MemfdAlloc, MemfdSlabLease, RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT,
-    WRITABLE_FILE_MEMFD_MAX,
+    ArenaMirrorOutcome, ArenaOpResult, ArenaOwners, CANONICAL_LARGE_START_DIRECT,
+    CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT, CANONICAL_MEDIUM_LIB_MAX,
+    CANONICAL_MEDIUM_START_DIRECT, CANONICAL_SMALL_LIB_MAX, ET_DYN_BASE_DIRECT, GUARD_BYTES,
+    MAX_GAP_DIRECT, MIN_ARENA_SIZE, MIN_GAP_DIRECT, MemfdAlloc, MemfdSlabLease,
+    RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
 };
 use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
@@ -2809,6 +2809,7 @@ impl Mm {
         &mut self,
         lease: ArenaLease,
         owners: Option<&Rc<RefCell<ArenaOwners>>>,
+        current: Option<&Arc<TaskSync>>,
     ) {
         if let Some(owners) = owners {
             owners.borrow_mut().record(self.id, self.me.clone());
@@ -2817,7 +2818,7 @@ impl Mm {
         self.direct_arena = Some(lease);
         self.arena_ever_attached = true;
         self.arena_next_promote_ms = 0;
-        self.arena_mirror_all_vmas();
+        self.arena_mirror_all_vmas(current);
     }
 
     /// This address space's Tier 1/2 translations, created if missing; None when the host does not
@@ -2853,7 +2854,7 @@ impl Mm {
                         None => ArenaLease::try_acquire(target_size),
                     };
                     if let Some(lease) = lease {
-                        self.install_direct_arena(lease, arenas);
+                        self.install_direct_arena(lease, arenas, None);
                     } else {
                         self.arena_next_promote_ms =
                             now_ms.saturating_add(direct_arena::PROMOTE_RETRY_COOLDOWN_MS);
@@ -2882,6 +2883,11 @@ impl Mm {
     #[inline]
     pub(crate) fn direct_arena_base(&self) -> u64 {
         self.direct_arena.as_ref().map_or(0, |a| a.base())
+    }
+
+    #[inline]
+    pub(crate) fn arena_host_vma_count(&self) -> usize {
+        self.direct_arena.as_ref().map_or(0, |a| a.host_vma_count())
     }
 
     #[cfg(test)]
@@ -2977,11 +2983,11 @@ impl Mm {
     /// translations for surviving peers, drops the buddy lease back into `POOL`, and keeps
     /// `compact_layout` and `mmap_top` anchored below `4 GiB` so allocators like Scudo never see
     /// a `128 TiB` VA discontinuity.
-    fn release_direct_arena(&mut self, permanent: bool) {
+    fn release_direct_arena(&mut self, permanent: bool, current: Option<&Arc<TaskSync>>) {
         if self.direct_arena.is_some() {
             self.space_generation.fetch_add(1, Ordering::SeqCst);
             self.generation.fetch_add(1, Ordering::SeqCst);
-            self.quiesce_except(None);
+            self.quiesce_except(current);
             self.detach_code_space();
             let _ = self.direct_arena.take();
             self.dirty = true;
@@ -3002,13 +3008,23 @@ impl Mm {
     /// `direct_arena_eligible = true` so it automatically re-acquires a Tier 2 buddy block and
     /// rejoins its shared Tier 2 [`CodeGroup`] when active again.
     pub(crate) fn evict_direct_arena(&mut self) {
-        self.release_direct_arena(false);
+        self.release_direct_arena(false, None);
     }
 
     /// Permanently demotes this address space off Direct Arena back to soft-MMU (used when a
     /// mapping exceeds `max_arena_size() - GUARD_BYTES` or a host arena syscall fails).
     pub(crate) fn demote_direct_arena(&mut self) {
-        self.release_direct_arena(true);
+        self.release_direct_arena(true, None);
+    }
+
+    /// Permanently demotes this address space to Tier 1 after host `ENOMEM` (`vm.max_map_count`)
+    /// persists even after flushing retained slabs and evicting all eligible sleeping owners.
+    fn demote_direct_arena_on_enomem(&mut self, current: Option<&Arc<TaskSync>>) {
+        crate::debug::log(format_args!(
+            "direct_arena: demoted mm={} to Tier 1 after host ENOMEM",
+            self.id
+        ));
+        self.release_direct_arena(true, current);
     }
 
     /// Promotes a Tier 2-eligible address space currently running on Tier 1 into a Direct Arena
@@ -3048,7 +3064,10 @@ impl Mm {
         self.detach_code_space();
         self.direct_arena_eligible = true;
         self.arena_promotable = false;
-        self.install_direct_arena(lease, Some(owners));
+        self.install_direct_arena(lease, Some(owners), current);
+        if self.direct_arena.is_none() {
+            return false;
+        }
         #[cfg(test)]
         if from_fork {
             direct_arena::note_fork_promotion_for_test();
@@ -3142,8 +3161,13 @@ impl Mm {
             {
                 o.record(self.id, self.me.clone());
             }
-            self.arena_mirror_all_vmas();
+            // Drop the old lease BEFORE mirroring into the new lease so the old arena's host VMAs
+            // collapse back to 1 instead of temporarily doubling host VMA usage during growth.
             drop(old_lease);
+            self.arena_mirror_all_vmas(None);
+            if self.direct_arena.is_none() {
+                return ArenaCover::NotArena;
+            }
             self.dirty = true;
             crate::debug::log(format_args!(
                 "direct_arena: grew mm={} to {} GiB at {new_base:#x} (end={end:#x})",
@@ -3241,28 +3265,34 @@ impl Mm {
         true
     }
 
-    fn arena_evict_retained(&mut self, gva: u64, len: u64) {
-        if let Some(arena) = &self.direct_arena
-            && !arena.evict_retained_range(gva, len)
-        {
-            self.demote_direct_arena();
+    #[inline]
+    fn arena_op_with_relief(&self, op: impl FnMut(&ArenaLease) -> ArenaOpResult) -> ArenaOpResult {
+        let Some(arena) = &self.direct_arena else {
+            return ArenaOpResult::Ok;
+        };
+        arena_op_with_relief_parts(arena, self.direct_arenas.as_ref(), self.id, op)
+    }
+
+    fn arena_op_or_demote(&mut self, op: impl FnMut(&ArenaLease) -> ArenaOpResult) {
+        if self.direct_arena.is_some() {
+            match self.arena_op_with_relief(op) {
+                ArenaOpResult::Ok | ArenaOpResult::OutOfBounds => {}
+                ArenaOpResult::OutOfMemory => self.demote_direct_arena_on_enomem(None),
+                ArenaOpResult::HostError => self.demote_direct_arena(),
+            }
         }
+    }
+
+    fn arena_evict_retained(&mut self, gva: u64, len: u64) {
+        self.arena_op_or_demote(|a| a.evict_retained_range(gva, len));
     }
 
     fn arena_unmirror(&mut self, gva: u64, len: u64) {
-        if let Some(arena) = &self.direct_arena
-            && !arena.unmirror(gva, len)
-        {
-            self.demote_direct_arena();
-        }
+        self.arena_op_or_demote(|a| a.unmirror(gva, len));
     }
 
     fn arena_protect(&mut self, gva: u64, len: u64, guest_prot: u32) {
-        if let Some(arena) = &self.direct_arena
-            && !arena.protect(gva, len, guest_prot)
-        {
-            self.demote_direct_arena();
-        }
+        self.arena_op_or_demote(|a| a.protect(gva, len, guest_prot));
     }
 
     /// Resolves the backing `(raw_fd, fd_offset_at_lo, shared)` for mirroring `[lo, hi)` of VMA
@@ -3355,22 +3385,33 @@ impl Mm {
     }
 
     /// Mirrors `[lo, hi)` of VMA `(s, v)` into the Direct Arena with `guest_prot`, respecting
-    /// past-EOF bounds and anonymous CoW lent/borrowed pages.
-    fn arena_mirror_vma_range(&self, s: u64, v: &Vma, lo: u64, hi: u64, guest_prot: u32) -> bool {
+    /// past-EOF bounds and anonymous CoW lent/borrowed pages. Relieves host `ENOMEM` pressure via
+    /// [`Mm::arena_op_with_relief`] and returns [`ArenaMirrorStatus::OutOfMemory`] if `ENOMEM`
+    /// persists after exhausting all relief.
+    fn arena_mirror_vma_range(
+        &self,
+        s: u64,
+        v: &Vma,
+        lo: u64,
+        hi: u64,
+        guest_prot: u32,
+    ) -> ArenaMirrorStatus {
         let Some(arena) = &self.direct_arena else {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         };
         let end = s + v.contents_len().min(v.len);
         let lo = lo.max(s).max(GUARD_BYTES);
         let hi = hi.min(end).min(arena.usable_end());
         if lo >= hi {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         }
         if mmu_prot(guest_prot) == 0 {
-            return arena.unmirror(lo, hi - lo);
+            return ArenaMirrorStatus::from_op(
+                self.arena_op_with_relief(|a| a.unmirror(lo, hi - lo)),
+            );
         }
         let Some((fd, base_fd_off, shared)) = Self::arena_vma_fd(v, s, lo, guest_prot) else {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         };
         if v.backing == Backing::Anonymous
             && let Some(ops) = self.arena_cow_intervals(lo, hi, guest_prot, Self::read_only(v))
@@ -3379,25 +3420,52 @@ impl Mm {
             let mut ok = true;
             for op in ops {
                 let step_ok = match op.prot {
-                    Some(p) => arena.mirror_fd(
-                        op.start,
-                        op.len,
-                        fd,
-                        base_fd_off + (op.start - lo),
-                        p,
-                        shared,
-                    ),
+                    Some(p) => match self.arena_op_with_relief(|a| {
+                        a.mirror_fd(
+                            op.start,
+                            op.len,
+                            fd,
+                            base_fd_off + (op.start - lo),
+                            p,
+                            shared,
+                        )
+                    }) {
+                        ArenaOpResult::Ok => true,
+                        ArenaOpResult::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+                        ArenaOpResult::OutOfBounds | ArenaOpResult::HostError => false,
+                    },
                     // Borrowed intervals are never writable from `v.region`: if readable, preserve
                     // any existing RO borrowed mirror (demand-mirrored from the owner's `memfd`);
                     // otherwise ensure they are unmirrored.
                     None if op.borrowed && ro != 0 => true,
-                    None => arena.unmirror(op.start, op.len) && !op.borrowed,
+                    None => {
+                        let r = self.arena_op_with_relief(|a| a.unmirror(op.start, op.len));
+                        if r == ArenaOpResult::OutOfMemory {
+                            return ArenaMirrorStatus::OutOfMemory;
+                        }
+                        r == ArenaOpResult::Ok && !op.borrowed
+                    }
                 };
                 ok &= step_ok;
             }
-            return ok;
+            return if ok {
+                ArenaMirrorStatus::Mirrored
+            } else {
+                ArenaMirrorStatus::Skipped
+            };
         }
-        arena.mirror_fd(lo, hi - lo, fd, base_fd_off, guest_prot, shared)
+        ArenaMirrorStatus::from_op(self.arena_op_with_relief(|a| {
+            a.mirror_fd(lo, hi - lo, fd, base_fd_off, guest_prot, shared)
+        }))
+    }
+
+    fn arena_mirror_vma_range_or_demote(&mut self, s: u64, lo: u64, hi: u64, guest_prot: u32) {
+        if self.direct_arena.is_some()
+            && self.arena_mirror_vma_range(s, &self.vmas[&s], lo, hi, guest_prot)
+                == ArenaMirrorStatus::OutOfMemory
+        {
+            self.demote_direct_arena_on_enomem(None);
+        }
     }
 
     fn arena_mirror_present_range(
@@ -3407,26 +3475,28 @@ impl Mm {
         lo: u64,
         hi: u64,
         guest_prot: u32,
-    ) -> bool {
+    ) -> ArenaMirrorStatus {
         let Some(arena) = &self.direct_arena else {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         };
         let end = s + v.contents_len().min(v.len);
         let lo = lo.max(s).max(GUARD_BYTES);
         let hi = hi.min(end).min(arena.usable_end());
         if lo >= hi {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         }
         let want = mmu_prot(guest_prot);
         if want == 0 {
-            return arena.unmirror(lo, hi - lo);
+            return ArenaMirrorStatus::from_op(
+                self.arena_op_with_relief(|a| a.unmirror(lo, hi - lo)),
+            );
         }
         let want_write = want & prot::WRITE != 0;
         let ro_prot = want & !prot::WRITE;
         if Self::arena_vma_fd(v, s, lo, want).is_none()
             && (ro_prot == 0 || Self::arena_vma_fd(v, s, lo, ro_prot).is_none())
         {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         }
         let page_prot = |addr: u64| -> u32 {
             if want_write && self.mmu.translate(addr, prot::WRITE).is_some() {
@@ -3453,10 +3523,27 @@ impl Mm {
             while run_end < hi && page_prot(run_end) == run_prot {
                 run_end += PAGE_SIZE;
             }
-            ok |= self.arena_mirror_vma_range(s, v, p, run_end, run_prot);
+            match self.arena_mirror_vma_range(s, v, p, run_end, run_prot) {
+                ArenaMirrorStatus::Mirrored => ok = true,
+                ArenaMirrorStatus::Skipped => {}
+                ArenaMirrorStatus::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+            }
             cur = run_end;
         }
-        ok
+        if ok {
+            ArenaMirrorStatus::Mirrored
+        } else {
+            ArenaMirrorStatus::Skipped
+        }
+    }
+
+    fn arena_mirror_present_range_or_demote(&mut self, s: u64, lo: u64, hi: u64, guest_prot: u32) {
+        if self.direct_arena.is_some()
+            && self.arena_mirror_present_range(s, &self.vmas[&s], lo, hi, guest_prot)
+                == ArenaMirrorStatus::OutOfMemory
+        {
+            self.demote_direct_arena_on_enomem(None);
+        }
     }
 
     fn arena_protect_vma(&mut self, s: u64, eff: u32) {
@@ -3488,10 +3575,11 @@ impl Mm {
         self.arena_protect(s, len, eff);
     }
 
-    fn arena_mirror_all_vmas(&self) {
+    fn arena_mirror_all_vmas(&mut self, current: Option<&Arc<TaskSync>>) {
         if self.direct_arena.is_none() {
             return;
         }
+        let mut oom = false;
         for (&s, v) in &self.vmas {
             let p = if v.pages.is_some() {
                 mmu_prot(v.prot)
@@ -3499,27 +3587,35 @@ impl Mm {
                 v.prefill_prot()
             };
             let end = s + v.contents_len().min(v.len);
-            if p != 0 && s < end {
-                self.arena_mirror_present_range(s, v, s, end, p);
+            if p != 0
+                && s < end
+                && self.arena_mirror_present_range(s, v, s, end, p)
+                    == ArenaMirrorStatus::OutOfMemory
+            {
+                oom = true;
+                break;
             }
+        }
+        if oom {
+            self.demote_direct_arena_on_enomem(current);
         }
     }
 
     /// Mirrors present `memfd`-backed CoW `Borrowed` runs overlapping `[lo, hi)` strictly
     /// read-only (`ro`, never writable) into the active Direct Arena so promoted forked children
     /// read inherited parent pages at Tier 2 speed with zero RAM duplication.
-    fn arena_mirror_borrowed_range(&self, lo: u64, hi: u64, ro: u32) -> bool {
+    fn arena_mirror_borrowed_range(&self, lo: u64, hi: u64, ro: u32) -> ArenaMirrorStatus {
         let Some(arena) = &self.direct_arena else {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         };
         let ro = mmu_prot(ro) & !prot::WRITE;
         if ro & prot::READ == 0 {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         }
         let lo = lo.max(GUARD_BYTES);
         let hi = hi.min(arena.usable_end());
         if lo >= hi {
-            return false;
+            return ArenaMirrorStatus::Skipped;
         }
         let cow = self.cow.borrow();
         let mut ok = false;
@@ -3543,11 +3639,21 @@ impl Mm {
                     run_end += PAGE_SIZE;
                 }
                 let fd_off = base_fd_off + (p - b_gva);
-                ok |= arena.mirror_fd(p, run_end - p, fd, fd_off, ro, true);
+                match self
+                    .arena_op_with_relief(|a| a.mirror_fd(p, run_end - p, fd, fd_off, ro, true))
+                {
+                    ArenaOpResult::Ok => ok = true,
+                    ArenaOpResult::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+                    ArenaOpResult::OutOfBounds | ArenaOpResult::HostError => {}
+                }
                 cur = run_end;
             }
         }
-        ok
+        if ok {
+            ArenaMirrorStatus::Mirrored
+        } else {
+            ArenaMirrorStatus::Skipped
+        }
     }
 
     #[inline]
@@ -3749,6 +3855,29 @@ impl Mm {
         true
     }
 
+    fn finish_arena_mirror(
+        &mut self,
+        status: ArenaMirrorStatus,
+        page: u64,
+        need: u32,
+        current: Option<&Arc<TaskSync>>,
+    ) -> ArenaMirrorOutcome {
+        if status == ArenaMirrorStatus::OutOfMemory {
+            self.demote_direct_arena_on_enomem(current);
+            return ArenaMirrorOutcome::NotArena;
+        }
+        if status == ArenaMirrorStatus::Mirrored
+            && self
+                .direct_arena
+                .as_ref()
+                .is_some_and(|a| a.is_mirrored_with_prot(page, PAGE_SIZE, need))
+        {
+            ArenaMirrorOutcome::Mirrored
+        } else {
+            ArenaMirrorOutcome::Unmirrorable
+        }
+    }
+
     pub(crate) fn ensure_arena_mirrored_for(
         &mut self,
         addr: u64,
@@ -3811,26 +3940,16 @@ impl Mm {
                 let hi = ((page | (LEAF_SPAN - 1)) + 1)
                     .min(end)
                     .min(arena.usable_end());
-                return if self.arena_mirror_borrowed_range(lo, hi, ro)
-                    && arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
-                {
-                    ArenaMirrorOutcome::Mirrored
-                } else {
-                    ArenaMirrorOutcome::Unmirrorable
-                };
+                let status = self.arena_mirror_borrowed_range(lo, hi, ro);
+                return self.finish_arena_mirror(status, page, need, current);
             }
             if is_lent {
                 if need & prot::WRITE != 0 {
                     return ArenaMirrorOutcome::Unmirrorable;
                 }
                 let ro = Self::read_only(v);
-                return if self.arena_mirror_present_range(s, v, page, page + PAGE_SIZE, ro)
-                    && arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
-                {
-                    ArenaMirrorOutcome::Mirrored
-                } else {
-                    ArenaMirrorOutcome::Unmirrorable
-                };
+                let status = self.arena_mirror_present_range(s, v, page, page + PAGE_SIZE, ro);
+                return self.finish_arena_mirror(status, page, need, current);
             }
         } else if v.is_memfd_private_file()
             && v.pages.is_none()
@@ -3860,13 +3979,8 @@ impl Mm {
         };
         let lo = (page & !(span - 1)).max(s).max(GUARD_BYTES);
         let hi = ((page | (span - 1)) + 1).min(end).min(arena.usable_end());
-        if self.arena_mirror_present_range(s, v, lo, hi, effective)
-            && arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
-        {
-            ArenaMirrorOutcome::Mirrored
-        } else {
-            ArenaMirrorOutcome::Unmirrorable
-        }
+        let status = self.arena_mirror_present_range(s, v, lo, hi, effective);
+        self.finish_arena_mirror(status, page, need, current)
     }
 
     #[cfg(test)]
@@ -5025,10 +5139,8 @@ impl Mm {
         self.mmu
             .protect_shared(s, v.len, ro)
             .expect("eager anonymous entries");
-        let demote = self
-            .direct_arena
-            .as_ref()
-            .is_some_and(|arena| !arena.protect(s, v.len, ro));
+        let demote = self.direct_arena.is_some()
+            && self.arena_op_with_relief(|a| a.protect(s, v.len, ro)) != ArenaOpResult::Ok;
         self.shootdown();
         // Sample again after the shootdown to catch a store through a cached writable entry.
         if v.was_written() {
@@ -5036,8 +5148,8 @@ impl Mm {
             self.mmu
                 .protect_shared(s, v.len, p)
                 .expect("eager anonymous entries");
-            if let Some(arena) = &self.direct_arena {
-                let _ = arena.protect(s, v.len, p);
+            if self.direct_arena.is_some() {
+                let _ = self.arena_op_with_relief(|a| a.protect(s, v.len, p));
             }
         }
         v.probe_writes.set(false);
@@ -5502,9 +5614,8 @@ impl Mm {
         v.file_len += grow;
         self.put_vma(page, v);
         self.arena_evict_retained(page, grow);
-        if self.direct_arena.is_some() && grow <= EAGER_MAX && prefill_p != 0 {
-            let v = &self.vmas[&page];
-            self.arena_mirror_vma_range(page, v, page, page + grow, prefill_p);
+        if grow <= EAGER_MAX && prefill_p != 0 {
+            self.arena_mirror_vma_range_or_demote(page, page, page + grow, prefill_p);
         }
         self.join_anon_vmas_at(page);
         true
@@ -7053,10 +7164,9 @@ impl Mm {
         if self.ensure_arena_covers(start.saturating_add(len)) == ArenaCover::Covered {
             self.arena_evict_retained(end, grow);
             if self.direct_arena.is_some() && added != 0 && added <= EAGER_MAX {
-                let v = &self.vmas[&start];
-                let prefill_p = v.prefill_prot();
+                let prefill_p = self.vmas[&start].prefill_prot();
                 if prefill_p != 0 {
-                    self.arena_mirror_vma_range(start, v, end, end + added, prefill_p);
+                    self.arena_mirror_vma_range_or_demote(start, end, end + added, prefill_p);
                 }
             }
         }
@@ -7612,9 +7722,8 @@ impl Mm {
         v.file_len += grow;
         if self.ensure_arena_covers(end.saturating_add(grow)) == ArenaCover::Covered {
             self.arena_evict_retained(end, grow);
-            if self.direct_arena.is_some() && grow <= EAGER_MAX && prefill_p != 0 {
-                let v = &self.vmas[&s];
-                self.arena_mirror_vma_range(s, v, end, end + grow, prefill_p);
+            if grow <= EAGER_MAX && prefill_p != 0 {
+                self.arena_mirror_vma_range_or_demote(s, end, end + grow, prefill_p);
             }
         }
         self.join_anon_vmas_at(end + grow);
@@ -7977,8 +8086,7 @@ impl Mm {
                 }
                 if was_none {
                     if eager != 0 {
-                        let v = &self.vmas[&s];
-                        self.arena_mirror_present_range(s, v, s, s + eager, eff);
+                        self.arena_mirror_present_range_or_demote(s, s, s + eager, eff);
                     }
                 } else {
                     self.arena_protect_vma(s, eff);
@@ -8507,20 +8615,63 @@ fn unmap_or_clear_superpages(mmu: &mut Mmu, gva: u64, len: u64) -> std::ops::Ran
     }
 }
 
+/// Runs a host-VMA Direct Arena operation (`mirror_fd`, `protect`, `unmirror`,
+/// `evict_retained_range`), relieving `ENOMEM` (`vm.max_map_count`) pressure by first flushing
+/// this lease's own `retained` `PROT_NONE` slabs and then reversibly evicting cold sleeping
+/// arena owners via [`direct_arena::evict_for_vma_pressure`], retrying after each step.
+fn arena_op_with_relief_parts(
+    arena: &ArenaLease,
+    owners: Option<&Rc<RefCell<ArenaOwners>>>,
+    mm_id: u64,
+    mut op: impl FnMut(&ArenaLease) -> ArenaOpResult,
+) -> ArenaOpResult {
+    let mut res = op(arena);
+    if res != ArenaOpResult::OutOfMemory {
+        return res;
+    }
+    if arena.evict_all_retained() > 0 {
+        res = op(arena);
+        if res != ArenaOpResult::OutOfMemory {
+            return res;
+        }
+    }
+    if let Some(owners) = owners {
+        let now_ms = direct_arena::monotonic_ms();
+        while direct_arena::evict_for_vma_pressure(owners, mm_id, now_ms) {
+            res = op(arena);
+            if res != ArenaOpResult::OutOfMemory {
+                return res;
+            }
+        }
+    }
+    res
+}
+
 /// Unmaps `[addr, addr + len)` via [`unmap_or_clear_superpages`] and unmirrors both `[addr,
-/// addr + len)` and any widened cleared 2 MiB superpage range from `arena`. Returns `false` if
-/// any `arena.unmirror` call failed (caller must demote the Direct Arena).
-fn unmap_and_unmirror(mmu: &mut Mmu, arena: Option<&ArenaLease>, addr: u64, len: u64) -> bool {
+/// addr + len)` and any widened cleared 2 MiB superpage range from `arena`, relieving host
+/// `ENOMEM` pressure via [`arena_op_with_relief_parts`]. Returns `false` if any `arena.unmirror`
+/// call still failed (caller must demote the Direct Arena).
+fn unmap_and_unmirror(
+    mmu: &mut Mmu,
+    arena: Option<&ArenaLease>,
+    owners: Option<&Rc<RefCell<ArenaOwners>>>,
+    mm_id: u64,
+    addr: u64,
+    len: u64,
+) -> bool {
     let mut ok = true;
     if let Some(arena) = arena
-        && !arena.unmirror(addr, len)
+        && arena_op_with_relief_parts(arena, owners, mm_id, |a| a.unmirror(addr, len))
+            != ArenaOpResult::Ok
     {
         ok = false;
     }
     let cleared = unmap_or_clear_superpages(mmu, addr, len);
     if (cleared.start < addr || cleared.end > addr + len)
         && let Some(arena) = arena
-        && !arena.unmirror(cleared.start, cleared.end - cleared.start)
+        && arena_op_with_relief_parts(arena, owners, mm_id, |a| {
+            a.unmirror(cleared.start, cleared.end - cleared.start)
+        }) != ArenaOpResult::Ok
     {
         ok = false;
     }
@@ -8906,7 +9057,14 @@ impl Mm {
         // Unmapping expires page watches. After the shootdown, guest accesses must refault
         // under the BKL before they can reach the backing again.
         for &(s, lo, hi) in &ranges {
-            if !unmap_and_unmirror(&mut self.mmu, self.direct_arena.as_ref(), lo, hi - lo) {
+            if !unmap_and_unmirror(
+                &mut self.mmu,
+                self.direct_arena.as_ref(),
+                self.direct_arenas.as_ref(),
+                self.id,
+                lo,
+                hi - lo,
+            ) {
                 self.demote_direct_arena();
             }
             let v = &self.vmas[&s];
@@ -10105,7 +10263,14 @@ impl Mm {
                 continue;
             }
             let (addr, len) = (start + extent, old - extent);
-            if !unmap_and_unmirror(&mut self.mmu, self.direct_arena.as_ref(), addr, len) {
+            if !unmap_and_unmirror(
+                &mut self.mmu,
+                self.direct_arena.as_ref(),
+                self.direct_arenas.as_ref(),
+                self.id,
+                addr,
+                len,
+            ) {
                 arena_failed = true;
             }
             if v.prot & prot::EXEC != 0 {
@@ -11332,8 +11497,7 @@ impl Mm {
         // unmirrored rather than installing a stale `MAP_PRIVATE` mirror of `fd`.
         let arena_eager = v.arena_eager_len(p);
         if v.region.is_memfd() && arena_eager != 0 {
-            let v = &self.vmas[&start];
-            self.arena_mirror_present_range(start, v, start, start + arena_eager, p);
+            self.arena_mirror_present_range_or_demote(start, start, start + arena_eager, p);
         }
         // Other threads' TLBs may still hold stale translations: release only after the shootdown
         self.graveyard.push(old);
@@ -11601,19 +11765,24 @@ impl Mm {
             && v.prot & prot::WRITE != 0;
         self.put_vma(start, v);
         if self.ensure_arena_covers(v_end) == ArenaCover::Covered && self.direct_arena.is_some() {
-            let mirrored = if eager != 0 && !skip_eager_ro_anon {
+            let status = if eager != 0 && !skip_eager_ro_anon {
                 let v = &self.vmas[&start];
                 self.arena_mirror_vma_range(start, v, start, start + eager, prefill_p)
             } else {
-                false
+                ArenaMirrorStatus::Skipped
             };
-            if !mirrored {
-                // Ensure a peeked or overlapped retained entry is not left pinned under a live VMA
-                // when eager mirroring is skipped or unmirrorable (e.g. mergeable unwritten
-                // neighbor, PROT_NONE, PROT_EXEC, tmpfs, vvar, or GPU mapping).
-                self.arena_evict_retained(start, v_end - start);
-            } else if eager < v_end - start {
-                self.arena_evict_retained(start + eager, v_end - (start + eager));
+            match status {
+                ArenaMirrorStatus::OutOfMemory => self.demote_direct_arena_on_enomem(None),
+                ArenaMirrorStatus::Skipped => {
+                    // Ensure a peeked or overlapped retained entry is not left pinned under a live
+                    // VMA when eager mirroring is skipped or unmirrorable (e.g. mergeable
+                    // unwritten neighbor, PROT_NONE, PROT_EXEC, tmpfs, vvar, or GPU mapping).
+                    self.arena_evict_retained(start, v_end - start);
+                }
+                ArenaMirrorStatus::Mirrored if eager < v_end - start => {
+                    self.arena_evict_retained(start + eager, v_end - (start + eager));
+                }
+                ArenaMirrorStatus::Mirrored => {}
             }
         }
         Ok(())
@@ -11664,9 +11833,8 @@ impl Mm {
         self.put_vma(start, v);
         if self.ensure_arena_covers(end) == ArenaCover::Covered {
             self.arena_evict_retained(start, end - start);
-            if self.direct_arena.is_some() && eager != 0 {
-                let v = &self.vmas[&start];
-                self.arena_mirror_present_range(start, v, start, start + eager, prefill_p);
+            if eager != 0 {
+                self.arena_mirror_present_range_or_demote(start, start, start + eager, prefill_p);
             }
         }
         self.join_anon_vmas_at(start);
@@ -12019,6 +12187,30 @@ enum ArenaCover {
     Covered,
     /// Live arena grew/relocated to a larger buddy block and re-mirrored all present VMAs.
     Grew,
+}
+
+/// Outcome of mirroring guest ranges into a Direct Arena via [`Mm::arena_mirror_vma_range`],
+/// [`Mm::arena_mirror_present_range`], or [`Mm::arena_mirror_borrowed_range`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArenaMirrorStatus {
+    /// All attempted mirror calls succeeded (and at least one range was mirrored).
+    Mirrored,
+    /// Range was skipped or unmirrorable without hitting host `ENOMEM`.
+    Skipped,
+    /// Host `mmap` returned `ENOMEM` even after flushing retained slabs and evicting all
+    /// eligible sleeping arena owners; `&mut self` callers should demote this process to Tier 1.
+    OutOfMemory,
+}
+
+impl ArenaMirrorStatus {
+    #[inline]
+    fn from_op(res: ArenaOpResult) -> Self {
+        match res {
+            ArenaOpResult::Ok => Self::Mirrored,
+            ArenaOpResult::OutOfMemory => Self::OutOfMemory,
+            ArenaOpResult::OutOfBounds | ArenaOpResult::HostError => Self::Skipped,
+        }
+    }
 }
 
 /// Generations users check before re-entering guest code ([`Mm::sync`]).
@@ -13880,8 +14072,8 @@ impl Mm {
                     // Unmirror any read-only borrowed Direct Arena mapping BEFORE remapping soft
                     // PTEs and returning the loan to the owner; on host unmirror failure roll back
                     // without dropping the loan so the owner cannot overwrite a still-mirrored page.
-                    if let Some(arena) = &self.direct_arena
-                        && !arena.unmirror(at, chunk)
+                    if self.direct_arena.is_some()
+                        && self.arena_op_with_relief(|a| a.unmirror(at, chunk)) != ArenaOpResult::Ok
                     {
                         self.rollback_materialize(&leaves);
                         return Err(Errno::ENOMEM);
@@ -13954,10 +14146,8 @@ impl Mm {
             // If demotion fails, a later write fault retries with the loan gone.
             // Likewise, an arena permission-upgrade failure is benign (the page stays read-only
             // and refaults safely via `ensure_arena_mirrored`).
-            if self.mmu.protect_shared(g, n, full).is_ok()
-                && let Some(arena) = &self.direct_arena
-            {
-                let _ = arena.protect(g, n, full);
+            if self.mmu.protect_shared(g, n, full).is_ok() && self.direct_arena.is_some() {
+                let _ = self.arena_op_with_relief(|a| a.protect(g, n, full));
             }
         }
     }
@@ -15422,7 +15612,7 @@ impl Mm {
         self.direct_arenas = owners;
         self.direct_arena = Some(lease);
         self.arena_ever_attached = true;
-        self.arena_mirror_all_vmas();
+        self.arena_mirror_all_vmas(None);
     }
 
     pub(crate) fn set_arena_activity_for_test(
