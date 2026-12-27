@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: `settings_tier` always lists tiers 3/2/1/0 and disables unsupported Tier 2/3 items with reason labels)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: drained queued service notices sequentially in SettingsFragment and dismissed noticeDialog in onDestroyView)
 
 ## Responsibilities
 
@@ -51,7 +51,7 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 
 - `SettingsFragment.onStart` starts and binds `TerminalService`; `onStop` increments `exportGeneration`, `accountLoad`, and `sourceRequest`, removes the listener, unbinds, clears `service`/`sourceLabel`/`sourceBusy`, and re-renders.
 - On `onServiceConnected`, if `dispatchPendingBackup()` starts a pending backup (`s.startExport(uri)` or `s.startImport(uri)` returning `true`), `SettingsActivity` immediately finishes back to `MainActivity`; otherwise it renders, processes `onNotice()`, loads regular accounts on `appine-accounts` (`Rootfs.regularAccounts` with generation discard), and refreshes package sources.
-- `onMachineReady` re-renders, reloads accounts, and refreshes package sources. `onSettingsChanged` re-renders. `onProgress`, `onRestarting`, and `onExitAll` finish the activity so switches, resets, backups, and restarts display progress in the terminal. `onNotice` (also called from `SettingsActivity.onPrivacyUnlocked`) skips when `Privacy.locked`, takes `service.takeNotice()`, and shows `Toast.LENGTH_LONG` when `notice.toast` is true or a `showPrivate()` OK dialog otherwise.
+- `onMachineReady` re-renders, reloads accounts, and refreshes package sources. `onSettingsChanged` re-renders. `onProgress`, `onRestarting`, and `onExitAll` finish the activity so switches, resets, backups, and restarts display progress in the terminal. `onNotice` (also called from `SettingsActivity.onPrivacyUnlocked`) skips when detached, `Privacy.locked`, or `noticeDialog` is showing, drains `service.takeNotice()` in FIFO order, shows `Toast.LENGTH_LONG` when `notice.toast` is true, and chains one `showPrivate()` OK `noticeDialog` at a time on dismissal (clearing the dismiss listener and dismissing `noticeDialog` in `onDestroyView`).
 - System group rows:
   - Distribution (`settings_distro`): enabled when `switching != null || s.canSwitch`; during a switch offers to cancel download (`cancelSwitch()`), otherwise lets the user pick another `Rootfs.Distro` and confirms destructive switch (showing download size when applicable) via `showPrivate()`.
   - Package source (`settings_package_source`): enabled when `running && sw == null && !sourceBusy`. A serial single-thread executor (`appine-package-source`) reads `Rootfs.packageSources(machine, installed)` on bind, machine ready, and tap; callbacks verify `request == sourceRequest`, `service === s`, and `s.machine == machine`, plus `isResumed && packageSource.isEnabled && !Privacy.locked` before opening the picker. Replacing a custom configuration (`current.mirror == null`) confirms with `distro.sourcesPath` first; stale writes prompt `mirror_changed`.

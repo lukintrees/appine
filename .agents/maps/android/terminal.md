@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 17 claims independently verified — 14 confirmed, 3 partial patched, 0 refuted)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: updated display-switcher glyph reference from `□` to `W`)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: drained queued service notices sequentially in MainActivity and preserved queued service toasts)
 
 ## Responsibilities
 
@@ -40,8 +40,8 @@ Owned Kotlin sources under `android/app/src/main/java/io/github/mthli/appine/`: 
 - `onCreate` applies `DynamicColors.applyToActivityIfAvailable` before `super.onCreate`, records `appliedTheme` and `appliedLight`, sets light/dark status and navigation bar icon appearance via `WindowCompat.getInsetsController`, registers `closeSearchOnBack` and `closeTabListOnBack`, initializes `NotificationPermission`, and restores `keepScreenOn` (`FLAG_KEEP_SCREEN_ON`). `savedFontSize` migrates legacy integer `font_size` (px) into `font_size_dp` (float, default `12f`) at current density, builds `TerminalLayout`, calls `updatePrompts()` and `renderTabs()`, disables decor fitting, sets content view, and observes `files.changes`.
 - `EXTRA_TAB` is read only when `savedInstanceState == null` and `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` is clear; `onNewIntent` replaces the intent, updates `requestedTab`, and calls `showRequestedTab()`.
 - `onStart` checks theme recreation first (returning before binding so `bound` guards `unbindService`), runs `onSettingsChanged()` (`fillWide`, `englishKeyboard` on both `VtView` and `SearchBarView`, `showTabList`), calls `startForegroundService`, and binds `TerminalService` with `BIND_AUTO_CREATE`.
-- `onServiceConnected` records `service`, registers the listener, replays `onMachineReady` (if `machine != 0` or `startError != null`) or `onProgress`, sets `tabBar.setDisplayVisible(s.displayWindowCount > 0)`, and runs `onNotice()`. Progress and start errors hide `VtView` and show `statusBox`; readiness shows `VtView` and selects a session. Unlocked `onNotice` displays a long toast when `notice.toast` is true or a `showPrivate` alert dialog otherwise.
-- `onResume` refreshes prompts and posts `deliverClipboardRead()`. `onPause` clears `shortcutKeys`, closes the tab list, and in privacy mode cancels `toast` and denies any open clipboard question. `onStop` dismisses `portMappingsDialog` and any clipboard question, unregisters, unbinds if `bound`, and clears `service`. `onDestroy` clears `importDialog`'s dismiss listener before dismissing and detaches `layout.screen.attach(null)`.
+- `onServiceConnected` records `service`, registers the listener, replays `onMachineReady` (if `machine != 0` or `startError != null`) or `onProgress`, sets `tabBar.setDisplayVisible(s.displayWindowCount > 0)`, and runs `onNotice()`. Progress and start errors hide `VtView` and show `statusBox`; readiness shows `VtView` and selects a session. Unlocked `onNotice` drains queued notices sequentially while `noticeDialog` is not showing: `notice.toast` displays a non-replacing long toast, while dialog notices open one `showPrivate` `noticeDialog` at a time and chain `onNotice()` on dismissal.
+- `onResume` refreshes prompts and posts `deliverClipboardRead()`. `onPause` clears `shortcutKeys`, closes the tab list, and in privacy mode cancels `activeToasts` and denies any open clipboard question. `onStop` dismisses `portMappingsDialog` and any clipboard question, unregisters, unbinds if `bound`, and clears `service`. `onDestroy` clears `noticeDialog`'s and `importDialog`'s dismiss listeners before dismissing and detaches `layout.screen.attach(null)`.
 
 ### Sessions, tab list, display switcher, and closing
 
@@ -111,7 +111,7 @@ Owned Kotlin sources under `android/app/src/main/java/io/github/mthli/appine/`: 
 - Keep `applyOverrideConfiguration` limited to `uiMode` on forced themes so manifest `configChanges` handles rotation/resize without pinning screen dimensions, and guard `onStart` service binding with `bound` when recreating early for theme changes.
 - Intents carry `VtSession.id`, while list/focus actions pass `VtSession` identity; `currentIndex` is solely for choosing a replacement when `current` closes.
 - Window focus gates `onClipboardRead` claims while an open preview dialog holds focus itself; settling a batch depends on `clipboardQuestion === dialog` identity and `RESUMED && !locked` at dismissal.
-- `showPrivate` protects the dialog window, while `MainActivity` separately checks `Privacy.locked` at every final input, focus, clipboard, link, import, port-copy, and display-launch action; new activity toasts cancel the previous toast and are suppressed while locked.
+- `showPrivate` protects the dialog window, while `MainActivity` separately checks `Privacy.locked` at every final input, focus, clipboard, link, import, port-copy, and display-launch action; interactive toasts cancel prior `activeToasts` while queued service notice toasts preserve earlier ones, and all `activeToasts` are cancelled on privacy pause and suppressed while locked.
 - Resume and unlock gate `importSelected()` and `showImportResult`; `onDestroy` must clear `importDialog`'s dismiss listener before dismissing so configuration recreation can re-present the retained result.
 - Completed `file:` link lookups check `isDestroyed` and `Privacy.locked` on the UI thread regardless of intervening tab switches.
 - Keep placeholder order (`%1$s`, `%2$d`, `^1`, positional port args) and all five `values*/strings.xml` locales synchronized because `lintDebug` treats missing/mismatched translations as errors.

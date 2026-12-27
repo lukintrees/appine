@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 2 external-verification residuals)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: updated Tier 3 bug note to reflect `SettingsFragment` disabling rather than hiding unsupported Tier 3)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: scaled switch download progress for >2 GiB totals, replaced single-slot notice with bounded FIFO NoticeQueue, and passed tier3Supported to tierChangeTarget)
 
 ## Responsibilities
 
@@ -17,7 +17,7 @@ Root: `TerminalService.kt`, `BrowserBridge.kt`, `LanAddresses.kt`, `Settings.kt`
 
 | Type | Role |
 | --- | --- |
-| `TerminalService`, `LocalBinder`, `Listener`, `Notice` | Non-exported `specialUse` service, same-process binder, 15 main-thread UI callbacks (`onProgress`, `onMachineReady`, `onSessionsChanged`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onDisplayWindowsChanged`, `onDisplayFrameRequested`, `onDisplayImeState`, `onDisplayGuestClipboard`, `onExitAll`), and single-slot `Notice(text, toast)` (`takeNotice()`). |
+| `TerminalService`, `LocalBinder`, `Listener`, `Notice`, `NoticeQueue` | Non-exported `specialUse` service, same-process binder, 15 main-thread UI callbacks (`onProgress`, `onMachineReady`, `onSessionsChanged`, `onBell`, `onClipboardRead`, `onOpenUrl`, `onTabStatus`, `onSettingsChanged`, `onNotice`, `onRestarting`, `onDisplayWindowsChanged`, `onDisplayFrameRequested`, `onDisplayImeState`, `onDisplayGuestClipboard`, `onExitAll`), and bounded FIFO `NoticeQueue` (`MAX_SIZE = 16`) of `Notice(text, toast)` (`takeNotice()`). |
 | `ServiceLifecycle` | Main-thread flags (`destroyed`, `starting`, `transitioning`, `booting`, `exiting`, `isIdle`), wake-lock policy check, and post-destroy guards (`completeStart`, `completeTransition`, `finishExit`, `completeExit`). |
 | `StartedKernel`, `prepareStartBridge` | Startup handoff (`handle`, nullable `browser`, `booted`, `gpuAvailable`, `setupError`, `guiAvailable`; `machine == 0L` means unpublished) and helper pairing `BrowserBridge` with `Rootfs.prepareStart`. |
 | `Switch` | Download state (`distro`, `done`, `total`, `cancelled`); `switching` (visible download), `downloader` (unfinished thread), `pendingReplace` (completed choice awaiting start). |
@@ -72,7 +72,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 ### Running policy and notification
 
 - `updateWakeLock` manages non-ref-counted `PARTIAL_WAKE_LOCK` (`appine:keep-awake`): `destroyed -> false`; `backup != null -> true`; `SLEEP -> false`; `ALWAYS -> machine != 0L || transition`; `BUSY -> transition || switching || (machine != 0L && guestActivity.isBusy)`. `GuestActivity` ignores `now < activeAt`, resets grace on `>= 2 s` late delivery, renews on negative or changed CPU samples, and times out after 30 s idle.
-- Notification id 1 title precedence: `exiting` ("Stopping services…"), `machine == 0 && progress != null` (`progress`), `startError != null` ("Cannot start"), `runningSessions == 0 && machine != 0` ("Running in the background"), else running-session count (`Privacy` mode overrides title to "Privacy mode" and bodies to policy label). Actions: cancellable `backup` places Cancel Backup (req 4) before Exit all (req 1); non-cancellable/absent backup keeps Exit all, appends Cancel Download (req 2) on `switching`, and appends policy toggle (req 3) if `!exiting`. Locale changes in `onConfigurationChanged` repost id 1 only when `Notifications.createChannels` returns true.
+- Notification id 1 title precedence: `exiting` ("Stopping services…"), `machine == 0 && progress != null` (`progress`), `startError != null` ("Cannot start"), `runningSessions == 0 && machine != 0` ("Running in the background"), else running-session count (`Privacy` mode overrides title to "Privacy mode" and bodies to policy label). Switch download progress scales `(done, total)` via `downloadProgress` into signed 32-bit `setProgress` bounds without overflow. Actions: cancellable `backup` places Cancel Backup (req 4) before Exit all (req 1); non-cancellable/absent backup keeps Exit all, appends Cancel Download (req 2) on `switching`, and appends policy toggle (req 3) if `!exiting`. Locale changes in `onConfigurationChanged` repost id 1 only when `Notifications.createChannels` returns true.
 
 ### Sessions, guest requests and display forwarding
 
@@ -121,9 +121,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 ## Confirmed bugs / technical debt
 
-- `TerminalService.notification()` casts `sw.total.toInt()` and `sw.done.toInt()` for `Notification.Builder.setProgress`, which overflows if a future distro archive exceeds `Int.MAX_VALUE`.
-- Single-slot `notice` overwrites any unconsumed prior notice (including `toast = true` backup notices) when multiple notices arrive while no UI is attached.
-- `TerminalService.tierChangeTarget` calls `Settings.normalizeTier(requested, tier2Supported)` using the default `tier3Supported = true`, so a programmatic `setTier(3)` on a Tier 3-unsupported host currently triggers a redundant `restart()` before `Settings.setTier` clamps it back to `1` (`SettingsFragment` disables Tier 3 when `!Settings.isTier3Supported()`).
+None.
 
 ## Open questions
 

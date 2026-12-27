@@ -16,6 +16,7 @@ import android.widget.BaseAdapter
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.net.toUri
@@ -170,6 +171,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
     private lateinit var tabList: SwitchPreferenceCompat
     private lateinit var englishKeyboard: SwitchPreferenceCompat
     private lateinit var licenses: Preference
+    private var noticeDialog: AlertDialog? = null
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
@@ -364,6 +366,13 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         sourceBusy = false
         render()
         super.onStop()
+    }
+
+    override fun onDestroyView() {
+        noticeDialog?.setOnDismissListener(null)
+        noticeDialog?.dismiss()
+        noticeDialog = null
+        super.onDestroyView()
     }
 
     /** Never queue an export behind the service worker: the kernel may be stuck on its lock. */
@@ -576,17 +585,28 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     override fun onSettingsChanged() = render()
 
-    /** A backup result (toast) or a failed distro switch (dialog). */
+    /** Service notices: backup results (toasts) or failed switches (dialogs), drained in order. */
     override fun onNotice() {
-        if (Privacy.locked(requireContext())) return
-        val notice = service?.takeNotice() ?: return
-        if (notice.toast) {
-            Toast.makeText(requireContext(), notice.text, Toast.LENGTH_LONG).show()
-        } else {
-            MaterialAlertDialogBuilder(requireContext())
-                .setMessage(notice.text)
-                .setPositiveButton(android.R.string.ok, null)
-                .showPrivate()
+        val ctx = context ?: return
+        if (Privacy.locked(ctx) || noticeDialog?.isShowing == true) return
+        while (true) {
+            val notice = service?.takeNotice() ?: return
+            if (notice.toast) {
+                Toast.makeText(ctx, notice.text, Toast.LENGTH_LONG).show()
+            } else {
+                val dialog = MaterialAlertDialogBuilder(ctx)
+                    .setMessage(notice.text)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .showPrivate()
+                noticeDialog = dialog
+                dialog.setOnDismissListener {
+                    if (noticeDialog === dialog) {
+                        noticeDialog = null
+                        onNotice()
+                    }
+                }
+                return
+            }
         }
     }
 

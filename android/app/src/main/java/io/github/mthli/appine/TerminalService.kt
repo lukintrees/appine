@@ -375,6 +375,30 @@ internal class PeriodicSaveGate(
 }
 
 /**
+ * Bounded FIFO queue of pending user notices ([TerminalService.Notice]) so a newer notice arriving
+ * while no UI is attached does not overwrite an earlier unconsumed one (for example, a backup
+ * toast followed by a startup setup error).
+ */
+internal class NoticeQueue(private val maxSize: Int = MAX_SIZE) {
+    private val pending = ArrayDeque<TerminalService.Notice>()
+
+    val isEmpty: Boolean get() = pending.isEmpty()
+
+    fun add(notice: TerminalService.Notice) {
+        while (pending.size >= maxSize) pending.removeFirst()
+        pending.addLast(notice)
+    }
+
+    fun take(): TerminalService.Notice? = pending.removeFirstOrNull()
+
+    fun clear() = pending.clear()
+
+    companion object {
+        const val MAX_SIZE = 16
+    }
+}
+
+/**
  * The foreground service that holds the guest kernel and all terminal sessions (the android/service
  * map). The sessions' lifecycle hangs on the service, not on an Activity: shells keep running after
  * the Activity is closed. The notification shows the number of sessions and offers "Exit all".
@@ -724,8 +748,8 @@ class TerminalService : Service() {
      */
     private var downloader: Switch? = null
 
-    /** Something to tell the user that has not been told yet ([Listener.onNotice]). */
-    private var notice: Notice? = null
+    /** Pending user notices not yet delivered to a UI ([Listener.onNotice]). */
+    private val notices = NoticeQueue()
 
     /**
      * The next tab's [VtSession.id], counting up from the clock, so a notification still shown
@@ -954,7 +978,9 @@ class TerminalService : Service() {
             val cancel = Notifications.serviceAction(this, 2, ACTION_CANCEL_SWITCH)
             if (!privacyEnabled) {
                 builder.setSubText(getString(R.string.downloading, sw.distro.label, sw.done shr 20, sw.total shr 20))
-                if (sw.total > 0) builder.setProgress(sw.total.toInt(), sw.done.toInt(), false)
+                downloadProgress(sw.done, sw.total)?.let { (max, cur) ->
+                    builder.setProgress(max, cur, false)
+                }
             }
             builder.addAction(Notification.Action.Builder(null, getString(R.string.cancel_download), cancel).build())
         }
@@ -1274,16 +1300,16 @@ class TerminalService : Service() {
     }
 
     /**
-     * Records something to tell the user; a visible UI takes it at once ([takeNotice]), otherwise
-     * it waits for the UI to come back.
+     * Enqueues something to tell the user; a visible UI takes queued notices at once
+     * ([takeNotice]), otherwise they wait in FIFO order for the UI to come back.
      */
     private fun tell(text: String, toast: Boolean = false) {
-        notice = Notice(text, toast)
+        notices.add(Notice(text, toast))
         each { it.onNotice() }
     }
 
-    /** Takes what there is to tell the user (given to one UI only). */
-    fun takeNotice(): Notice? = notice.also { notice = null }
+    /** Takes the next pending user notice (given to one UI only). */
+    fun takeNotice(): Notice? = notices.take()
 
     /** Reads the current kernel's bindings on the worker and delivers the snapshot on main. */
     internal fun portMappings(result: (mappings: List<PortMapping>?, lanIp: String?) -> Unit) {
@@ -1723,7 +1749,12 @@ class TerminalService : Service() {
 
     /** The execution tier was changed in Settings: record it and restart the kernel. */
     fun setTier(value: Int) {
-        val normalized = tierChangeTarget(tier, value, Settings.isTier2Supported()) ?: return
+        val normalized = tierChangeTarget(
+            tier,
+            value,
+            Settings.isTier2Supported(),
+            Settings.isTier3Supported(),
+        ) ?: return
         Settings.setTier(this, normalized)
         restart()
     }
@@ -2247,11 +2278,33 @@ class TerminalService : Service() {
 
         /**
          * Returns the normalized tier to persist and apply, or null when [requested] resolves to
-         * [current] (e.g. requesting Tier 2 on a non-4 KiB device already running Tier 1).
+         * [current] (e.g. requesting Tier 2 on a non-4 KiB device or Tier 3 on an unsupported host
+         * while already running Tier 1).
          */
-        internal fun tierChangeTarget(current: Int, requested: Int, tier2Supported: Boolean): Int? {
-            val normalized = Settings.normalizeTier(requested, tier2Supported)
+        internal fun tierChangeTarget(
+            current: Int,
+            requested: Int,
+            tier2Supported: Boolean,
+            tier3Supported: Boolean,
+        ): Int? {
+            val normalized = Settings.normalizeTier(requested, tier2Supported, tier3Supported)
             return if (normalized == current) null else normalized
+        }
+
+        /**
+         * Scales download byte progress into [Notification.Builder.setProgress]'s signed 32-bit
+         * range without overflowing when [total] exceeds [Int.MAX_VALUE]; returns null when
+         * [total] is unknown (`<= 0`).
+         */
+        internal fun downloadProgress(done: Long, total: Long): Pair<Int, Int>? {
+            if (total <= 0L) return null
+            var max = total
+            var cur = done.coerceIn(0L, total)
+            while (max > Int.MAX_VALUE) {
+                max = max ushr 1
+                cur = cur ushr 1
+            }
+            return max.toInt() to cur.toInt()
         }
 
         /**
