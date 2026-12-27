@@ -4653,23 +4653,29 @@ impl Mm {
     /// of missing until after a demand page fault and saving unfolded blocks to the `.dbt` cache.
     fn prefill_ro_sources(&self, sources: &[appine_engine::DbtSource]) {
         for s in sources {
-            let Some(v) = self.vmas.get(&s.start) else {
-                continue;
-            };
-            if v.ro_prefilled.get() || v.prot & prot::EXEC != 0 || !Self::is_ro_source(v) {
-                continue;
-            }
-            let eager = v.eager_len().min(v.len);
-            if eager > EAGER_MAX || (Self::is_relro_ro(v) && eager > 0) {
-                // SAFETY: `v` is a backed private file VMA whose host mapping stays live for
-                // the lifetime of the VMA, and `eager` is clamped to `file_len` (0 for tmpfs).
-                if unsafe {
-                    self.mmu
-                        .fill_shared(s.start, v.host, eager, mmu_prot(v.prot))
+            let s_end = s.start.saturating_add(s.len);
+            let first = self
+                .vmas
+                .range(..=s.start)
+                .next_back()
+                .filter(|&(&start, v)| start.saturating_add(v.len) > s.start)
+                .map_or(s.start, |(&start, _)| start);
+            for (&start, v) in self.vmas.range(first..s_end) {
+                if v.ro_prefilled.get() || v.prot & prot::EXEC != 0 || !Self::is_ro_source(v) {
+                    continue;
                 }
-                .is_ok()
+                let eager = v.eager_len().min(v.len);
+                if eager > EAGER_MAX
+                    || (s.len > EAGER_MAX && eager > 0)
+                    || (Self::is_relro_ro(v) && eager > 0)
                 {
-                    v.ro_prefilled.set(true);
+                    // SAFETY: `v` is a backed private file VMA whose host mapping stays live for
+                    // the lifetime of the VMA, and `eager` is clamped to `file_len` (0 for tmpfs).
+                    if unsafe { self.mmu.fill_shared(start, v.host, eager, mmu_prot(v.prot)) }
+                        .is_ok()
+                    {
+                        v.ro_prefilled.set(true);
+                    }
                 }
             }
         }
@@ -7490,6 +7496,9 @@ impl Mm {
             if Self::is_ro_source(&v)
                 || self.overlaps_group_ro(s, v.len)
                 || self.overlaps_group_ro(new, v.len)
+                || (!self.deferred_relro_spans.is_empty()
+                    && v.backing == Backing::PrivateFile
+                    && v.prot & prot::WRITE != 0)
             {
                 self.ro_changed = true;
             }
@@ -23995,5 +24004,212 @@ pub(crate) mod tests {
         }
         assert!(child.borrow().maps_ino(eph1));
         check(&child.borrow());
+    }
+
+    #[test]
+    fn prefill_ro_sources_fills_trailing_coalesced_sub_vmas() {
+        use std::os::fd::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!(
+            "appine-ro-prefill-coalesced-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("lib.so");
+        let file_len = 4 * 1024 * 1024_usize;
+        let data = vec![0x5a_u8; file_len];
+        std::fs::write(&file_path, &data).unwrap();
+        let f = std::fs::File::open(&file_path).unwrap();
+        let fd = f.as_raw_fd();
+
+        // Case 1: executable head VMA followed contiguously by a > EAGER_MAX `.rodata` VMA.
+        // `ro_sources_with_exec` coalesces both into one `DbtSource` starting at `TEXT_VA`;
+        // `prefill_ro_sources` must still walk into and prefill the trailing `.rodata` VMA.
+        let mut mm = Mm::new();
+        const TEXT_VA: u64 = 0x2000_0000;
+        const RODATA_VA: u64 = TEXT_VA + PAGE_SIZE;
+        const RODATA_LEN: u64 = 2 * 1024 * 1024;
+        mm.mmap(
+            TEXT_VA,
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+            flags::MAP_PRIVATE | flags::MAP_FIXED,
+            Some((fd, 0, false)),
+        )
+        .unwrap();
+        mm.mmap(
+            RODATA_VA,
+            RODATA_LEN,
+            prot::READ,
+            flags::MAP_PRIVATE | flags::MAP_FIXED,
+            Some((fd, PAGE_SIZE, false)),
+        )
+        .unwrap();
+        for (&start, v) in mm.vmas.iter_mut() {
+            v.file_id = Some((77, 8801, start - TEXT_VA));
+            v.content = Some((1234, file_len as u64));
+            v.disk_content = Some((1234, 1234, file_len as u64));
+        }
+
+        let ro = mm.ro_sources();
+        assert_eq!(ro.len(), 1, "contiguous .text + .rodata must coalesce");
+        assert_eq!(ro[0].start, TEXT_VA);
+        assert_eq!(ro[0].len, PAGE_SIZE + RODATA_LEN);
+        assert!(
+            mm.mmu.translate(RODATA_VA, prot::READ).is_none(),
+            "> EAGER_MAX .rodata starts unmapped before prefill_ro_sources"
+        );
+        mm.prefill_ro_sources(&ro);
+        assert!(mm.vmas[&RODATA_VA].ro_prefilled.get());
+        assert!(mm.mmu.translate(RODATA_VA, prot::READ).is_some());
+        assert!(
+            mm.mmu
+                .translate(RODATA_VA + RODATA_LEN - PAGE_SIZE, prot::READ)
+                .is_some()
+        );
+
+        // Case 2: two adjacent split <= EAGER_MAX `.rodata` sub-VMAs totaling > EAGER_MAX
+        // (split from an un-faulted 2 MiB VMA) must both be prefilled.
+        const SPLIT_VA: u64 = 0x2400_0000;
+        const HALF: u64 = 768 * 1024;
+        mm.mmap(
+            SPLIT_VA,
+            2 * 1024 * 1024,
+            prot::READ,
+            flags::MAP_PRIVATE | flags::MAP_FIXED,
+            Some((fd, PAGE_SIZE, false)),
+        )
+        .unwrap();
+        mm.munmap(SPLIT_VA + 2 * HALF, 2 * 1024 * 1024 - 2 * HALF)
+            .unwrap();
+        mm.split_at(SPLIT_VA + HALF);
+        for (&start, v) in mm.vmas.range_mut(SPLIT_VA..SPLIT_VA + 2 * HALF) {
+            v.file_id = Some((77, 8801, PAGE_SIZE + (start - SPLIT_VA)));
+            v.content = Some((1234, file_len as u64));
+            v.disk_content = Some((1234, 1234, file_len as u64));
+            v.ro_prefilled.set(false);
+        }
+        assert!(mm.mmu.translate(SPLIT_VA, prot::READ).is_none());
+        assert!(mm.mmu.translate(SPLIT_VA + HALF, prot::READ).is_none());
+        let ro2 = mm.ro_sources();
+        mm.prefill_ro_sources(&ro2);
+        assert!(mm.vmas[&SPLIT_VA].ro_prefilled.get());
+        assert!(mm.vmas[&(SPLIT_VA + HALF)].ro_prefilled.get());
+        assert!(mm.mmu.translate(SPLIT_VA, prot::READ).is_some());
+        assert!(mm.mmu.translate(SPLIT_VA + HALF, prot::READ).is_some());
+
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_range_of_writable_private_file_promotes_ungrouped_deferred_relro() {
+        use std::os::fd::AsRawFd;
+
+        if !appine_engine::Dbt::is_supported() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "appine-move-range-deferred-relro-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("prog.elf");
+        let mut bytes = vec![0u8; (2 * PAGE_SIZE) as usize];
+        // TEXT page at offset 0: ADRP x0, +1 page (0xb000_0000), LDR x1, [x0], SVC #0.
+        for (i, w) in [0xb000_0000_u32, 0xf940_0001, 0xd400_0001]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        std::fs::write(&file_path, &bytes).unwrap();
+        let f = std::fs::File::open(&file_path).unwrap();
+        let fd = f.as_raw_fd();
+
+        const EXE_INO: u64 = 9941;
+        const TEXT_VA: u64 = 0x3000_0000;
+        const RELRO_VA: u64 = TEXT_VA + PAGE_SIZE;
+        const MOVED_VA: u64 = 0x3100_0000;
+
+        let map_elf = |mm: &mut Mm| {
+            mm.mmap(
+                TEXT_VA,
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+                flags::MAP_PRIVATE | flags::MAP_FIXED,
+                Some((fd, 0, false)),
+            )
+            .unwrap();
+            mm.mmap(
+                RELRO_VA,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                flags::MAP_PRIVATE | flags::MAP_FIXED,
+                Some((fd, PAGE_SIZE, false)),
+            )
+            .unwrap();
+            for (&start, v) in mm.vmas.iter_mut() {
+                v.file_id = Some((78, EXE_INO, start - TEXT_VA));
+                v.content = Some((4321, bytes.len() as u64));
+                v.disk_content = Some((4321, 4321, bytes.len() as u64));
+            }
+            mm.ro_changed = true;
+        };
+
+        appine_engine::trim_dbt_pool();
+        let groups: CodeGroups = RefCell::new(Vec::new());
+
+        // 1. Seed a warm-pool DbtSpace carrying a GNU_RELRO span at RELRO_VA.
+        {
+            let mut mm1 = Mm::new();
+            mm1.exe = Some(EXE_INO);
+            map_elf(&mut mm1);
+            let cs1 = mm1.code_space(&groups, None).unwrap();
+            mm1.write(
+                UserSlice::new(RELRO_VA, 8),
+                &0x1122_3344_5566_7788_u64.to_le_bytes(),
+            )
+            .unwrap();
+            mm1.mprotect(RELRO_VA, PAGE_SIZE, prot::READ).unwrap();
+            mm1.sync_except(None);
+            let mut dbt1 = appine_engine::Dbt::attach(&cs1.space, cs1.tag).unwrap();
+            let mut cpu1 = unsafe { appine_engine::Cpu::new(&mm1.mmu) };
+            cpu1.state_mut().pc = TEXT_VA;
+            assert_eq!(dbt1.run(&mut cpu1), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu1.state().x[1], 0x1122_3344_5566_7788);
+            drop(dbt1);
+            drop(cs1);
+        }
+
+        // 2. Attach an ungrouped Mm (`code_group == None`) reusing that warm-pool space while
+        //    RELRO_VA is still writable -> enters `private_only` with `deferred_relro_spans`.
+        let mut mm2 = Mm::new();
+        mm2.exe = Some(EXE_INO);
+        mm2.unshareable = true;
+        map_elf(&mut mm2);
+        let cs2 = mm2.code_space(&groups, None).unwrap();
+        assert!(mm2.code_group.is_none());
+        assert!(cs2.private_only);
+        assert!(!mm2.deferred_relro_spans.is_empty());
+
+        // 3. Moving the writable PrivateFile VMA out of RELRO_VA via `move_range` must set
+        //    `ro_changed`, allowing `sync_except` to clear `deferred_relro_spans` and promote.
+        let sp_gen0 = mm2.generations().space.load(Ordering::SeqCst);
+        let moved = mm2
+            .mremap(RELRO_VA, PAGE_SIZE, PAGE_SIZE, true, Some(MOVED_VA))
+            .unwrap();
+        assert_eq!(moved, MOVED_VA);
+        assert!(mm2.ro_changed);
+        mm2.sync_except(None);
+        assert!(mm2.deferred_relro_spans.is_empty());
+        assert_eq!(mm2.generations().space.load(Ordering::SeqCst), sp_gen0 + 1);
+        let cs2_promoted = mm2.code_space(&groups, None).unwrap();
+        assert!(!cs2_promoted.private_only);
+
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
