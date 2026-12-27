@@ -620,10 +620,6 @@ struct appine_dbt {
     /* Verified immutable read-only (non-writable, never-written private file) mappings eligible
      * for compile-time .rodata constant folding (appine_dbt_set_ro_sources). */
     struct immutable_sources *ro_immutable;
-    /* Default Direct Arena window set by compatibility wrapper appine_dbt_new_arena() (0 = none;
-     * inherited by attached threads and overridable per-thread via appine_dbt_set_arena()). */
-    uint64_t default_arena_base;
-    uint64_t default_arena_size;
     /* Lazily mapped sorted fault-recovery table (ARENA_FAULT_MAX entries) for Direct Arena mode. */
     struct appine_arena_fault_entry *arena_faults;
     _Atomic size_t arena_fault_count;

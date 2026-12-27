@@ -156,7 +156,7 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
    - Micro-benchmark gate (`appine-bench`, Apple Silicon Linux VM, best of 5 runs, Tier 2 Phase 1 vs baseline `b3dfd8dd` immediate `ORR`, byte-identical output):
      - `DefaultArena` vs `ORR`: `sha256` `-0.95%` (`0.314s` vs `0.317s`), `lz` `-1.67%` (`0.353s` vs `0.359s`), `sort` `+0.26%` (`0.382s` vs `0.381s`), `crc32` `+0.44%` (`0.455s` vs `0.453s`), `vm` `-5.54%` (`0.375s` vs `0.397s`).
      - `GoArena` vs `ORR`: `sha256` `+0.31%` (`0.319s` vs `0.318s`), `lz` `-1.42%` (`0.347s` vs `0.352s`), `sort` `+0.98%` (`0.414s` vs `0.410s`), `crc32` `0.00%` (`0.452s` vs `0.452s`), `vm` `-5.78%` (`0.375s` vs `0.398s`).
-   - Note: compile-time `arena_ok_mask` / unchecked `M_LITERAL` fast paths were tightened to `APPINE_DIRECT_ARENA_MIN_SIZE` (`4 GiB`), with runtime `bic ..., ARENA_MASK` checks for `>= 4 GiB` `M_LITERAL`s and `TRACE_HOIST_CONST` groups; `appine_dbt_new_arena` / `DbtSpace::new_with_arena` remains as a thin compatibility wrapper until Phase 2 lands.
+   - Note: compile-time `arena_ok_mask` / unchecked `M_LITERAL` fast paths were tightened to `APPINE_DIRECT_ARENA_MIN_SIZE` (`4 GiB`), with runtime `bic ..., ARENA_MASK` checks for `>= 4 GiB` `M_LITERAL`s and `TRACE_HOIST_CONST` groups. The transitional `appine_dbt_new_arena` / `appine_dbt_arena_base` / `DbtSpace::{new_with_arena, arena_base}` compatibility wrapper has since been removed and all engine tests migrated to `DbtSpace::new` + `Dbt::set_arena`.
 
 ---
 

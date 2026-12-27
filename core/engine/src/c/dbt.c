@@ -1394,13 +1394,6 @@ static void release(struct appine_dbt *d)
     dbt_zfree(d, sizeof(*d));
 }
 
-static enum appine_dbt_regs arena_regs_for(enum appine_dbt_regs regs)
-{
-    if (regs == APPINE_DBT_REGS_GO || regs == APPINE_DBT_REGS_GO_ARENA)
-        return APPINE_DBT_REGS_GO_ARENA;
-    return APPINE_DBT_REGS_DEFAULT_ARENA;
-}
-
 /* Validate a dynamic Direct Arena host VA window: either `(0, 0)` (unbound) or a 4 KiB-aligned
  * `base` with power-of-two `size` in `[4 GiB, 2^48]` and room for ±64 KiB guard bands. */
 static bool valid_arena_window(uint64_t base, uint64_t size)
@@ -1481,8 +1474,6 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
             }
             dbt_emit_routines(d);
         }
-        d->default_arena_base = 0;
-        d->default_arena_size = 0;
         dbt_refresh_arena_ctx(d);
         d->startup_gen = d->generation;
         d->startup_shared_words = 0;
@@ -1528,28 +1519,6 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     pool.all = d;
     pthread_mutex_unlock(&pool.lock);
     return d;
-}
-
-struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
-                                        uint64_t arena_base)
-{
-    if (!dbt_valid_regs(regs))
-        return NULL;
-    if (arena_base == 0)
-        return appine_dbt_new(key, regs);
-    if (!valid_arena_window(arena_base, APPINE_DIRECT_ARENA_SIZE))
-        return NULL;
-    struct appine_dbt *d = appine_dbt_new(key, arena_regs_for(regs));
-    if (!d)
-        return NULL;
-    d->default_arena_base = arena_base;
-    d->default_arena_size = APPINE_DIRECT_ARENA_SIZE;
-    return d;
-}
-
-uint64_t appine_dbt_arena_base(const struct appine_dbt *d)
-{
-    return d ? d->default_arena_base : 0;
 }
 
 /*
@@ -1971,8 +1940,8 @@ static struct appine_dbt_thread *attach_impl(struct appine_dbt *d, unsigned tag,
     t->d = d;
     t->tag = tag & TAG_MASK;
     t->private_only = private_only;
-    t->arena_base = d->default_arena_base;
-    t->arena_size = d->default_arena_size;
+    t->arena_base = 0;
+    t->arena_size = 0;
     t->cpu = NULL;
     t->parked = false;
     t->leaf_reject_d = NULL;
@@ -4420,21 +4389,6 @@ struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs)
     (void)key;
     (void)regs;
     return NULL;
-}
-
-struct appine_dbt *appine_dbt_new_arena(uint64_t key, enum appine_dbt_regs regs,
-                                        uint64_t arena_base)
-{
-    (void)key;
-    (void)regs;
-    (void)arena_base;
-    return NULL;
-}
-
-uint64_t appine_dbt_arena_base(const struct appine_dbt *d)
-{
-    (void)d;
-    return 0;
 }
 
 void appine_dbt_free(struct appine_dbt *d, uint64_t key)

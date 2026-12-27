@@ -374,11 +374,11 @@ static inline bool mem_write(struct appine_cpu *cpu, uint64_t va, const void *in
  * `host_word_off` for lock-free, async-signal-safe O(log N) lookup inside guard.c's SIGSEGV
  * handler. */
 #define APPINE_DIRECT_ARENA_MIN_SIZE (UINT64_C(4) << 30)
-#define APPINE_DIRECT_ARENA_SIZE (UINT64_C(32) << 30)
 #define APPINE_DIRECT_ARENA_GUARD (UINT64_C(64) << 10)
-_Static_assert(APPINE_DIRECT_ARENA_MIN_SIZE <= APPINE_DIRECT_ARENA_SIZE &&
+_Static_assert(APPINE_DIRECT_ARENA_MIN_SIZE > APPINE_DIRECT_ARENA_GUARD &&
+                   APPINE_DIRECT_ARENA_MIN_SIZE <= (UINT64_C(1) << APPINE_VA_BITS) &&
                    (APPINE_DIRECT_ARENA_MIN_SIZE & (APPINE_DIRECT_ARENA_MIN_SIZE - 1)) == 0,
-               "APPINE_DIRECT_ARENA_MIN_SIZE must be a power of two <= APPINE_DIRECT_ARENA_SIZE");
+               "APPINE_DIRECT_ARENA_MIN_SIZE must be a power of two within guest VA range");
 #define ARENA_FAULT_WRITE (1u << 0)
 #define ARENA_FAULT_FAST_LOOP (1u << 1)
 #define ARENA_FAST_FIXUP_MAX_PINS 6u

@@ -13658,6 +13658,12 @@ impl DirectArenaReservation {
         };
         assert_eq!(ptr, addr);
     }
+
+    fn attach(&self, space: &std::sync::Arc<DbtSpace>) -> Dbt {
+        let mut dbt = Dbt::attach(space, 0).unwrap();
+        assert!(unsafe { dbt.set_arena(self.base, self.size as u64) });
+        dbt
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -13759,18 +13765,19 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
 
     // Unaligned bases, bases lacking lower/upper 64 KiB guard room, and overflow must be rejected;
     // arbitrary 4 KiB-aligned bases (including non-ORR bitmasks like 0x50_0000_0000) are accepted.
-    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x40_0000_0001) }.is_none());
-    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x1000) }.is_none());
-    assert!(
-        unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, u64::MAX - (32 << 30) + 1) }
-            .is_none()
-    );
-    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x50_0000_0000) }.is_some());
+    {
+        let probe_space = DbtSpace::new(0, DbtRegs::DefaultArena).expect("direct arena space");
+        let mut probe = Dbt::attach(&probe_space, 0).unwrap();
+        let win_32g = DirectArenaReservation::SIZE as u64;
+        assert!(!unsafe { probe.set_arena(0x40_0000_0001, win_32g) });
+        assert!(!unsafe { probe.set_arena(0x1000, win_32g) });
+        assert!(!unsafe { probe.set_arena(u64::MAX - win_32g + 1, win_32g) });
+        assert!(unsafe { probe.set_arena(0x50_0000_0000, win_32g) });
+    }
 
     let arena = DirectArenaReservation::reserve();
-    let arena_base = arena.base;
 
-    // Back 4 guest pages with a shared memfd mirrored into [arena_base + DATA_GVA, ...).
+    // Back 4 guest pages with a shared memfd mirrored into [arena.base + DATA_GVA, ...).
     const DATA_PAGES: usize = 4;
     const DATA_GVA: u64 = 0x10_0000;
     let memfd = SharedMemfd::new(c"direct-arena-test", DATA_PAGES);
@@ -13783,10 +13790,9 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
     );
     let data_len = DATA_PAGES * PAGE_SIZE as usize;
 
-    for regs in [DbtRegs::Default, DbtRegs::Go] {
-        let space =
-            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
-        assert_eq!(space.arena_base(), arena_base);
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let space = DbtSpace::new(0, regs).expect("direct arena space");
+        assert!(space.uses_arena());
         // Regression test: registered memops on a Direct Arena space with n == 0 (< 32) skip the
         // in-cache memop stub cleanly and never spin on STALE in prepare_block/valid_prep.
         space.set_memops(&[DbtMemop {
@@ -13794,7 +13800,7 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
             kind: MEMOP_MEMCPY,
             reserved: 0,
         }]);
-        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let mut dbt = arena.attach(&space);
 
         let mut g = Guest::new();
         unsafe {
@@ -13987,8 +13993,7 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
     }
 
     // 5. Multi-threaded 8-thread concurrent LSE atomic LDADDAL on the same Direct Arena slot!
-    let space = unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, arena_base) }
-        .expect("mt arena space");
+    let space = DbtSpace::new(0, DbtRegs::DefaultArena).expect("mt arena space");
     let mmu = Mmu::new();
     let mut code_page = vec![0u32; PAGE_SIZE as usize / 4];
     // Loop: x1 iterations of `ldaddal x2, xzr, [x0]`; subs x1, x1, #1; b.ne -8; svc #0
@@ -14030,9 +14035,10 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
     std::thread::scope(|sc| {
         for _ in 0..THREADS {
             let sp = space.clone();
+            let arena_ref = &arena;
             let mmu_ptr = &mmu as *const Mmu as usize;
             sc.spawn(move || {
-                let mut dbt = Dbt::attach(&sp, 0).unwrap();
+                let mut dbt = arena_ref.attach(&sp);
                 let mmu_ref = unsafe { &*(mmu_ptr as *const Mmu) };
                 let mut cpu = unsafe { Cpu::new(mmu_ref) };
                 {
@@ -14074,7 +14080,6 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
     appine_engine::install_fault_guard();
 
     let arena = DirectArenaReservation::reserve();
-    let arena_base = arena.base;
 
     const NUM_PAGES: usize = 8;
     let memfd = SharedMemfd::new(c"direct-arena-edge", NUM_PAGES);
@@ -14129,13 +14134,12 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
     memfd.mirror_pages(&arena, RO_GVA, 4, 1, libc::PROT_READ);
     memfd.mirror_pages(&arena, EXCL_GVA, 6, 1, libc::PROT_READ | libc::PROT_WRITE);
 
-    for regs in [DbtRegs::Default, DbtRegs::Go] {
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
         // Restore LDP_A + PAGE_SIZE to PROT_NONE before each register-set iteration.
         arena.reset_prot_none(LDP_A + PAGE_SIZE, PAGE_SIZE as usize);
 
-        let space = unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }
-            .expect("direct arena edge space");
-        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let space = DbtSpace::new(0, regs).expect("direct arena edge space");
+        let mut dbt = arena.attach(&space);
 
         let mut g = Guest::new();
         unsafe {
@@ -14644,7 +14648,6 @@ fn direct_arena_sigbus_past_eof_returns_host_fault() {
     appine_engine::install_fault_guard();
 
     let arena = DirectArenaReservation::reserve();
-    let arena_base = arena.base;
 
     const BUS_GVA: u64 = 0x10_0000;
     let memfd = SharedMemfd::new(c"direct-arena-sigbus", 1);
@@ -14652,9 +14655,8 @@ fn direct_arena_sigbus_past_eof_returns_host_fault() {
     // Truncate to 0 so accessing either the arena mirror or the soft-MMU host page triggers SIGBUS.
     memfd.truncate(0);
 
-    let space = unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, arena_base) }
-        .expect("direct arena sigbus space");
-    let mut dbt = Dbt::attach(&space, 0).unwrap();
+    let space = DbtSpace::new(0, DbtRegs::DefaultArena).expect("direct arena sigbus space");
+    let mut dbt = arena.attach(&space);
     let mut g = Guest::new();
     unsafe {
         g.mmu
@@ -14697,22 +14699,20 @@ fn direct_arena_fast_loop_and_fault_recovery() {
     }
     appine_engine::install_fault_guard();
     let arena = DirectArenaReservation::reserve();
-    let arena_base = arena.base;
 
     const DATA_GVA: u64 = 0x10_0000;
     const DATA_PAGES: usize = 4;
     let data_len = DATA_PAGES * PAGE_SIZE as usize;
     let memfd = SharedMemfd::new(c"direct-arena-fl-test", DATA_PAGES);
 
-    for regs in [DbtRegs::Default, DbtRegs::Go] {
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
         // Mirror only the first 2 pages RW; pages 2..3 stay PROT_NONE to force a mid-loop SIGSEGV!
         memfd.mirror_pages(&arena, DATA_GVA, 0, 2, libc::PROT_READ | libc::PROT_WRITE);
         arena.reset_prot_none(DATA_GVA + 2 * PAGE_SIZE, 2 * PAGE_SIZE as usize);
         unsafe { std::ptr::write_bytes(memfd.page_ptr(0), 0, data_len) };
 
-        let space =
-            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
-        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let space = DbtSpace::new(0, regs).expect("direct arena space");
+        let mut dbt = arena.attach(&space);
         let mut g = Guest::new();
         unsafe {
             g.mmu
@@ -15041,9 +15041,8 @@ fn direct_arena_fast_loop_and_fault_recovery() {
 
         // 6. Switching between two distinct Direct Arena DbtSpaces on the same thread must
         //    update the cached guard binding cleanly.
-        let space2 =
-            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space2");
-        let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+        let space2 = DbtSpace::new(0, regs).expect("direct arena space2");
+        let mut dbt2 = arena.attach(&space2);
         g.cpu.state_mut().pc = fault_prog;
         g.cpu.state_mut().x[0] = 0x31_0000;
         assert_eq!(
@@ -15092,7 +15091,6 @@ fn direct_arena_base_cache_literal_and_sp() {
     };
 
     let arena = DirectArenaReservation::reserve();
-    let arena_base = arena.base;
 
     let write_u64s = |base: *mut u8, byte_off: usize, vals: &[u64]| unsafe {
         let p = base.add(byte_off).cast::<u64>();
@@ -15153,10 +15151,9 @@ fn direct_arena_base_cache_literal_and_sp() {
         libc::PROT_READ | libc::PROT_WRITE,
     );
 
-    for regs in [DbtRegs::Default, DbtRegs::Go] {
-        let space =
-            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
-        let mut dbt = Dbt::attach(&space, 0).unwrap();
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let space = DbtSpace::new(0, regs).expect("direct arena space");
+        let mut dbt = arena.attach(&space);
         let mut g = Guest::new();
         unsafe {
             g.mmu
@@ -15913,7 +15910,6 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
     appine_engine::install_fault_guard();
 
     let arena = DirectArenaReservation::reserve();
-    let arena_base = arena.base;
 
     const DATA_GVA: u64 = 0x0010_0000;
     const DATA_PAGES: usize = 24; // 96 KiB for large > 64 KiB memop tests
@@ -15951,11 +15947,10 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
     let cbnz_x = |from: u64, to: u64, rt: u32| -> u32 { imm19(0xb500_0000, from, to, rt) };
     const RET: u32 = 0xd65f_03c0;
 
-    for regs in [DbtRegs::Default, DbtRegs::Go] {
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
         mirror_map(DATA_GVA, 0, data_len, libc::PROT_READ | libc::PROT_WRITE);
-        let space =
-            unsafe { DbtSpace::new_with_arena(0, regs, arena_base) }.expect("direct arena space");
-        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        let space = DbtSpace::new(0, regs).expect("direct arena space");
+        let mut dbt = arena.attach(&space);
         let mut g = Guest::new();
         unsafe {
             g.mmu
@@ -17071,7 +17066,6 @@ fn direct_arena_shared_space_concurrent_dual_windows() {
     for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
         let space = DbtSpace::new(0, regs).expect("dynamic arena space");
         assert!(space.uses_arena());
-        assert_eq!(space.arena_base(), 0);
 
         let (r_mask, r_base) = match regs {
             DbtRegs::DefaultArena => (24u32, 25u32),
