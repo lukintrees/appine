@@ -55,9 +55,11 @@ use appine_engine::{MapError, Mmu, PAGE_SIZE, VA_BITS, prot};
 use crate::cell::RefCell;
 use crate::direct_arena::{
     self, ANON_PROMOTE_MEMFD_MAX, AcquirePolicy, ArenaActivity, ArenaBacking, ArenaLease,
-    ArenaMirrorOutcome, ArenaOwners, CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT,
-    ET_DYN_BASE_DIRECT, GUARD_BYTES, MAX_GAP_DIRECT, MIN_ARENA_SIZE, MIN_GAP_DIRECT, MemfdAlloc,
-    MemfdSlabLease, RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
+    ArenaMirrorOutcome, ArenaOwners, CANONICAL_LARGE_START_DIRECT, CANONICAL_LIB_END_DIRECT,
+    CANONICAL_LIB_START_DIRECT, CANONICAL_MEDIUM_LIB_MAX, CANONICAL_MEDIUM_START_DIRECT,
+    CANONICAL_SMALL_LIB_MAX, ET_DYN_BASE_DIRECT, GUARD_BYTES, MAX_GAP_DIRECT, MIN_ARENA_SIZE,
+    MIN_GAP_DIRECT, MemfdAlloc, MemfdSlabLease, RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT,
+    WRITABLE_FILE_MEMFD_MAX,
 };
 use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
@@ -119,6 +121,9 @@ pub(crate) const CANONICAL_LIB_END: u64 = 0x7e00_0000_0000;
 /// Maximum linear-probe attempts in `[CANONICAL_LIB_START, CANONICAL_LIB_END)` before falling back
 /// to top-down [`Mm::find_free`].
 const CANONICAL_PROBE_LIMIT: u64 = 16;
+/// Maximum coarse-probe attempts inside a compact-layout Direct Arena canonical sub-window before
+/// running the deterministic wrap-around gap scan.
+const CANONICAL_PROBE_LIMIT_DIRECT: u64 = 32;
 /// `/proc/sys/vm/mmap_min_addr` (Linux's `dac_mmap_min_addr`): mapping below it needs
 /// `CAP_SYS_RAWIO` (checked by the syscalls), and addresses the kernel picks, mmap hints and stack
 /// growth stay above it. 32768 as in the arm64 kernels of distributions and Android's GKI.
@@ -133,6 +138,15 @@ fn mmap_min() -> u64 {
     page_up(MMAP_MIN_ADDR.load(Ordering::Relaxed))
         .unwrap_or(1 << VA_BITS)
         .max(PAGE_SIZE)
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 /// Minimum gap between a grows-down mapping and the mapping below it (Linux's `stack_guard_gap`,
 /// 256 pages).
@@ -10887,17 +10901,58 @@ impl Mm {
         self.range_fits(hint, len, limit)
     }
 
-    /// Finds a deterministic 2 MiB-aligned slot for a shared library or dynamic linker inside
-    /// `[CANONICAL_LIB_START, CANONICAL_LIB_END)`, probing up to [`CANONICAL_PROBE_LIMIT`]
-    /// non-overlapping slots on collision. Slot numbering depends only on `(key, len)` so the
-    /// library lands at the same VA across different programs, `dlopen` orders, and `RLIMIT_STACK`
-    /// settings (falling back to [`Mm::find_free`] when `mmap_top` or occupancy blocks the window).
-    pub(crate) fn find_canonical_free(&self, key: u64, len: u64) -> Option<u64> {
-        let (win_start, win_end) = if self.compact_layout {
-            (CANONICAL_LIB_START_DIRECT, CANONICAL_LIB_END_DIRECT)
-        } else {
-            (CANONICAL_LIB_START, CANONICAL_LIB_END)
-        };
+    /// Finds the lowest `align`-aligned free range of length `len` inside `[min_floor, limit_top)`
+    /// while respecting `STACK_GUARD_GAP` below any grows-down mapping at or above it.
+    fn find_free_above(&self, min_floor: u64, limit_top: u64, len: u64, align: u64) -> Option<u64> {
+        if limit_top <= min_floor {
+            return None;
+        }
+        let mut effective_top = limit_top;
+        if let Some((&s, v)) = self.vmas.range(limit_top..).next()
+            && v.growsdown
+        {
+            effective_top = effective_top.min(s.saturating_sub(STACK_GUARD_GAP));
+        }
+        let mut cur = min_floor.checked_next_multiple_of(align)?;
+        if let Some((&s, v)) = self.vmas.range(..min_floor).next_back() {
+            cur = cur
+                .max(s.saturating_add(v.len))
+                .checked_next_multiple_of(align)?;
+        }
+        for (&s, v) in self.vmas.range(min_floor..limit_top) {
+            let end = cur.checked_add(len)?;
+            if end > effective_top {
+                return None;
+            }
+            let limit = if v.growsdown {
+                s.saturating_sub(STACK_GUARD_GAP)
+            } else {
+                s
+            };
+            if end <= limit {
+                return Some(cur);
+            }
+            cur = cur
+                .max(s.saturating_add(v.len))
+                .checked_next_multiple_of(align)?;
+        }
+        let end = cur.checked_add(len)?;
+        (end <= effective_top).then_some(cur)
+    }
+
+    /// Probes `[win_start, win_end)` for a deterministic 2 MiB-aligned canonical slot. When
+    /// `compact` is set, adjusts the stride to be coprime with `slots` (avoiding short cycles on
+    /// large libraries) and falls back to a deterministic wrap-around gap scan starting from the
+    /// hashed slot so tightly packed bands never miss an available contiguous hole.
+    fn find_canonical_in_window(
+        &self,
+        win_start: u64,
+        win_end: u64,
+        key: u64,
+        len: u64,
+        probe_limit: u64,
+        compact: bool,
+    ) -> Option<u64> {
         let max_start = win_end.checked_sub(len)? & !(LEAF_SPAN - 1);
         if max_start < win_start {
             return None;
@@ -10905,29 +10960,110 @@ impl Mm {
         let floor = mmap_min();
         let slots = (max_start - win_start) / LEAF_SPAN + 1;
         let first = key % slots;
-        let step = len.div_ceil(LEAF_SPAN).max(1);
-        for probe in 0..CANONICAL_PROBE_LIMIT.min(slots) {
+        let mut step = len.div_ceil(LEAF_SPAN).max(1);
+        if compact && slots > 1 {
+            step %= slots;
+            if step == 0 {
+                step = 1;
+            }
+            while gcd_u64(step, slots) != 1 {
+                step = if step + 1 == slots { 1 } else { step + 1 };
+            }
+        }
+        for probe in 0..probe_limit.min(slots) {
             let slot = (first + (probe * step) % slots) % slots;
             let addr = win_start + slot * LEAF_SPAN;
             if addr >= floor && self.range_fits(addr, len, self.mmap_top) {
                 return Some(addr);
             }
         }
+        if compact {
+            let limit_top = win_end.min(self.mmap_top);
+            let pivot = win_start + first * LEAF_SPAN;
+            if let Some(addr) = self.find_free_above(pivot.max(floor), limit_top, len, LEAF_SPAN) {
+                return Some(addr);
+            }
+            if pivot > win_start
+                && let Some(addr) =
+                    self.find_free_above(win_start.max(floor), limit_top, len, LEAF_SPAN)
+            {
+                return Some(addr);
+            }
+        }
         None
+    }
+
+    /// Finds a deterministic 2 MiB-aligned slot for a shared library or dynamic linker inside
+    /// `[CANONICAL_LIB_START, CANONICAL_LIB_END)` (or, in Direct Arena compact layout, inside
+    /// size-partitioned sub-windows of `[CANONICAL_LIB_START_DIRECT, CANONICAL_LIB_END_DIRECT)`
+    /// with a deterministic wrap-around gap fallback). Slot numbering depends only on `(key, len)`
+    /// so the library lands at the same VA across different programs, `dlopen` orders, and
+    /// `RLIMIT_STACK` settings (falling back to [`Mm::find_free`] when `mmap_top` or occupancy
+    /// blocks the window).
+    pub(crate) fn find_canonical_free(&self, key: u64, len: u64) -> Option<u64> {
+        if self.compact_layout {
+            let (band_start, band_end) = if len <= CANONICAL_SMALL_LIB_MAX {
+                (CANONICAL_LIB_START_DIRECT, CANONICAL_MEDIUM_START_DIRECT)
+            } else if len <= CANONICAL_MEDIUM_LIB_MAX {
+                (CANONICAL_MEDIUM_START_DIRECT, CANONICAL_LARGE_START_DIRECT)
+            } else {
+                (CANONICAL_LARGE_START_DIRECT, CANONICAL_LIB_END_DIRECT)
+            };
+            if let Some(addr) = self.find_canonical_in_window(
+                band_start,
+                band_end,
+                key,
+                len,
+                CANONICAL_PROBE_LIMIT_DIRECT,
+                true,
+            ) {
+                return Some(addr);
+            }
+            return self.find_canonical_in_window(
+                CANONICAL_LIB_START_DIRECT,
+                CANONICAL_LIB_END_DIRECT,
+                key,
+                len,
+                CANONICAL_PROBE_LIMIT_DIRECT,
+                true,
+            );
+        }
+        self.find_canonical_in_window(
+            CANONICAL_LIB_START,
+            CANONICAL_LIB_END,
+            key,
+            len,
+            CANONICAL_PROBE_LIMIT,
+            false,
+        )
     }
 
     /// Finds a free range of length `len`, top down, leaving the guard gap below grows-down
     /// mappings free as Linux's `vm_unmapped_area` does. Mappings of at least one 2 MiB leaf span
     /// are 2 MiB-aligned when space permits (like Linux's THP alignment) so their interior and head
     /// pages form L2 superpages in the soft-MMU.
+    ///
+    /// In Direct Arena compact layout (`compact_layout == true`), non-canonical `< 4 GiB` zones
+    /// (`[3.5 GiB, mmap_top)` and `< 1 GiB` outside `[brk, brk + HEAP_RESERVE)` and `[0, 64 KiB)`)
+    /// are searched first, followed by contiguous bottom-up growth in `[4 GiB, DEFAULT_MMAP_TOP)`
+    /// (preserving `[1 GiB, 3.5 GiB)` for canonical shared libraries even across late `dlopen`s),
+    /// with full `[floor, mmap_top)` as a last resort.
     pub fn find_free(&self, len: u64) -> Option<u64> {
         let floor = mmap_min();
         let search_below = |limit_top: u64, min_floor: u64, align: u64| -> Option<u64> {
+            if limit_top <= min_floor {
+                return None;
+            }
             let candidate = |top: u64| {
                 let addr = top.checked_sub(len)? & !(align - 1);
                 (addr >= min_floor).then_some(addr)
             };
             let mut top = limit_top;
+            if let Some((&s, v)) = self.vmas.range(limit_top..).next()
+                && v.growsdown
+            {
+                top = top.min(s.saturating_sub(STACK_GUARD_GAP));
+            }
             for (&s, v) in self.vmas.range(..limit_top).rev() {
                 let addr = candidate(top)?;
                 if addr >= s + v.len {
@@ -10942,63 +11078,76 @@ impl Mm {
             }
             candidate(top)
         };
+        if self.compact_layout {
+            let search_compact_non_canon = |align: u64| -> Option<u64> {
+                let arena_floor = floor.max(GUARD_BYTES);
+                if self.mmap_top > CANONICAL_LIB_END_DIRECT
+                    && let Some(addr) = search_below(
+                        self.mmap_top,
+                        CANONICAL_LIB_END_DIRECT.max(arena_floor),
+                        align,
+                    )
+                {
+                    return Some(addr);
+                }
+                let low_top = self.mmap_top.min(CANONICAL_LIB_START_DIRECT);
+                let brk_floor = if self.brk != 0 {
+                    self.brk.saturating_add(HEAP_RESERVE).max(arena_floor)
+                } else {
+                    arena_floor
+                };
+                if low_top > brk_floor
+                    && let Some(addr) = search_below(low_top, brk_floor, align)
+                {
+                    return Some(addr);
+                }
+                if self.brk_start != 0 {
+                    let below_exe = self.brk_start.min(low_top);
+                    if below_exe > arena_floor
+                        && let Some(addr) = search_below(below_exe, arena_floor, align)
+                    {
+                        return Some(addr);
+                    }
+                }
+                None
+            };
+            if len >= LEAF_SPAN
+                && let Some(addr) = search_compact_non_canon(LEAF_SPAN)
+            {
+                return Some(addr);
+            }
+            if let Some(addr) = search_compact_non_canon(PAGE_SIZE) {
+                return Some(addr);
+            }
+            // Grow contiguously bottom-up from `MIN_ARENA_SIZE` (`4 GiB`) up to `DEFAULT_MMAP_TOP`
+            // rather than encroaching on `[1 GiB, 3.5 GiB)` (keeping the canonical `.so` window
+            // intact for late `dlopen`s) or jumping top-down from `128 TiB` (avoiding a 128 TiB VA
+            // discontinuity for span-indexed allocators like Scudo).
+            let ext_floor = MIN_ARENA_SIZE;
+            let ext_top = DEFAULT_MMAP_TOP;
+            if len >= LEAF_SPAN
+                && let Some(addr) = self.find_free_above(ext_floor, ext_top, len, LEAF_SPAN)
+            {
+                return Some(addr);
+            }
+            if let Some(addr) = self.find_free_above(ext_floor, ext_top, len, PAGE_SIZE) {
+                return Some(addr);
+            }
+            // Last resort (only if `[4 GiB, DEFAULT_MMAP_TOP)` is exhausted): search the entire
+            // `[floor, mmap_top)` range including the canonical `.so` window and heap reserve.
+            if len >= LEAF_SPAN
+                && let Some(addr) = search_below(self.mmap_top, floor, LEAF_SPAN)
+            {
+                return Some(addr);
+            }
+            return search_below(self.mmap_top, floor, PAGE_SIZE);
+        }
         if len >= LEAF_SPAN
             && let Some(addr) = search_below(self.mmap_top, floor, LEAF_SPAN)
         {
             return Some(addr);
         }
-        if let Some(addr) = search_below(self.mmap_top, floor, PAGE_SIZE) {
-            return Some(addr);
-        }
-        // If a compact-layout process (eligible, demoted, or forked from Direct Arena) requests a
-        // mapping that does not fit below `mmap_top`, grow contiguously bottom-up from
-        // `MIN_ARENA_SIZE` (`4 GiB`) up to `DEFAULT_MMAP_TOP` rather than jumping top-down from
-        // `128 TiB`, avoiding both spurious ENOMEM and a 128 TiB VA discontinuity for span-indexed
-        // allocators (Scudo).
-        if self.compact_layout {
-            let search_above = |min_floor: u64, limit_top: u64, align: u64| -> Option<u64> {
-                let mut effective_top = limit_top;
-                if let Some((&s, v)) = self.vmas.range(limit_top..).next()
-                    && v.growsdown
-                {
-                    effective_top = effective_top.min(s.saturating_sub(STACK_GUARD_GAP));
-                }
-                let mut cur = min_floor.checked_next_multiple_of(align)?;
-                if let Some((&s, v)) = self.vmas.range(..min_floor).next_back() {
-                    cur = cur
-                        .max(s.saturating_add(v.len))
-                        .checked_next_multiple_of(align)?;
-                }
-                for (&s, v) in self.vmas.range(min_floor..limit_top) {
-                    let end = cur.checked_add(len)?;
-                    if end > effective_top {
-                        return None;
-                    }
-                    let limit = if v.growsdown {
-                        s.saturating_sub(STACK_GUARD_GAP)
-                    } else {
-                        s
-                    };
-                    if end <= limit {
-                        return Some(cur);
-                    }
-                    cur = cur
-                        .max(s.saturating_add(v.len))
-                        .checked_next_multiple_of(align)?;
-                }
-                let end = cur.checked_add(len)?;
-                (end <= effective_top).then_some(cur)
-            };
-            let ext_floor = MIN_ARENA_SIZE;
-            let ext_top = DEFAULT_MMAP_TOP;
-            if len >= LEAF_SPAN
-                && let Some(addr) = search_above(ext_floor, ext_top, LEAF_SPAN)
-            {
-                return Some(addr);
-            }
-            return search_above(ext_floor, ext_top, PAGE_SIZE);
-        }
-        None
+        search_below(self.mmap_top, floor, PAGE_SIZE)
     }
 
     /// Gives reserved VMA `start` ([`HostRegion::reserved`]) its own host memory (all zero), after

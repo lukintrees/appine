@@ -58,9 +58,18 @@ pub(crate) const MIN_GAP_DIRECT: u64 = 256 << 20;
 /// 64 KiB > 3.5 GiB` even under `RLIMIT_STACK == unlimited` so every canonical `.so` slot fits.
 pub(crate) const MAX_GAP_DIRECT: u64 = 384 << 20;
 
-/// Canonical Build-ID `.so` placement window `[1 GiB, 3.5 GiB)` (`2.5 GiB`, 1,280 2 MiB slots).
+/// Canonical Build-ID `.so` placement window `[1 GiB, 3.5 GiB)` (`2.5 GiB`, 1,280 2 MiB slots),
+/// partitioned by mapping size into three disjoint sub-windows so dozens of small libraries
+/// cannot fragment the window and evict monolithic libraries (`libxul.so`, Mesa) to `find_free`:
+/// - Small (`<= 4 MiB`): `[1.0 GiB, 2.0 GiB)` (`1 GiB`, 512 slots)
+/// - Medium (`4 MiB..=32 MiB`): `[2.0 GiB, 2.5 GiB)` (`512 MiB`, 256 slots)
+/// - Large (`> 32 MiB`): `[2.5 GiB, 3.5 GiB)` (`1 GiB`, 512 slots)
 pub(crate) const CANONICAL_LIB_START_DIRECT: u64 = 1 << 30;
+pub(crate) const CANONICAL_MEDIUM_START_DIRECT: u64 = 2 << 30;
+pub(crate) const CANONICAL_LARGE_START_DIRECT: u64 = (2 << 30) + (512 << 20);
 pub(crate) const CANONICAL_LIB_END_DIRECT: u64 = (3 << 30) + (512 << 20);
+pub(crate) const CANONICAL_SMALL_LIB_MAX: u64 = 4 << 20;
+pub(crate) const CANONICAL_MEDIUM_LIB_MAX: u64 = 32 << 20;
 
 /// Maximum size of a writable `PrivateFile` VMA eagerly materialized into a `memfd` for mirroring.
 pub(crate) const WRITABLE_FILE_MEMFD_MAX: u64 = 64 << 20;
@@ -5930,6 +5939,209 @@ mod tests {
         assert!(
             fork_promotions_for_test() > promos_before,
             "forked child must actually promote to Tier 2 during execution"
+        );
+    }
+
+    #[test]
+    fn compact_canonical_bands_and_find_free_isolation() {
+        use crate::mm::LEAF_SPAN;
+
+        let setup_mm = |stack_limit: u64| {
+            let mut mm = Mm::new();
+            mm.enable_direct_arena_layout();
+            mm.set_layout(stack_limit);
+            // Simulate a PIE main executable at ET_DYN_BASE_DIRECT (256 MiB..260 MiB) + brk.
+            let exe_len = 4 << 20;
+            mm.mmap(
+                ET_DYN_BASE_DIRECT,
+                exe_len,
+                prot::READ | prot::EXEC,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED | flags::MAP_NORESERVE,
+                None,
+            )
+            .unwrap();
+            mm.set_brk(ET_DYN_BASE_DIRECT + exe_len);
+            mm
+        };
+
+        let map_canon = |mm: &mut Mm, key: u64, len: u64| -> u64 {
+            let slot = mm
+                .find_canonical_free(key, len)
+                .unwrap_or_else(|| panic!("canonical slot for key={key:#x} len={len:#x}"));
+            assert_eq!(slot % LEAF_SPAN, 0);
+            mm.mmap(
+                slot,
+                len,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED | flags::MAP_NORESERVE,
+                None,
+            )
+            .unwrap();
+            slot
+        };
+
+        // 1. Realistic Firefox + Mesa workload: 120 small (<= 4 MiB) + 12 medium (6..=28 MiB)
+        //    libraries must not fragment the Large (> 32 MiB) band or displace huge monoliths
+        //    (libxul ~200 MiB, Mesa ~166 MiB, libLLVM ~120 MiB, libgallium ~80 MiB).
+        let mut mm_a = setup_mm(8 << 20);
+        for i in 0..120u64 {
+            let len = if i < 105 { 2 << 20 } else { 4 << 20 };
+            let key = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1111_2222_3333_4444;
+            let addr = map_canon(&mut mm_a, key, len);
+            assert!(
+                (CANONICAL_LIB_START_DIRECT..CANONICAL_MEDIUM_START_DIRECT).contains(&addr),
+                "small lib {i} landed at {addr:#x} outside [1 GiB, 2 GiB)"
+            );
+        }
+        let medium_mib = [6u64, 6, 8, 8, 10, 10, 12, 16, 18, 20, 24, 28];
+        for (i, &mib) in medium_mib.iter().enumerate() {
+            let key = (i as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let addr = map_canon(&mut mm_a, key, mib << 20);
+            assert!(
+                (CANONICAL_MEDIUM_START_DIRECT..CANONICAL_LARGE_START_DIRECT).contains(&addr),
+                "medium lib {i} ({mib} MiB) landed at {addr:#x} outside [2 GiB, 2.5 GiB)"
+            );
+        }
+        let libxul_key = 0xdead_beef_cafe_1600u64;
+        let mesa_key = 0xfeed_face_babe_2400u64;
+        let llvm_key = 0x0123_4567_89ab_cdefu64;
+        let gallium_key = 0x7777_8888_9999_aaaau64;
+        let libxul_a = map_canon(&mut mm_a, libxul_key, 200 << 20);
+        let mesa_a = map_canon(&mut mm_a, mesa_key, 166 << 20);
+        let llvm_a = map_canon(&mut mm_a, llvm_key, 120 << 20);
+        let gallium_a = map_canon(&mut mm_a, gallium_key, 80 << 20);
+        for (name, addr, len) in [
+            ("libxul", libxul_a, 200 << 20),
+            ("mesa", mesa_a, 166 << 20),
+            ("llvm", llvm_a, 120 << 20),
+            ("gallium", gallium_a, 80 << 20),
+        ] {
+            assert!(
+                addr >= CANONICAL_LARGE_START_DIRECT && addr + len <= CANONICAL_LIB_END_DIRECT,
+                "{name} landed at {addr:#x}..{:#x} outside [2.5 GiB, 3.5 GiB)",
+                addr + len
+            );
+        }
+
+        // 2. Heavy anonymous allocations (~1.5 GiB) must stay outside [1 GiB, 3.5 GiB), outside
+        //    [0, GUARD_BYTES), and outside brk's 256 MiB headroom, spilling bottom-up to >= 4 GiB
+        //    so late dlopen of libxul + Mesa lands at the exact same canonical VAs as mm_a.
+        let mut mm_b = setup_mm(u64::MAX);
+        let mut saw_upper = false;
+        let mut saw_lower_above_brk = false;
+        let mut saw_below_exe = false;
+        let mut saw_spill_4g = false;
+        let brk_base = ET_DYN_BASE_DIRECT + (4 << 20);
+        let brk_reserve_end = brk_base + (256 << 20);
+        for _ in 0..24 {
+            let addr = mm_b
+                .mmap(
+                    0,
+                    64 << 20,
+                    0,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_NORESERVE,
+                    None,
+                )
+                .unwrap();
+            let end = addr + (64 << 20);
+            assert!(
+                end <= CANONICAL_LIB_START_DIRECT || addr >= CANONICAL_LIB_END_DIRECT,
+                "anonymous find_free encroached into canonical window: {addr:#x}..{end:#x}"
+            );
+            assert!(
+                addr >= GUARD_BYTES,
+                "anonymous find_free entered low guard: {addr:#x}"
+            );
+            assert!(
+                end <= brk_base || addr >= brk_reserve_end,
+                "anonymous find_free encroached into brk headroom: {addr:#x}..{end:#x}"
+            );
+            if addr >= CANONICAL_LIB_END_DIRECT && end <= MIN_ARENA_SIZE {
+                saw_upper = true;
+            } else if addr >= brk_reserve_end && end <= CANONICAL_LIB_START_DIRECT {
+                saw_lower_above_brk = true;
+            } else if end <= ET_DYN_BASE_DIRECT {
+                saw_below_exe = true;
+            } else if addr >= MIN_ARENA_SIZE {
+                saw_spill_4g = true;
+            }
+        }
+        assert!(
+            saw_upper && saw_lower_above_brk && saw_below_exe && saw_spill_4g,
+            "expected all non-canonical zones used (upper={saw_upper} lower={saw_lower_above_brk} below_exe={saw_below_exe} spill={saw_spill_4g})"
+        );
+        // brk still expands cleanly into its preserved 256 MiB headroom.
+        assert_eq!(
+            mm_b.brk(brk_base + (16 << 20), false),
+            brk_base + (16 << 20)
+        );
+        // Late dlopen in mm_b (with different small-lib order and 1.5 GiB anon mapped) places
+        // libxul and Mesa at bit-identical VAs to mm_a!
+        assert_eq!(map_canon(&mut mm_b, libxul_key, 200 << 20), libxul_a);
+        assert_eq!(map_canon(&mut mm_b, mesa_key, 166 << 20), mesa_a);
+
+        // 3. Coprime stride avoids short cycles when natural step divides `slots`
+        //    (342 MiB in 1 GiB band -> step=171, slots=342, gcd=171), and deterministic
+        //    wrap-around gap scan finds a narrow straddling hole missed by coarse stride.
+        let mut mm_c = setup_mm(8 << 20);
+        let a1 = map_canon(&mut mm_c, 5, 342 << 20);
+        let a2 = map_canon(&mut mm_c, 5, 342 << 20);
+        assert_ne!(a1, a2);
+        assert!(a1 >= CANONICAL_LARGE_START_DIRECT && a2 >= CANONICAL_LARGE_START_DIRECT);
+
+        // Pack the Large band leaving one 180 MiB hole [2.5 GiB + 280 MiB, 2.5 GiB + 460 MiB)
+        // that straddles pivot = 2.5 GiB + 320 MiB (slot 160) for a 170 MiB library.
+        let mut mm_gap = setup_mm(8 << 20);
+        let block = |mm: &mut Mm, start: u64, len: u64| {
+            mm.mmap(
+                start,
+                len,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED | flags::MAP_NORESERVE,
+                None,
+            )
+            .unwrap();
+        };
+        let hole_start = CANONICAL_LARGE_START_DIRECT + (280 << 20);
+        let hole_end = CANONICAL_LARGE_START_DIRECT + (460 << 20);
+        block(&mut mm_gap, CANONICAL_LARGE_START_DIRECT, 280 << 20);
+        block(&mut mm_gap, hole_end, CANONICAL_LIB_END_DIRECT - hole_end);
+        let got = mm_gap
+            .find_canonical_free(160, 170 << 20)
+            .expect("wrap-around gap scan finds narrow straddling hole");
+        assert!(
+            got >= hole_start && got + (170 << 20) <= hole_end,
+            "got {got:#x} outside hole {hole_start:#x}..{hole_end:#x}"
+        );
+
+        // 4. Oversized > 1 GiB library falls back to full [1 GiB, 3.5 GiB) window cleanly.
+        let mm_huge = setup_mm(8 << 20);
+        let huge = mm_huge
+            .find_canonical_free(0x5555, 1200 << 20)
+            .expect("> 1 GiB library fits full canonical window");
+        assert!(
+            huge >= CANONICAL_LIB_START_DIRECT && huge + (1200 << 20) <= CANONICAL_LIB_END_DIRECT
+        );
+
+        // 5. `search_below` and `find_free_above` both respect `STACK_GUARD_GAP` below a
+        //    `MAP_GROWSDOWN` VMA sitting right at a zone boundary (`CANONICAL_LIB_START_DIRECT`).
+        let mut mm_gd = setup_mm(8 << 20);
+        mm_gd
+            .mmap(
+                CANONICAL_LIB_START_DIRECT,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED | flags::MAP_GROWSDOWN,
+                None,
+            )
+            .unwrap();
+        // Fill upper zone [3.5 GiB, mmap_top) so find_free descends into Zone 2 (< 1 GiB).
+        let upper_len = mm_gd.mmap_top_for_test() - CANONICAL_LIB_END_DIRECT;
+        block(&mut mm_gd, CANONICAL_LIB_END_DIRECT, upper_len);
+        let below_gd = mm_gd.find_free(PAGE_SIZE).unwrap();
+        assert!(
+            below_gd + PAGE_SIZE <= CANONICAL_LIB_START_DIRECT - (256 * PAGE_SIZE),
+            "find_free violated STACK_GUARD_GAP below growsdown VMA at 1 GiB: {below_gd:#x}"
         );
     }
 }
