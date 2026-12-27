@@ -159,7 +159,10 @@ enum { R_CODE, R_CHAIN, R_CHAIN_FWD, R_LOOKUP, R_INTERP, R_SVC, R_KICK, R_UNGROU
 #define STUB_LOAD_FP (STUB_REFILL + 1)
 #define STUB_RET_MISS (STUB_LOAD_FP + 1)
 #define STUB_BR_MISS (STUB_RET_MISS + 1)
+#define STUB_ARENA_TLB (STUB_BR_MISS + 1)
 #define TRACE_MAX_STUB_WORDS 9
+/* Worst-case words emitted by emit_arena_tlb_stub() (2 offset + 6 TLB probe + 4 add/b + 6 refill). */
+#define ARENA_TLB_STUB_MAX_WORDS 18
 
 /* The most words one stub takes: a link stub takes 5 words (6 when the pc does not fit in 48
  * bits), an exit stub 4 (5), a refill stub 5 */
@@ -1360,10 +1363,12 @@ struct stub {
     unsigned reason; /* R_* or STUB_REFILL; for R_LOOKUP, pc names the raw target register */
     uint64_t pc;
     uint32_t *addr;
-    /* Refill stubs: where execution continues after a successful refill (the access after the TLB
-     * check), the byte count and direction of the access, the exit reason on failure, and the host
-     * register holding the guest address (T0 unless elided to a non-stolen base register) */
+    /* Refill / Hybrid Direct Arena TLB stubs: where execution continues after a successful
+     * refill/lookup, the signed byte offset from base_reg (STUB_ARENA_TLB), the byte count and
+     * direction of the access, the exit reason on failure, and the host register holding the guest
+     * base address (T0 unless elided to a non-stolen base register) */
     uint32_t *resume;
+    int32_t offset;
     unsigned bytes;
     bool write;
     unsigned fail;
@@ -1500,6 +1505,7 @@ struct xlate {
     size_t n;
     struct stub stubs[MAX_STUBS];
     unsigned nstubs;
+    size_t stub_words; /* worst-case words reserved by stubs[0..nstubs) */
     struct fixup fixups[MAX_FIXUPS];
     unsigned nfixups;
     uint32_t relocs[MAX_RELOCS]; /* index << 4 | TO_* */
@@ -1530,11 +1536,17 @@ struct xlate {
     /* SP's alignment was already checked in this block, and SP has since changed only by
      * multiples of 16 */
     bool sp_aligned;
-    /* Direct Arena intra-block base-register cache (see ARENA_T2_* above). */
+    /* Direct Arena intra-block base-register cache (see ARENA_T2_* above). When T2 was populated
+     * through a runtime Hybrid Soft-TLB check (STUB_ARENA_TLB), t2_tlb_[lo, hi) and t2_tlb_write
+     * bound which offsets off V_orig are covered by that Soft-TLB range check; compile-time
+     * proven in-arena bases set [INT32_MIN, INT32_MAX) and t2_tlb_write = true. */
     uint32_t arena_ok_mask;
     int8_t t2_base_reg;
     int32_t t2_base_off;
     uint64_t t2_const_gva;
+    int32_t t2_tlb_lo;
+    int32_t t2_tlb_hi;
+    bool t2_tlb_write;
     /* Direct Arena faulting-instruction records for this block (copied to prep -> d->arena_faults). */
     struct xlate_fault faults[MAX_BLOCK_FAULTS];
     unsigned nfaults;
@@ -1581,6 +1593,9 @@ struct xlate {
     int8_t join_t2_reg[MAX_FWD_JOINS];
     int32_t join_t2_off[MAX_FWD_JOINS];
     uint64_t join_t2_const[MAX_FWD_JOINS];
+    int32_t join_t2_tlb_lo[MAX_FWD_JOINS];
+    int32_t join_t2_tlb_hi[MAX_FWD_JOINS];
+    bool join_t2_tlb_write[MAX_FWD_JOINS];
     int8_t join_grp_reg[MAX_FWD_JOINS][3];
     uint32_t join_konst[MAX_FWD_JOINS];
     uint64_t join_kval[MAX_FWD_JOINS][31];
@@ -2242,6 +2257,9 @@ static inline void dbt_arena_t2_kill(struct xlate *x)
     x->t2_base_reg = ARENA_T2_NONE;
     x->t2_base_off = 0;
     x->t2_const_gva = 0;
+    x->t2_tlb_lo = 0;
+    x->t2_tlb_hi = 0;
+    x->t2_tlb_write = false;
 }
 
 static inline void dbt_arena_t2_set_reg(struct xlate *x, unsigned r)
@@ -2249,6 +2267,20 @@ static inline void dbt_arena_t2_set_reg(struct xlate *x, unsigned r)
     x->t2_base_reg = (int8_t)r;
     x->t2_base_off = 0;
     x->t2_const_gva = 0;
+    x->t2_tlb_lo = INT32_MIN;
+    x->t2_tlb_hi = INT32_MAX;
+    x->t2_tlb_write = true;
+}
+
+static inline void dbt_arena_t2_set_reg_tlb(struct xlate *x, unsigned r, int32_t lo, int32_t hi,
+                                            bool write)
+{
+    x->t2_base_reg = (int8_t)r;
+    x->t2_base_off = 0;
+    x->t2_const_gva = 0;
+    x->t2_tlb_lo = lo;
+    x->t2_tlb_hi = hi;
+    x->t2_tlb_write = write;
 }
 
 static inline void dbt_arena_t2_set_const(struct xlate *x, uint64_t gva)
@@ -2256,6 +2288,9 @@ static inline void dbt_arena_t2_set_const(struct xlate *x, uint64_t gva)
     x->t2_base_reg = ARENA_T2_CONST;
     x->t2_base_off = 0;
     x->t2_const_gva = gva;
+    x->t2_tlb_lo = INT32_MIN;
+    x->t2_tlb_hi = INT32_MAX;
+    x->t2_tlb_write = true;
 }
 
 static inline bool dbt_arena_t2_equal(int8_t reg_a, int32_t off_a, uint64_t const_a, int8_t reg_b,
@@ -2266,6 +2301,25 @@ static inline bool dbt_arena_t2_equal(int8_t reg_a, int32_t off_a, uint64_t cons
     if (reg_a == ARENA_T2_NONE)
         return true;
     return reg_a == ARENA_T2_CONST ? const_a == const_b : off_a == off_b;
+}
+
+/* Intersect two T2 base/TLB envelopes across a forward-branch join edge. Returns false if the
+ * base differs or the validated TLB offset intersection is empty (caller should kill T2). */
+static inline bool dbt_arena_t2_meet(int8_t reg_a, int32_t off_a, uint64_t const_a, int32_t lo_a,
+                                     int32_t hi_a, bool write_a, int8_t reg_b, int32_t off_b,
+                                     uint64_t const_b, int32_t lo_b, int32_t hi_b, bool write_b,
+                                     int32_t *out_lo, int32_t *out_hi, bool *out_write)
+{
+    if (!dbt_arena_t2_equal(reg_a, off_a, const_a, reg_b, off_b, const_b))
+        return false;
+    int32_t lo = lo_a > lo_b ? lo_a : lo_b;
+    int32_t hi = hi_a < hi_b ? hi_a : hi_b;
+    if (lo >= hi)
+        return false;
+    *out_lo = lo;
+    *out_hi = hi;
+    *out_write = write_a && write_b;
+    return true;
 }
 
 static inline void dbt_arena_reset(struct xlate *x)
@@ -2731,6 +2785,15 @@ static inline void emit_exit_stub_call_pad(struct xlate *x, uint64_t pc)
     emit_link_stub_flags(x, R_CHAIN_FWD, pc, NULL, false, false);
 }
 
+static inline size_t dbt_stub_max_words(unsigned reason)
+{
+    if (reason == STUB_ARENA_TLB)
+        return ARENA_TLB_STUB_MAX_WORDS;
+    if (reason == STUB_BR_MISS)
+        return TRACE_MAX_STUB_WORDS;
+    return MAX_STUB_WORDS;
+}
+
 /* Attach an already-emitted branch site to an exit stub (deduplicated by reason and pc) */
 static inline void dbt_add_stub_fixup(struct xlate *x, uint32_t *site, enum fixup_kind kind,
                                       unsigned reason, uint64_t pc)
@@ -2744,6 +2807,7 @@ static inline void dbt_add_stub_fixup(struct xlate *x, uint32_t *site, enum fixu
         if (x->nstubs < MAX_STUBS)
             x->stubs[i] = (struct stub){.reason = reason, .pc = pc};
         x->nstubs++; /* overflow is checked by prepare() */
+        x->stub_words += dbt_stub_max_words(reason);
     }
     if (x->nfixups < MAX_FIXUPS)
         x->fixups[x->nfixups++] = (struct fixup){site, kind, i};

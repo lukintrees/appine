@@ -1166,12 +1166,12 @@ pub fn load_prepared(
     };
 
     // The vDSO, and below it the host's vvar pages when the vDSO is the host's (the kernel/vdso
-    // map): its code finds its data at the distance it has in the host. Direct Arena processes
-    // cannot mirror host `[vvar]` (foreign, no backing fd), so executing host vDSO clock reads in
-    // Tier 2 would trigger a host SIGSEGV + BKL trip on every `[vvar]` load; map `vdso::svc_image`
-    // instead so clock reads take the BKL-free `syscall/fast` path (transparent to ptrace/seccomp
-    // via `vdso::clock_stub_at`) while keeping `[vvar]` mapped for `/proc/<pid>/maps` parity.
-    let use_svc_vdso = !crate::vdso::host() || mm.is_direct_arena_eligible();
+    // map): its code finds its data at the distance it has in the host. For Direct Arena processes
+    // with a host vDSO, place `[vvar]` + `[vdso]` at a fixed high VA (`VDSO_TOP_DIRECT`, above
+    // `MAX_ARENA_SIZE` and below `1 << 47`) so host clock reads miss `ARENA_MASK` and resolve
+    // directly through Hybrid Tier 2's inline Soft-TLB (`0` host SIGSEGV, `0` `exits_svc`, `0` BKL
+    // trips) while sharing one canonical vDSO VA across `CodeGroup`s.
+    let use_svc_vdso = !crate::vdso::host();
     let vdso = if use_svc_vdso {
         crate::vdso::svc_image()
     } else {
@@ -1180,19 +1180,31 @@ pub fn load_prepared(
     let vdso_len = (vdso.len() as u64).next_multiple_of(PAGE_SIZE);
     let vvar = crate::vdso::vvar();
     let vvar_len = vvar.map_or(0, |v| v.len);
-    let vdso_base = mm
-        .find_free(vvar_len + vdso_len)
-        .ok_or(LoadError::Memory(Errno::ENOMEM))?
-        + vvar_len;
+    let vdso_base = if mm.is_direct_arena_eligible() && crate::vdso::host() {
+        mm.find_high_vdso_base(vvar_len, vdso_len)
+            .or_else(|| mm.find_free(vvar_len + vdso_len).map(|s| s + vvar_len))
+            .ok_or(LoadError::Memory(Errno::ENOMEM))?
+    } else {
+        mm.find_free(vvar_len + vdso_len)
+            .ok_or(LoadError::Memory(Errno::ENOMEM))?
+            + vvar_len
+    };
     if let Some(v) = vvar {
         mm.map_vvar(vdso_base - v.len, v.len, v.host, v.data)
             .map_err(LoadError::Memory)?;
     }
-    mm.map_anonymous(vdso_base, vdso_len, prot::READ | prot::EXEC)
-        .and_then(|()| mm.write_kernel(vdso_base, vdso))
-        .map_err(LoadError::Memory)?;
+    // Set `mm.vdso` before `map_anonymous` so `insert_vma` recognizes the high-VA vDSO and does
+    // not classify the process as sparse-high-VA or allocate `memfd` backing for it.
     mm.vdso = vdso_base;
     mm.vdso_svc = use_svc_vdso;
+    if let Err(e) = mm
+        .map_anonymous(vdso_base, vdso_len, prot::READ | prot::EXEC)
+        .and_then(|()| mm.write_kernel(vdso_base, vdso))
+    {
+        mm.vdso = 0;
+        mm.vdso_svc = false;
+        return Err(LoadError::Memory(e));
+    }
     mm.dbt_regs = dbt_regs(exe.go);
     mm.prune_memops(&[]);
 

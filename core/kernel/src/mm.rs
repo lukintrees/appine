@@ -1771,13 +1771,9 @@ pub struct Mm {
     /// trampoline by default.
     pub vdso: u64,
     /// The vDSO's clock functions are svc stubs answered by the kernel layer: always for the built
-    /// image, for Direct Arena processes (where foreign `[vvar]` cannot be mirrored), and for the
-    /// host's once a process using this address space is in a time namespace with offsets
-    /// ([`Mm::vdso_syscalls`]).
+    /// image, and for the host's once a process using this address space is in a time namespace
+    /// with offsets ([`Mm::vdso_syscalls`]).
     pub vdso_svc: bool,
-    /// `vdso_svc` is required by a time namespace with non-zero offsets ([`Mm::vdso_syscalls`]),
-    /// so permanent demotion off Direct Arena must not restore the host vDSO image.
-    vdso_timens: bool,
     /// The main program's code (Linux's `start_code`, `end_code`: its executable segments, to
     /// the end of their file contents) and data (`start_data`, `end_data`: the start of its last
     /// segment, the end of the file contents of all), as the loader mapped them; shown in
@@ -1825,6 +1821,11 @@ pub struct Mm {
     /// `fork + exec` zero-overhead, but has a Direct Arena-compatible layout and should lazily
     /// promote into Tier 2 once it crosses the fork activity threshold.
     arena_promotable: bool,
+    /// Whether a non-vDSO VMA has exceeded `max_arena_size() - GUARD_BYTES` (e.g., PartitionAlloc
+    /// GigaCage or V8 1 TiB sandbox). When set, the address space stays on Hybrid Tier 2 with a
+    /// compact `4 GiB` Window 0 (`MIN_ARENA_SIZE`) and serves high-VA accesses via `STUB_ARENA_TLB`
+    /// without inflating Window 0 or demoting to Tier 1.
+    arena_sparse_high_va: bool,
     /// Active buddy-allocated hardware-sandboxed Direct Arena lease (if currently attached).
     direct_arena: Option<ArenaLease>,
     /// Kernel's shared Direct Arena owner registry, retained while attached so live arena growth
@@ -1931,7 +1932,6 @@ impl Mm {
             relro_prewarm: Vec::new(),
             vdso: 0,
             vdso_svc: false,
-            vdso_timens: false,
             code: (0, 0),
             data: (0, 0),
             args: (0, 0),
@@ -1952,6 +1952,7 @@ impl Mm {
             compact_layout: false,
             direct_arena_eligible: false,
             arena_promotable: false,
+            arena_sparse_high_va: false,
             direct_arena: None,
             direct_arenas: None,
             arena_activity: None,
@@ -2403,7 +2404,8 @@ impl Mm {
         if !self.is_free(start, len) {
             return Err(Errno::EEXIST);
         }
-        let (region, host) = self.private_anonymous_for_mm(len, prot, prot & prot::WRITE != 0)?;
+        let (region, host) =
+            self.private_anonymous_for_mm_at(start, len, prot, prot & prot::WRITE != 0)?;
         self.insert(
             start,
             len,
@@ -2462,7 +2464,6 @@ impl Mm {
     /// instead). The built image's functions already are stubs. Not undone: the stubs are right in
     /// any time namespace, only slower.
     pub fn vdso_syscalls(&mut self) -> Result<(), Errno> {
-        self.vdso_timens = true;
         if self.vdso_svc || self.vdso == 0 {
             return Ok(());
         }
@@ -2488,54 +2489,6 @@ impl Mm {
             &mut heap_buf[..]
         };
         self.read(UserSlice::new(start, image.len()), bytes).is_ok() && bytes == image
-    }
-
-    /// Restores the native host vDSO image when a Direct Arena process permanently demotes to
-    /// Tier 1 soft-MMU (which reads foreign `[vvar]` directly without host SIGSEGV). Only runs
-    /// outside time namespaces (`!vdso_timens`), while single-threaded (`users.len() <= 1`, so no
-    /// sibling thread can be parked at `vdso + off + 8` inside a clock stub), and when both
-    /// `[vvar]` and the unmodified `vdso::svc_image()` VMA are still intact.
-    fn restore_host_vdso(&mut self) -> bool {
-        if !self.vdso_svc || self.vdso_timens || self.vdso == 0 || self.users.len() > 1 {
-            return false;
-        }
-        let Some(vvar) = crate::vdso::vvar() else {
-            return false;
-        };
-        let host_img = crate::vdso::image();
-        let svc_img = crate::vdso::svc_image();
-        let vdso_len = (host_img.len() as u64).next_multiple_of(PAGE_SIZE);
-        let Some(vvar_start) = self.vdso.checked_sub(vvar.len) else {
-            return false;
-        };
-        let vvar_ok = self
-            .vmas
-            .get(&vvar_start)
-            .is_some_and(|v| v.foreign() && v.len == vvar.len);
-        let vdso_ok = self.vmas.get(&self.vdso).is_some_and(|v| {
-            v.backing == Backing::Anonymous
-                && v.len == vdso_len
-                && v.prot == (prot::READ | prot::EXEC)
-        });
-        if !vvar_ok || !vdso_ok || !self.vdso_matches(self.vdso, svc_img) {
-            return false;
-        }
-        for (offset, _) in crate::vdso::clocks() {
-            let off = offset as usize;
-            if self
-                .write_kernel(self.vdso + offset, &host_img[off..off + 12])
-                .is_err()
-            {
-                for (r_off, nr) in crate::vdso::clocks() {
-                    let _ = self.write_kernel(self.vdso + r_off, &crate::vdso::svc_bytes(nr));
-                }
-                return false;
-            }
-        }
-        self.vdso_svc = false;
-        self.invalidate_code(self.vdso, vdso_len);
-        self.exec_changes.full = true;
-        true
     }
 
     /// The image the vDSO's pages come back as after being discarded: the one mapped at execve,
@@ -2798,32 +2751,32 @@ impl Mm {
         }
     }
 
-    /// Highest end address of any VMA (including `PROT_NONE` reservations), used to detect
-    /// address spaces that reserve VA above `max_arena_size() - GUARD_BYTES` (e.g., PartitionAlloc
-    /// GigaCage or V8's 1 TiB sandbox).
-    #[inline]
-    fn highest_vma_end(&self) -> u64 {
-        self.vmas
-            .last_key_value()
-            .map_or(0, |(&s, v)| s.saturating_add(v.len))
-    }
-
-    /// Buddy arena size needed for this address space, or `None` if any VMA (including a
-    /// `PROT_NONE` reservation) already exceeds `max_arena_size() - GUARD_BYTES`. When all VMAs
-    /// fit under the cap, sizes the lease from accessible (`prot != 0`) VMAs only so `PROT_NONE`
-    /// reservations within the cap do not over-allocate buddy blocks.
-    fn target_arena_size(&self) -> Option<u64> {
-        direct_arena::arena_size_for_end(self.highest_vma_end())?;
-        let accessible_end = self
-            .vmas
-            .iter()
-            .rev()
-            .find(|(_, v)| v.prot != 0)
-            .map_or(0, |(&s, v)| s.saturating_add(v.len));
-        Some(
-            direct_arena::arena_size_for_end(accessible_end)
-                .unwrap_or(direct_arena::MIN_ARENA_SIZE),
-        )
+    /// Buddy Window 0 arena size needed for this address space.
+    ///
+    /// Sparse high-VA processes (`arena_sparse_high_va`, e.g., PartitionAlloc or V8 sandbox) keep
+    /// a compact `4 GiB` Window 0 (`MIN_ARENA_SIZE`) and resolve `>= arena_size` accesses via
+    /// Hybrid Tier 2's inline Soft-TLB (`STUB_ARENA_TLB`). Dense processes whose non-vDSO VMAs
+    /// fit under `max_arena_size() - GUARD_BYTES` (e.g., Firefox) size Window 0 from their highest
+    /// accessible non-vDSO VMA so they stay 100% hardware-MMU mirrored.
+    fn target_arena_size(&self) -> u64 {
+        if self.arena_sparse_high_va {
+            return direct_arena::MIN_ARENA_SIZE;
+        }
+        let mut accessible_end = 0u64;
+        for (&s, v) in self.vmas.iter().rev() {
+            if v.foreign() || self.is_vdso_start(s) {
+                continue;
+            }
+            let end = s.saturating_add(v.len);
+            if direct_arena::arena_size_for_end(end).is_none() {
+                return direct_arena::MIN_ARENA_SIZE;
+            }
+            if v.prot != 0 {
+                accessible_end = end;
+                break;
+            }
+        }
+        direct_arena::arena_size_for_end(accessible_end).unwrap_or(direct_arena::MIN_ARENA_SIZE)
     }
 
     /// Joins or founds a [`CodeGroup`] (or creates an ungrouped `DbtSpace`) for `regs`, publishes
@@ -2952,25 +2905,22 @@ impl Mm {
                 }
             } else if self.direct_arena_eligible {
                 let now_ms = direct_arena::monotonic_ms();
-                if let Some(target_size) = self.target_arena_size() {
-                    let warm = self.is_warm_for_arena(now_ms);
-                    let lease = match arenas {
-                        Some(owners) => owners.borrow_mut().acquire_with_policy(
-                            self.id,
-                            target_size,
-                            AcquirePolicy::Admit { warm },
-                            now_ms,
-                        ),
-                        None => ArenaLease::try_acquire(target_size),
-                    };
-                    if let Some(lease) = lease {
-                        self.install_direct_arena(lease, arenas, None);
-                    } else {
-                        self.arena_next_promote_ms =
-                            now_ms.saturating_add(direct_arena::PROMOTE_RETRY_COOLDOWN_MS);
-                    }
+                let target_size = self.target_arena_size();
+                let warm = self.is_warm_for_arena(now_ms);
+                let lease = match arenas {
+                    Some(owners) => owners.borrow_mut().acquire_with_policy(
+                        self.id,
+                        target_size,
+                        AcquirePolicy::Admit { warm },
+                        now_ms,
+                    ),
+                    None => ArenaLease::try_acquire(target_size),
+                };
+                if let Some(lease) = lease {
+                    self.install_direct_arena(lease, arenas, None);
                 } else {
-                    self.demote_direct_arena();
+                    self.arena_next_promote_ms =
+                        now_ms.saturating_add(direct_arena::PROMOTE_RETRY_COOLDOWN_MS);
                 }
             }
             let regs = self.effective_dbt_regs();
@@ -3009,6 +2959,12 @@ impl Mm {
     #[inline]
     pub(crate) fn is_direct_arena_eligible(&self) -> bool {
         self.direct_arena_eligible
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_arena_sparse_high_va(&self) -> bool {
+        self.arena_sparse_high_va
     }
 
     #[cfg(test)]
@@ -3110,13 +3066,6 @@ impl Mm {
         if permanent {
             self.direct_arena_eligible = false;
             self.arena_promotable = false;
-            if self.restore_host_vdso() && self.code_space.is_some() {
-                self.space_generation.fetch_add(1, Ordering::SeqCst);
-                self.generation.fetch_add(1, Ordering::SeqCst);
-                self.quiesce_except(current);
-                self.detach_code_space();
-                self.dirty = true;
-            }
         }
     }
 
@@ -3156,10 +3105,7 @@ impl Mm {
         if !self.needs_arena_promotion_check() {
             return false;
         }
-        let Some(target_size) = self.target_arena_size() else {
-            self.demote_direct_arena();
-            return false;
-        };
+        let target_size = self.target_arena_size();
         let lease = owners.borrow_mut().acquire_with_policy(
             self.id,
             target_size,
@@ -3229,21 +3175,25 @@ impl Mm {
 
     /// Handles a `PROT_NONE` reservation reaching `end`: never triggers elastic arena growth
     /// (preventing wasted `4 -> 16 -> 64 GiB` churn before PartitionAlloc/V8 reserves past
-    /// `max_arena_size()`), while immediately demoting to Tier 1 once `end` exceeds
-    /// `max_arena_size() - GUARD_BYTES` so single-threaded processes restore host vDSO cleanly
-    /// and converge into one Tier 1 `CodeGroup`.
+    /// `max_arena_size()`), and once `end` exceeds `max_arena_size() - GUARD_BYTES`, locks Window 0
+    /// to compact sparse-high-VA mode (`arena_sparse_high_va = true`) instead of demoting to
+    /// Tier 1 so Hybrid Tier 2 serves all `>= arena_size` accesses via `STUB_ARENA_TLB`.
     fn check_arena_reserved_end(&mut self, end: u64) {
         if (self.direct_arena.is_some() || self.direct_arena_eligible || self.arena_promotable)
             && direct_arena::arena_size_for_end(end).is_none()
         {
-            self.demote_direct_arena();
+            self.arena_sparse_high_va = true;
         }
     }
 
-    /// Ensures the Direct Arena covers guest VAs up to `end` (with its `GUARD_BYTES` high guard).
+    /// Ensures the Direct Arena covers guest VAs up to `end` (with its `GUARD_BYTES` high guard)
+    /// for dense processes, or keeps a compact `4 GiB` Window 0 in sparse-high-VA Hybrid Tier 2
+    /// mode once any non-vDSO VMA exceeds `max_arena_size() - GUARD_BYTES`.
     ///
-    /// - If the active lease already covers `end`, returns [`ArenaCover::Covered`] immediately.
-    /// - If `end` exceeds the current lease's usable end (`size - GUARD_BYTES`) but fits within
+    /// - If the active lease already covers `end`, or `arena_sparse_high_va` is already set,
+    ///   returns [`ArenaCover::Covered`] immediately (leaving `>= arena_size` VMAs unmirrored for
+    ///   `STUB_ARENA_TLB`).
+    /// - If `end` exceeds the current lease's usable end (`size - GUARD_BYTES`) and fits within
     ///   `max_arena_size() - GUARD_BYTES`, acquires a larger power-of-two buddy block, quiesces
     ///   sibling threads, swaps the lease, mirrors all present VMAs into the new block, drops the
     ///   old block back to the buddy pool, and bumps `arena_generation` **without dropping
@@ -3251,15 +3201,16 @@ impl Mm {
     /// - If `end` fits `max_arena_size() - GUARD_BYTES` but no larger buddy block can be obtained
     ///   right now, reversibly evicts to Tier 1 ([`Mm::evict_direct_arena`]) so it can re-promote
     ///   once space frees up.
-    /// - If `end` exceeds `max_arena_size() - GUARD_BYTES`, permanently demotes to soft-MMU.
+    /// - If `end` exceeds `max_arena_size() - GUARD_BYTES`, sets `arena_sparse_high_va = true` and
+    ///   keeps the process on Hybrid Tier 2 without demoting.
     fn ensure_arena_covers(&mut self, end: u64) -> ArenaCover {
         if let Some(arena) = &self.direct_arena {
-            if end <= arena.usable_end() {
+            if end <= arena.usable_end() || self.arena_sparse_high_va {
                 return ArenaCover::Covered;
             }
             let Some(target_size) = direct_arena::arena_size_for_end(end) else {
-                self.demote_direct_arena();
-                return ArenaCover::NotArena;
+                self.arena_sparse_high_va = true;
+                return ArenaCover::Covered;
             };
             let now_ms = direct_arena::monotonic_ms();
             let new_lease = match self.direct_arenas.clone() {
@@ -3305,10 +3256,10 @@ impl Mm {
             return ArenaCover::Grew;
         }
         if self.direct_arena_eligible || self.arena_promotable {
-            if direct_arena::arena_size_for_end(end).is_some() {
-                return ArenaCover::Covered;
+            if direct_arena::arena_size_for_end(end).is_none() {
+                self.arena_sparse_high_va = true;
             }
-            self.demote_direct_arena();
+            return ArenaCover::Covered;
         }
         ArenaCover::NotArena
     }
@@ -6757,7 +6708,7 @@ impl Mm {
                 // A grows-down mapping must grow downwards inside its host memory
                 // ([`Mm::extend_down`]), not just be reserved
                 let (region, host) = if shared || flags & flags::MAP_GROWSDOWN != 0 {
-                    self.new_anonymous_for_mm(len, reserve)?
+                    self.new_anonymous_for_mm_at(start, len, reserve)?
                 } else if !droppable
                     && prot & (prot::READ | prot::WRITE) != 0
                     && let Some(arena) = &self.direct_arena
@@ -6766,7 +6717,7 @@ impl Mm {
                     let base = region.base;
                     (region, base)
                 } else {
-                    self.private_anonymous_for_mm(len, prot, reserve)?
+                    self.private_anonymous_for_mm_at(start, len, prot, reserve)?
                 };
                 let backing = if shared {
                     Backing::Shared
@@ -7052,7 +7003,8 @@ impl Mm {
             }
             match v.backing {
                 Backing::Anonymous => {
-                    (remnant.region, remnant.host) = self.private_anonymous_for_mm(
+                    (remnant.region, remnant.host) = self.private_anonymous_for_mm_at(
+                        s,
                         len,
                         v.prot,
                         v.prot & prot::WRITE != 0 && !v.noreserve,
@@ -7491,7 +7443,9 @@ impl Mm {
             _ => {
                 let reserve = template.prot & prot::WRITE != 0 && !template.noreserve;
                 let (region, host) = if template.reserved() {
-                    self.private_anonymous_for_mm(len, 0, false)?
+                    let region = HostRegion::reserved();
+                    let host = region.base;
+                    (region, host)
                 } else {
                     self.new_anonymous_for_mm(len, reserve)?
                 };
@@ -8095,8 +8049,8 @@ impl Mm {
             }
         }
         // A reservation (HostRegion::reserved) becomes accessible: give this part host memory.
-        // If `end` already exceeds `max_arena_size() - GUARD_BYTES`, demote off Direct Arena
-        // before backing so we do not allocate doomed `memfd`s for a Tier 1 process.
+        // If `end` already exceeds `max_arena_size() - GUARD_BYTES`, lock into
+        // `arena_sparse_high_va` before backing so out-of-window slices skip `memfd` allocation.
         if mmu_prot(prot) != 0 {
             self.check_arena_reserved_end(end);
             let reserved: Vec<(u64, bool)> = self
@@ -9948,7 +9902,6 @@ impl Mm {
         child.brk = self.brk;
         child.vdso = self.vdso;
         child.vdso_svc = self.vdso_svc;
-        child.vdso_timens = self.vdso_timens;
         child.code = self.code;
         child.data = self.data;
         child.args = self.args;
@@ -9972,10 +9925,10 @@ impl Mm {
         // Tier 2 once they cross the activity threshold.
         child.compact_layout = self.compact_layout;
         child.mmap_top = self.mmap_top;
+        child.arena_sparse_high_va = self.arena_sparse_high_va;
         if (self.direct_arena_eligible || self.arena_promotable)
             && self.compact_layout
             && self.mmap_top <= direct_arena::max_arena_size()
-            && direct_arena::arena_size_for_end(self.highest_vma_end()).is_some()
         {
             let now_ms = direct_arena::monotonic_ms();
             child.arena_promotable = true;
@@ -11254,12 +11207,26 @@ impl Mm {
                 return false;
             }
         }
-        let limit = if self.direct_arena_eligible || self.arena_promotable {
+        let limit = if (self.direct_arena_eligible || self.arena_promotable)
+            && !self.arena_sparse_high_va
+        {
             self.mmap_top
         } else {
             self.mmap_top.max(DEFAULT_MMAP_TOP)
         };
         self.range_fits(hint, len, limit)
+    }
+
+    /// Canonical high-VA placement for host `[vvar]` + `[vdso]` in Direct Arena layout
+    /// (`VDSO_TOP_DIRECT - (vvar_len + vdso_len)`), returning the `[vdso]` base address when free.
+    pub(crate) fn find_high_vdso_base(&self, vvar_len: u64, vdso_len: u64) -> Option<u64> {
+        let total = vvar_len.checked_add(vdso_len)?;
+        let start = direct_arena::VDSO_TOP_DIRECT.checked_sub(total)?;
+        if self.is_free(start, total) {
+            Some(start + vvar_len)
+        } else {
+            None
+        }
     }
 
     /// Finds the lowest `align`-aligned free range of length `len` inside `[min_floor, limit_top)`
@@ -11522,7 +11489,7 @@ impl Mm {
             return Ok(());
         }
         let len = v.len;
-        let (region, host) = self.new_anonymous_for_mm(len, reserve)?;
+        let (region, host) = self.new_anonymous_for_mm_at(start, len, reserve)?;
         let v = self.vmas.get_mut(&start).unwrap();
         v.region = region;
         v.host = host;
@@ -11830,11 +11797,32 @@ impl Mm {
         Ok(())
     }
 
-    /// Host memory for a new private anonymous mapping: a `PROT_NONE` one is only a reservation
-    /// and takes no host address space ([`HostRegion::reserved`]); the rest as
-    /// [`Mm::new_anonymous_for_mm`].
-    fn private_anonymous_for_mm(
+    /// Whether an anonymous mapping at guest VA `start` should receive `memfd` backing so it can
+    /// be mirrored into Window 0. VMAs placed above the mirrorable Window 0 range (e.g., high-VA
+    /// `[vdso]` or PartitionAlloc/V8 heaps in `arena_sparse_high_va` mode) stay on standard host
+    /// `MAP_PRIVATE | MAP_ANONYMOUS` backing and execute via Hybrid Tier 2's `STUB_ARENA_TLB`.
+    #[inline]
+    fn arena_prefers_memfd(&self, start: u64) -> bool {
+        if !self.direct_arena_eligible {
+            return false;
+        }
+        let limit = if self.arena_sparse_high_va {
+            self.direct_arena
+                .as_ref()
+                .map_or(direct_arena::MIN_ARENA_SIZE, |a| a.size())
+                .saturating_sub(direct_arena::GUARD_BYTES)
+        } else {
+            direct_arena::max_arena_size().saturating_sub(direct_arena::GUARD_BYTES)
+        };
+        start < limit
+    }
+
+    /// Host memory for a new private anonymous mapping at guest VA `start`: a `PROT_NONE` one is
+    /// only a reservation and takes no host address space ([`HostRegion::reserved`]); the rest as
+    /// [`Mm::new_anonymous_for_mm_at`].
+    fn private_anonymous_for_mm_at(
         &self,
+        start: u64,
         len: u64,
         prot: u32,
         reserve: bool,
@@ -11844,7 +11832,16 @@ impl Mm {
             let host = region.base;
             return Ok((region, host));
         }
-        self.new_anonymous_for_mm(len, reserve)
+        self.new_anonymous_for_mm_at(start, len, reserve)
+    }
+
+    fn new_anonymous_for_mm_at(
+        &self,
+        start: u64,
+        len: u64,
+        reserve: bool,
+    ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
+        self.new_anonymous_with_for_mm(len, reserve, true, self.arena_prefers_memfd(start))
     }
 
     fn new_anonymous_for_mm(
@@ -11852,7 +11849,7 @@ impl Mm {
         len: u64,
         reserve: bool,
     ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
-        self.new_anonymous_with_for_mm(len, reserve, true)
+        self.new_anonymous_with_for_mm(len, reserve, true, self.direct_arena_eligible)
     }
 
     /// Like [`Mm::new_anonymous_for_mm`] with `MAP_NORESERVE`, for oversized address-space
@@ -11862,7 +11859,7 @@ impl Mm {
         &self,
         len: u64,
     ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
-        self.new_anonymous_with_for_mm(len, false, false)
+        self.new_anonymous_with_for_mm(len, false, false, self.direct_arena_eligible)
     }
 
     fn new_anonymous_with_for_mm(
@@ -11870,6 +11867,7 @@ impl Mm {
         len: u64,
         reserve: bool,
         full: bool,
+        use_memfd: bool,
     ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
         // Linux `ftruncate` + `mmap(MAP_SHARED)` on a `memfd` skips host commit accounting
         // (`security_vm_enough_memory_mm`), behaving like `MAP_NORESERVE` regardless of flags.
@@ -11881,7 +11879,7 @@ impl Mm {
                 return Err(Errno::ENOMEM);
             }
         }
-        if self.direct_arena_eligible
+        if use_memfd
             && let Ok(host_len) = usize::try_from(len)
             && let Ok(alloc) = direct_arena::alloc_memfd_region_pooled(host_len)
         {
@@ -12085,6 +12083,7 @@ impl Mm {
         }
         let v_end = start.saturating_add(v.len);
         let is_accessible = v.prot != 0;
+        let is_high_vdso = v.foreign() || self.is_vdso_start(start);
         let prefill_p = v.prefill_prot();
         let eager = v.arena_eager_len(prefill_p);
         let skip_eager_ro_anon = v.backing == Backing::Anonymous
@@ -12092,7 +12091,13 @@ impl Mm {
             && !v.probe_writes.get()
             && v.prot & prot::WRITE != 0;
         self.put_vma(start, v);
-        if is_accessible {
+        if is_high_vdso {
+            // High-VA `[vvar]`/`[vdso]` lives above `MAX_ARENA_SIZE` for `STUB_ARENA_TLB` clock
+            // reads and never triggers sparse-high-VA locking or Window 0 growth.
+            if self.direct_arena.is_some() {
+                self.arena_evict_retained(start, v_end - start);
+            }
+        } else if is_accessible {
             if self.ensure_arena_covers(v_end) == ArenaCover::Covered && self.direct_arena.is_some()
             {
                 let status = if eager != 0 && !skip_eager_ro_anon {

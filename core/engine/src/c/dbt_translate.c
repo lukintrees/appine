@@ -30,6 +30,7 @@ static void emit_to_refill(struct xlate *x, uint64_t pc, unsigned addr_reg, unsi
     if (x->nfixups < MAX_FIXUPS)
         x->fixups[x->nfixups] = (struct fixup){here(x), FIX_IMM19, x->nstubs};
     x->nstubs++;
+    x->stub_words += MAX_STUB_WORDS;
     x->nfixups++; /* overflow is checked by prepare() */
     emit(x, enc_cbnz_x(T1));
 }
@@ -476,14 +477,35 @@ static inline void kill_rd_state(struct xlate *x, unsigned rd, bool writes_sp)
 }
 
 /* Emit Direct Arena bounds check + register-based transform: T2 = addr_reg + ARENA_BASE.
- * Any address >= arena_size, kernel-half VA, or TBI0-tagged pointer branches cleanly to R_INTERP. */
-static void emit_arena_addr(struct xlate *x, unsigned addr_reg, uint64_t pc, bool skip_check)
+ * Any address >= arena_size, kernel-half VA, or TBI0-tagged pointer branches out-of-line to
+ * STUB_ARENA_TLB (Hybrid Tier 2 JIT Soft-TLB) for `[addr_reg + tlb_off, addr_reg + tlb_off +
+ * tlb_bytes)`, reconstructing `T2 = addend + addr_reg` and rejoining at `here(x) + 2` (the
+ * hardware load/store immediately after `add T2, addr_reg, ARENA_BASE`). */
+static void emit_arena_addr_tlb(struct xlate *x, unsigned addr_reg, uint64_t pc, bool skip_check,
+                                int32_t tlb_off, unsigned tlb_bytes, bool write)
 {
     dbt_grp_kill_reg(x, T2);
     if (!skip_check) {
         emit(x, enc_bic_reg(T1, addr_reg, ARENA_MASK));
         dbt_tmp_kill(x, T1);
-        emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_INTERP, pc);
+        /* The out-of-line STUB_ARENA_TLB path may use T0 (when tlb_off != 0 or on refill miss),
+         * so invalidate any stolen guest register cached in T0 before the subsequent memop. */
+        dbt_tmp_kill(x, T0);
+        if (x->nstubs < MAX_STUBS)
+            x->stubs[x->nstubs] = (struct stub){.reason = STUB_ARENA_TLB,
+                                                .pc = pc,
+                                                .resume = here(x) + 2,
+                                                .offset = tlb_off,
+                                                .bytes = tlb_bytes,
+                                                .write = write,
+                                                .fail = R_INTERP,
+                                                .base_reg = (uint8_t)addr_reg};
+        if (x->nfixups < MAX_FIXUPS)
+            x->fixups[x->nfixups] = (struct fixup){here(x), FIX_IMM19, x->nstubs};
+        x->nstubs++;
+        x->stub_words += ARENA_TLB_STUB_MAX_WORDS;
+        x->nfixups++;
+        emit(x, enc_cbnz_x(T1));
     }
     emit(x, enc_add_lsl(T2, addr_reg, ARENA_BASE, 0));
 }
@@ -556,12 +578,172 @@ static inline bool arena_imm_fits(const struct memop *m, int64_t off, bool *is_u
     return (off & (stride - 1)) == 0 && off >= -64 * stride && off <= 63 * stride;
 }
 
+/* True when `reg_mask` contains at least 3 distinct stolen guest registers (forcing T2 as the
+ * third temporary in emit_operands_slow / SIMD lowering). Bit 31 is never set in stolen_mask. */
+static inline bool arena_has_three_stolen(uint32_t stolen_mask, uint32_t reg_mask)
+{
+    uint32_t seen = reg_mask & stolen_mask;
+    seen &= seen - 1;
+    seen &= seen - 1;
+    return seen != 0;
+}
+
+/* Look ahead over straight-line instructions following `x->idx` to coalesce consecutive
+ * `t2_base_reg == rn_idx` accesses into one bounded `[lo, hi)` (`hi - lo <= GROUP_SPAN`) Soft-TLB
+ * range check for STUB_ARENA_TLB. Conservative early termination is always sound because `t2_hit`
+ * enforces `eff_off in [t2_tlb_lo, t2_tlb_hi)` and `m->load || t2_tlb_write` on every reuse. */
+static void arena_scan_t2_span(const struct xlate *x, unsigned rn_idx, int32_t init_lo,
+                               int32_t init_hi, bool init_write, int32_t init_drift,
+                               bool lock_lo_zero, int32_t *out_lo, int32_t *out_hi,
+                               bool *out_write)
+{
+    int32_t lo = init_lo;
+    int32_t hi = init_hi;
+    bool any_write = init_write;
+    int32_t drift = init_drift;
+    uint32_t stolen = x->d->r->stolen_mask;
+    unsigned scan_end = x->trace ? x->trace_len : (x->copied < x->limit ? x->copied : x->limit);
+    unsigned max_end = x->idx + 33;
+    if (scan_end > max_end)
+        scan_end = max_end;
+
+    for (unsigned j = x->idx + 1; j < scan_end; j++) {
+        uint32_t insn;
+        if (x->trace) {
+            if (x->trace[j].kind != TRACE_STEP_INSN)
+                break;
+            if (x->hoist && x->hoist->step_slot[j] >= 0)
+                break;
+            insn = x->trace[j].insn;
+        } else {
+            if (x->has_fwd && is_join_idx(x, j))
+                break;
+            insn = x->words[j];
+        }
+        unsigned top = FIELD(insn, 28, 25);
+        if ((top & 5u) == 4u) {
+            struct memop nm;
+            if (!dbt_decode_any_memop(insn, 0, &nm))
+                break;
+            if (nm.prefetch)
+                continue;
+            if (nm.rn != rn_idx || nm.mode == M_REG || nm.mode == M_LITERAL)
+                break;
+            int64_t eff_off = (int64_t)drift + (nm.mode == M_POST ? 0 : nm.imm);
+            bool dummy_unscaled = false;
+            if (!arena_imm_fits(&nm, eff_off, &dummy_unscaled))
+                break;
+            int64_t nbytes = (int64_t)memop_bytes(&nm);
+            int64_t cand_lo = eff_off < lo ? eff_off : lo;
+            int64_t cand_hi = eff_off + nbytes > hi ? eff_off + nbytes : hi;
+            if (lock_lo_zero && cand_lo < 0)
+                break;
+            if (cand_hi - cand_lo > GROUP_SPAN)
+                break;
+            lo = (int32_t)cand_lo;
+            hi = (int32_t)cand_hi;
+            any_write |= !nm.load;
+            if (nm.mode == M_PRE || nm.mode == M_POST) {
+                if (nm.wb_reg)
+                    break;
+                int64_t next_drift = (int64_t)drift + nm.imm;
+                if (next_drift < -ARENA_T2_DRIFT_MAX || next_drift > ARENA_T2_DRIFT_MAX)
+                    break;
+                drift = (int32_t)next_drift;
+            }
+            if (nm.load && !nm.simd &&
+                (nm.rt == rn_idx || (nm.pair && nm.rt2 == rn_idx)))
+                break;
+            continue;
+        }
+        if ((top & 0xeu) == 0xau) /* branches & system */
+            break;
+        if ((top & 0xeu) == 0x8u) { /* DP immediate */
+            unsigned g = FIELD(insn, 25, 23);
+            unsigned rd = insn & 31;
+            if (g == 2 && BIT(insn, 31)) { /* 64-bit ADD/SUB imm */
+                bool updates_rn = rd == rn_idx && (rn_idx < 31 || !BIT(insn, 29));
+                if (updates_rn) {
+                    if (FIELD(insn, 9, 5) != rn_idx)
+                        break;
+                    int64_t next_drift = (int64_t)drift + dbt_affine_addsub_delta(insn);
+                    if (next_drift < -ARENA_T2_DRIFT_MAX || next_drift > ARENA_T2_DRIFT_MAX)
+                        break;
+                    drift = (int32_t)next_drift;
+                }
+                continue;
+            }
+            if (g == 7 && /* EXTR: 3 GPR operands can clobber T2 if all 3 are distinct stolen */
+                arena_has_three_stolen(
+                    stolen, (1u << rd) | (1u << FIELD(insn, 9, 5)) | (1u << FIELD(insn, 20, 16))))
+                break;
+            if (rn_idx < 31 && rd == rn_idx)
+                break;
+            if (rn_idx == 31 && (g == 2 || g == 4) && rd == 31 && !BIT(insn, 29))
+                break;
+            continue;
+        }
+        if (top == 0x5 || top == 0xd) { /* DP register */
+            struct operands o;
+            if (!dbt_dp_operands(insn, &o))
+                break;
+            unsigned rd = insn & 31;
+            if (o.writes_rd && rd == rn_idx && (rd < 31 || o.sp[0]))
+                break;
+            if (o.n >= 3) {
+                uint32_t mask = (1u << ((insn >> o.pos[0]) & 31)) |
+                                (1u << ((insn >> o.pos[1]) & 31)) |
+                                (1u << ((insn >> o.pos[2]) & 31));
+                if (o.n > 3)
+                    mask |= 1u << ((insn >> o.pos[3]) & 31);
+                if (arena_has_three_stolen(stolen, mask))
+                    break;
+            }
+            continue;
+        }
+        if ((top & 7u) == 7u) { /* SIMD/FP DP */
+            struct native_desc nd;
+            if (!appine_simd_dp_decode(insn, &nd))
+                break;
+            bool kills_rn = false;
+            for (unsigned i = 0; i < nd.n; i++) {
+                if (nd.gpr[i].store && ((insn >> nd.gpr[i].pos) & 31) == rn_idx && rn_idx < 31) {
+                    kills_rn = true;
+                    break;
+                }
+            }
+            if (kills_rn)
+                break;
+            if (nd.n >= 3 &&
+                arena_has_three_stolen(stolen, (1u << ((insn >> nd.gpr[0].pos) & 31)) |
+                                                   (1u << ((insn >> nd.gpr[1].pos) & 31)) |
+                                                   (1u << ((insn >> nd.gpr[2].pos) & 31))))
+                break;
+            continue;
+        }
+        if (dbt_is_nogpr_ctrl(insn))
+            continue;
+        if (dbt_is_mrs_tpidr_el0(insn)) {
+            if (rn_idx < 31 && (insn & 31) == rn_idx)
+                break;
+            continue;
+        }
+        break;
+    }
+
+    *out_lo = lo;
+    *out_hi = hi;
+    *out_write = any_write;
+}
+
 /* Direct Arena lowering for single/pair/SIMD-structure loads & stores:
  * - Reuses cached host base T2 = base + ARENA_BASE (with ±16 KiB drift t2_base_off) to emit a
  *   single native load/store without touching T1 (preserving stolen-reg cache tmp_guest[1]).
  * - Skips bic+cbnz when base is already in arena_ok_mask (proven < arena_size).
  * - Folds compile-time M_LITERAL <= 4 GiB directly into T2 (reusing T2 across nearby literals).
- * - Keeps SP validated across M_PRE prologues (stp [sp, #-N]!) and bounded add/sub sp drift. */
+ * - Keeps SP validated across M_PRE prologues (stp [sp, #-N]!) and bounded add/sub sp drift.
+ * - Routes out-of-arena accesses cleanly to STUB_ARENA_TLB (Hybrid Tier 2 Soft-TLB) while keeping
+ *   t2_base_reg reuse strictly bounded by [t2_tlb_lo, t2_tlb_hi) and t2_tlb_write. */
 static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint64_t pc)
 {
     unsigned rn_idx = m->rn; /* 0..30 = X0..X30, 31 = SP */
@@ -571,11 +753,13 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
     bool t2_hit = false;
     bool pre_validated_new = false;
     bool pre_t0_live = false;
+    int32_t pre_tlb_hi = 0;
+    bool pre_tlb_write = false;
+    unsigned bytes = memop_bytes(m);
 
     /* 1. Resolve host base in T2 and hardware access offset `access_imm`. */
     if (m->mode == M_LITERAL) {
         uint64_t addr = (uint64_t)m->imm;
-        unsigned bytes = memop_bytes(m);
         if (addr <= APPINE_DIRECT_ARENA_MIN_SIZE - bytes) {
             bool hit_const = false;
             if (x->t2_base_reg == ARENA_T2_CONST) {
@@ -593,16 +777,18 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
             }
         } else {
             emit_mov_const(x, T0, addr);
-            emit_arena_addr(x, T0, pc, false);
+            emit_arena_addr_tlb(x, T0, pc, false, 0, bytes, !m->load);
         }
     } else {
         if (is_sp)
             dbt_emit_sp_check(x, pc);
 
-        /* Fast path: T2 already holds H_BASE + V_orig for rn_idx with bounded drift. */
+        /* Fast path: T2 already holds host(V_orig) for rn_idx with bounded drift and covered by
+         * the active [t2_tlb_lo, t2_tlb_hi) / t2_tlb_write envelope. */
         if (m->mode != M_REG && x->t2_base_reg == (int8_t)rn_idx) {
             int64_t eff_off = (int64_t)x->t2_base_off + (m->mode == M_POST ? 0 : m->imm);
-            if (arena_imm_fits(m, eff_off, &is_unscaled)) {
+            if (eff_off >= x->t2_tlb_lo && eff_off + (int64_t)bytes <= x->t2_tlb_hi &&
+                (m->load || x->t2_tlb_write) && arena_imm_fits(m, eff_off, &is_unscaled)) {
                 access_imm = eff_off;
                 t2_hit = true;
             }
@@ -619,10 +805,30 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
             if (m->mode == M_POST ||
                 ((m->mode == M_OFFSET || (m->mode == M_PRE && base_ok)) &&
                  arena_imm_fits(m, m->imm, &is_unscaled))) {
-                emit_arena_addr(x, base, pc, base_ok);
-                x->arena_ok_mask |= UINT32_C(1) << rn_idx;
-                dbt_arena_t2_set_reg(x, rn_idx);
                 access_imm = m->mode == M_POST ? 0 : m->imm;
+                if (base_ok) {
+                    emit_arena_addr_tlb(x, base, pc, true, 0, bytes, !m->load);
+                    dbt_arena_t2_set_reg(x, rn_idx);
+                } else {
+                    int32_t init_drift =
+                        (m->mode == M_POST && !m->wb_reg && m->imm >= -ARENA_T2_DRIFT_MAX &&
+                         m->imm <= ARENA_T2_DRIFT_MAX)
+                            ? (int32_t)m->imm
+                            : 0;
+                    bool stop_scan = (m->mode == M_POST && m->wb_reg) ||
+                                     (m->load && !m->simd &&
+                                      (m->rt == rn_idx || (m->pair && m->rt2 == rn_idx)));
+                    int32_t tlb_lo = (int32_t)access_imm;
+                    int32_t tlb_hi = (int32_t)(access_imm + (int64_t)bytes);
+                    bool tlb_write = !m->load;
+                    if (!stop_scan) {
+                        arena_scan_t2_span(x, rn_idx, tlb_lo, tlb_hi, tlb_write, init_drift, false,
+                                           &tlb_lo, &tlb_hi, &tlb_write);
+                    }
+                    emit_arena_addr_tlb(x, base, pc, false, tlb_lo, (unsigned)(tlb_hi - tlb_lo),
+                                        tlb_write);
+                    dbt_arena_t2_set_reg_tlb(x, rn_idx, tlb_lo, tlb_hi, tlb_write);
+                }
             } else if (m->mode == M_PRE) {
                 unsigned addr_reg = base;
                 if (m->imm != 0) {
@@ -630,8 +836,21 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
                     addr_reg = T0;
                     pre_t0_live = true;
                 }
-                emit_arena_addr(x, addr_reg, pc, false);
+                int32_t tlb_lo = 0;
+                int32_t tlb_hi = (int32_t)bytes;
+                bool tlb_write = !m->load;
+                bool stop_scan = m->load && !m->simd &&
+                                 (m->rt == rn_idx || (m->pair && m->rt2 == rn_idx));
+                if (!stop_scan) {
+                    /* Keep tlb_lo == 0 so STUB_ARENA_TLB leaves T0 == base + m->imm untouched
+                     * for post-access writeback when pre_t0_live is true. */
+                    arena_scan_t2_span(x, rn_idx, 0, tlb_hi, tlb_write, 0, true, &tlb_lo, &tlb_hi,
+                                       &tlb_write);
+                }
+                emit_arena_addr_tlb(x, addr_reg, pc, false, 0, (unsigned)tlb_hi, tlb_write);
                 pre_validated_new = true;
+                pre_tlb_hi = tlb_hi;
+                pre_tlb_write = tlb_write;
                 access_imm = 0;
             } else {
                 /* M_REG or M_OFFSET whose non-zero immediate does not fit inline off T2
@@ -648,7 +867,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
                 } else {
                     emit_add_const(x, T0, base, m->imm);
                 }
-                emit_arena_addr(x, T0, pc, false);
+                emit_arena_addr_tlb(x, T0, pc, false, 0, bytes, !m->load);
             }
         }
     }
@@ -724,8 +943,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
                 emit_memop_writeback(x, m, is_sp ? REG_SP : rn_idx);
             }
         }
-        x->arena_ok_mask |= UINT32_C(1) << rn_idx;
-        dbt_arena_t2_set_reg(x, rn_idx);
+        dbt_arena_t2_set_reg_tlb(x, rn_idx, 0, pre_tlb_hi, pre_tlb_write);
     } else {
         emit_memop_writeback(x, m, is_sp ? REG_SP : rn_idx);
     }
@@ -867,9 +1085,10 @@ static bool try_fold_rodata(struct xlate *x, const struct memop *m, bool *out_ko
     if (nwords) {
         if (x->nro_lits >= MAX_RO_LITS)
             return false;
-        if (x->n + x->ro_lit_words + nwords +
-                (size_t)(x->nstubs + x->fwd_pending + INSN_MAX_STUBS) * MAX_STUB_WORDS +
-                INSN_MAX_WORDS >
+        size_t per_insn_stub = dbt_uses_arena(x->d) ? ARENA_TLB_STUB_MAX_WORDS : MAX_STUB_WORDS;
+        if (x->n + x->ro_lit_words + nwords + x->stub_words +
+                (size_t)x->fwd_pending * MAX_STUB_WORDS +
+                (size_t)INSN_MAX_STUBS * per_insn_stub + INSN_MAX_WORDS >
             MAX_BLOCK_WORDS)
             return false;
     }
@@ -1106,7 +1325,7 @@ static void emit_atomic_address_off(struct xlate *x, unsigned rn, int64_t off, u
         emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_INTERP, pc);
     }
     if (dbt_uses_arena(x->d)) {
-        emit_arena_addr(x, addr_reg, pc, false);
+        emit_arena_addr_tlb(x, addr_reg, pc, false, 0, bytes, write);
         dbt_tmp_reset(x);
         x->st->insns_memory++;
         return;
@@ -1687,6 +1906,9 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
             x->join_t2_reg[js] = x->t2_base_reg;
             x->join_t2_off[js] = x->t2_base_off;
             x->join_t2_const[js] = x->t2_const_gva;
+            x->join_t2_tlb_lo[js] = x->t2_tlb_lo;
+            x->join_t2_tlb_hi[js] = x->t2_tlb_hi;
+            x->join_t2_tlb_write[js] = x->t2_tlb_write;
             for (unsigned k = 0; k < 3; k++)
                 x->join_grp_reg[js][k] = x->grp_reg[k];
             dbt_ka_copy(&x->join_konst[js], x->join_kval[js], &x->join_affine[js],
@@ -1697,9 +1919,14 @@ static void emit_fwd_branch(struct xlate *x, uint32_t insn, enum fixup_kind kind
                 block_bit_clear(x->join_sp_aligned, jsu);
             x->join_arena_ok[js] &= x->arena_ok_mask;
             if (x->join_t2_reg[js] != ARENA_T2_NONE &&
-                !dbt_arena_t2_equal(x->join_t2_reg[js], x->join_t2_off[js], x->join_t2_const[js],
-                                    x->t2_base_reg, x->t2_base_off, x->t2_const_gva))
+                !dbt_arena_t2_meet(x->join_t2_reg[js], x->join_t2_off[js], x->join_t2_const[js],
+                                   x->join_t2_tlb_lo[js], x->join_t2_tlb_hi[js],
+                                   x->join_t2_tlb_write[js], x->t2_base_reg, x->t2_base_off,
+                                   x->t2_const_gva, x->t2_tlb_lo, x->t2_tlb_hi, x->t2_tlb_write,
+                                   &x->join_t2_tlb_lo[js], &x->join_t2_tlb_hi[js],
+                                   &x->join_t2_tlb_write[js])) {
                 x->join_t2_reg[js] = ARENA_T2_NONE;
+            }
             for (unsigned k = 0; k < 3; k++) {
                 if (x->join_grp_reg[js][k] != x->grp_reg[k])
                     x->join_grp_reg[js][k] = -1;
@@ -1966,7 +2193,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         emit(x, enc_and_clear_low(T0, T0, 6));
         _Static_assert(DCZ_BLOCK == 64, "the block size of DC ZVA");
         if (dbt_uses_arena(x->d)) {
-            emit_arena_addr(x, T0, pc, false);
+            emit_arena_addr_tlb(x, T0, pc, false, 0, DCZ_BLOCK, true);
         } else {
             dbt_emit_tlb_check(x, pc, DCZ_BLOCK, true, true, false, R_INTERP);
             emit(x, enc_add_lsl(T2, T2, T0, 0));
@@ -1994,7 +2221,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         cmo == 0xd50b7c20u || cmo == 0xd50b7d20u) {
         emit_xreg_to_t0(x, insn & 31);
         if (dbt_uses_arena(x->d)) {
-            emit_arena_addr(x, T0, pc, false);
+            emit_arena_addr_tlb(x, T0, pc, false, 0, 1, false);
             dbt_record_arena_fault(x, pc, false, 0);
             emit(x, enc_ldr_size(0, T1, T2));
         } else {

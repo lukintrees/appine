@@ -113,6 +113,59 @@ static void emit_refill_stub(struct xlate *x, const struct stub *s)
     emit(x, (uint32_t)(s->pc >> 32));
 }
 
+/*
+ * Out-of-arena Soft-TLB fallback stub for Hybrid Tier 2 (STUB_ARENA_TLB):
+ * Entered on `bic T1, base_reg, ARENA_MASK; cbnz T1, stub` when a guest VA lies outside
+ * `[0, arena_size)` (e.g., high-VA `[vvar]`, PartitionAlloc, V8 sandbox, kernel VA, or TBI0
+ * tagged pointer). Validates `[base_reg + offset, base_reg + offset + bytes)` via the inline
+ * 4 KiB TLB (and `d->refill[write]` on miss, which handles 2 MiB STLB, radix walk, cross-page
+ * contiguity, watchpoints, and R_INTERP fallback), computes `T2 = addend + base_reg` so every
+ * `[T2, #imm]` inside `[offset, offset + bytes)` hits `host(base_reg + imm)`, and branches back
+ * to `s->resume`. Strictly NZCV-free and preserves all guest registers (only T0/T1/T2 scratch).
+ */
+static void emit_arena_tlb_stub(struct xlate *x, const struct stub *s)
+{
+    if (s->bytes == 0 || s->bytes > 4096 || s->bytes > (1u << REFILL_REASON_SHIFT) ||
+        s->fail >> (REFILL_RESUME_SHIFT - REFILL_REASON_SHIFT))
+        appine_guard_fail();
+    unsigned base = s->base_reg;
+    unsigned addr_reg = base;
+    if (s->offset != 0) {
+        emit_add_const(x, T0, base, (int64_t)s->offset);
+        addr_reg = T0;
+    }
+    unsigned last = addr_reg;
+    if (s->bytes > 1) {
+        emit(x, enc_add_imm(T1, addr_reg, (uint32_t)(s->bytes - 1), 0));
+        last = T1;
+    }
+    emit(x, enc_ubfx(T1, last, APPINE_PAGE_SHIFT, TLB_BITS));
+    emit(x, enc_add_lsl(T1, CTX, T1, 5));
+    emit(x, enc_ldp_x(T1, T2, T1, (int)TLB_OFF + (s->write ? 16 : 0)));
+    emit(x, enc_eon_lsr(T1, T1, addr_reg, APPINE_PAGE_SHIFT));
+    uint32_t *miss = here(x);
+    emit(x, enc_cbnz_x(T1));
+    uint32_t *got_addend = here(x);
+    if (base == T0 && s->offset != 0) {
+        /* T0 was overwritten with base + offset; recover host(base) = addend + T0 - offset. */
+        emit(x, enc_add_lsl(T2, T2, T0, 0));
+        emit_add_const(x, T2, T2, -(int64_t)s->offset);
+    } else {
+        emit(x, enc_add_lsl(T2, T2, base, 0));
+    }
+    emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
+    patch_local(x, miss, here(x));
+    if (addr_reg != T0)
+        emit(x, enc_mov(T0, addr_reg));
+    emit(x, enc_adr(T1, 8));
+    emit_to_routine(x, s->write ? TO_REFILL_WRITE : TO_REFILL_READ);
+    intptr_t resume = got_addend - here(x);
+    emit(x, (uint32_t)resume << REFILL_RESUME_SHIFT | s->fail << REFILL_REASON_SHIFT |
+                (s->bytes - 1));
+    emit(x, (uint32_t)s->pc);
+    emit(x, (uint32_t)(s->pc >> 32));
+}
+
 /* Emit deduplicated immutable .rodata literal pool (largest widths first so 8B/4B literals can
  * share prefixes with 16B entries) and patch each LDR (literal) imm19. */
 static void emit_ro_literal_pool(struct xlate *x)
@@ -164,6 +217,10 @@ void dbt_emit_stubs(struct xlate *x)
         s->addr = here(x);
         if (s->reason == STUB_REFILL) {
             emit_refill_stub(x, s);
+            continue;
+        }
+        if (s->reason == STUB_ARENA_TLB) {
+            emit_arena_tlb_stub(x, s);
             continue;
         }
         if (s->reason == STUB_LOAD_FP) {
@@ -734,13 +791,21 @@ static void resolve_fwd_join(struct xlate *x, unsigned idx, bool prev_dead)
     int8_t br_t2_reg = has_edge ? x->join_t2_reg[js] : ARENA_T2_NONE;
     int32_t br_t2_off = br_t2_reg != ARENA_T2_NONE ? x->join_t2_off[js] : 0;
     uint64_t br_t2_const = br_t2_reg == ARENA_T2_CONST ? x->join_t2_const[js] : 0;
+    int32_t br_t2_lo = br_t2_reg != ARENA_T2_NONE ? x->join_t2_tlb_lo[js] : 0;
+    int32_t br_t2_hi = br_t2_reg != ARENA_T2_NONE ? x->join_t2_tlb_hi[js] : 0;
+    bool br_t2_write = br_t2_reg != ARENA_T2_NONE && x->join_t2_tlb_write[js];
     if (prev_dead) {
         x->t2_base_reg = br_t2_reg;
         x->t2_base_off = br_t2_off;
         x->t2_const_gva = br_t2_const;
+        x->t2_tlb_lo = br_t2_lo;
+        x->t2_tlb_hi = br_t2_hi;
+        x->t2_tlb_write = br_t2_write;
     } else if (x->t2_base_reg != ARENA_T2_NONE &&
-               !dbt_arena_t2_equal(x->t2_base_reg, x->t2_base_off, x->t2_const_gva, br_t2_reg,
-                                   br_t2_off, br_t2_const)) {
+               !dbt_arena_t2_meet(x->t2_base_reg, x->t2_base_off, x->t2_const_gva, x->t2_tlb_lo,
+                                  x->t2_tlb_hi, x->t2_tlb_write, br_t2_reg, br_t2_off, br_t2_const,
+                                  br_t2_lo, br_t2_hi, br_t2_write, &x->t2_tlb_lo, &x->t2_tlb_hi,
+                                  &x->t2_tlb_write)) {
         dbt_arena_t2_kill(x);
     }
     uint8_t live_groups = x->active_groups | (x->hoist ? x->hoist->slot_mask : 0);
@@ -792,14 +857,17 @@ static void emit_fp_loaded_check(struct xlate *x)
     if (x->nfixups < MAX_FIXUPS)
         x->fixups[x->nfixups] = (struct fixup){here(x), FIX_IMM19, x->nstubs};
     x->nstubs++;
+    x->stub_words += MAX_STUB_WORDS;
     x->nfixups++;
     emit(x, enc_cbz_x(T0));
 }
 
 static inline bool xlate_budget_full(const struct xlate *x, unsigned pend)
 {
-    return x->n + x->ro_lit_words + RO_LIT_MAX_WORDS +
-                   (size_t)(x->nstubs + pend + INSN_MAX_STUBS) * MAX_STUB_WORDS + INSN_MAX_WORDS >
+    size_t per_insn_stub = dbt_uses_arena(x->d) ? ARENA_TLB_STUB_MAX_WORDS : MAX_STUB_WORDS;
+    return x->n + x->ro_lit_words + RO_LIT_MAX_WORDS + x->stub_words +
+                   (size_t)pend * MAX_STUB_WORDS + (size_t)INSN_MAX_STUBS * per_insn_stub +
+                   INSN_MAX_WORDS >
                MAX_BLOCK_WORDS ||
            x->nstubs + pend + INSN_MAX_STUBS > MAX_STUBS ||
            x->nfixups + pend + INSN_MAX_FIXUPS > MAX_FIXUPS ||
@@ -909,6 +977,7 @@ retry_prepare:
     x->defined = t->defined;
     x->n = 0;
     x->nstubs = 0;
+    x->stub_words = 0;
     x->nfixups = 0;
     x->nrelocs = 0;
     x->nlinks = 0;

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 10 claims independently verified — 10 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: `kernel/exec` maps `svc_image()` for Direct Arena processes)
+> Maintained: 2026-12-28 (targeted verification only since the full mapping; latest change: Direct Arena loads use native host image() at VDSO_TOP_DIRECT instead of svc_image())
 
 ## Responsibilities
 
@@ -22,7 +22,7 @@ Mapping the image into guest memory and populating `AT_SYSINFO_EHDR` stay in `ke
 ## Public entry points
 
 - `image() -> &'static [u8]` — default guest vDSO bytes mapped at `execve` (`AT_SYSINFO_EHDR`).
-- `svc_image() -> &'static [u8]` — vDSO bytes with clock entries patched to `svc` stubs (mapped at `execve` for Direct Arena processes and restored after `MADV_DONTNEED` whenever `vdso_svc` is active).
+- `svc_image() -> &'static [u8]` — vDSO bytes with clock entries patched to `svc` stubs (mapped at `execve` when `!host()` and restored after `MADV_DONTNEED` whenever `vdso_svc` is active).
 - `host() -> bool` — whether the cached image came from the host kernel (`vvar.is_some()`).
 - `sigreturn_offset() -> u64` — offset of `__kernel_rt_sigreturn` within the image.
 - `vvar() -> Option<Vvar>`, `clocks() -> [(u64, u32); 3]`, `svc_bytes(nr: u32) -> [u8; 12]` (`pub(crate)`) — vvar layout, clock entry offsets/numbers, and `movz x8, #nr; svc #0; ret` stub encoding for `kernel/exec` and `kernel/mm`.

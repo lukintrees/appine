@@ -1971,6 +1971,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     x->defined = t->defined;
     x->n = 0;
     x->nstubs = 0;
+    x->stub_words = 0;
     x->nfixups = 0;
     x->nrelocs = 0;
     x->nlinks = 0;
@@ -2030,6 +2031,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
         if (x->nfixups < MAX_FIXUPS)
             x->fixups[x->nfixups] = (struct fixup){here(x), FIX_IMM19, x->nstubs};
         x->nstubs++;
+        x->stub_words += MAX_STUB_WORDS;
         x->nfixups++;
         emit(x, enc_cbz_x(T0));
         dbt_grp_reset(x);
@@ -2072,9 +2074,11 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     }
 
     bool emitted_closing_tail = false;
+    size_t per_insn_stub = dbt_uses_arena(d) ? ARENA_TLB_STUB_MAX_WORDS : TRACE_MAX_STUB_WORDS;
     for (unsigned i = 0; i < tb->nsteps; i++) {
         bool budget_full =
-            x->n + (size_t)(x->nstubs + INSN_MAX_STUBS) * TRACE_MAX_STUB_WORDS + INSN_MAX_WORDS > MAX_BLOCK_WORDS ||
+            x->n + x->stub_words + (size_t)INSN_MAX_STUBS * per_insn_stub + INSN_MAX_WORDS >
+                MAX_BLOCK_WORDS ||
             x->nstubs + INSN_MAX_STUBS > MAX_STUBS ||
             x->nfixups + INSN_MAX_FIXUPS > MAX_FIXUPS ||
             x->nrelocs + x->nstubs + INSN_MAX_STUBS + 2 > MAX_RELOCS ||
@@ -2137,7 +2141,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     }
 
     if (!emitted_closing_tail) {
-        if (x->n + (size_t)x->nstubs * TRACE_MAX_STUB_WORDS + MAX_STUB_WORDS > MAX_BLOCK_WORDS) {
+        if (x->n + x->stub_words + MAX_STUB_WORDS > MAX_BLOCK_WORDS) {
             x->trace = NULL;
             x->hoist = NULL;
             return false;
@@ -2152,7 +2156,7 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
     }
 
     if (x->nstubs > MAX_STUBS || x->nfixups > MAX_FIXUPS ||
-        x->n + (size_t)x->nstubs * TRACE_MAX_STUB_WORDS > MAX_BLOCK_WORDS) {
+        x->n + x->stub_words > MAX_BLOCK_WORDS) {
         x->trace = NULL;
         x->hoist = NULL;
         return false;

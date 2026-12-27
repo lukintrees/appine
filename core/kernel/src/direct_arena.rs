@@ -49,6 +49,12 @@ pub(crate) const GUARD_BYTES: u64 = 64 << 10;
 /// fitting the initial stack cleanly inside the `4 GiB` baseline arena's usable interior.
 pub(crate) const STACK_TOP_DIRECT: u64 = MIN_ARENA_SIZE - GUARD_BYTES;
 
+/// High canonical ceiling for host `[vvar]` + `[vdso]` in Direct Arena layout (`128 TiB - 16 MiB`,
+/// strictly `< STACK_TOP = 1 << 47` and `>> MAX_ARENA_SIZE = 64 GiB`). Keeping `[vvar]` above
+/// `arena_size` routes host vDSO clock reads directly through Hybrid Tier 2's inline Soft-TLB
+/// (`STUB_ARENA_TLB`) with zero host `SIGSEGV`s and zero `exits_svc`.
+pub(crate) const VDSO_TOP_DIRECT: u64 = (1 << 47) - (16 << 20);
+
 /// Default load base for `ET_DYN` (PIE) executables in Direct Arena layout (`256 MiB`), leaving
 /// `768 MiB` for the main executable and `brk` growth before the canonical `.so` window.
 pub(crate) const ET_DYN_BASE_DIRECT: u64 = 256 << 20;
@@ -2775,7 +2781,8 @@ mod tests {
             owners.borrow_mut().remove(spill_rc.borrow().id);
         }
 
-        // 4. Mapping past max_arena_size() - GUARD_BYTES cleanly demotes to Tier 1.
+        // 4. Mapping past max_arena_size() - GUARD_BYTES enters Hybrid Tier 2 sparse-high-VA mode
+        //    without demoting or disturbing existing Window 0 data.
         {
             let mut mm = mm_rc.borrow_mut();
             let too_high = max_arena_size();
@@ -2789,12 +2796,18 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(mapped, too_high);
-            assert_eq!(mm.direct_arena_base(), 0);
-            assert!(gens.space.load(Ordering::SeqCst) > space_gen0);
-            // Existing data remains intact through soft-MMU after demotion.
+            assert_ne!(mm.direct_arena_base(), 0);
+            assert!(mm.is_arena_sparse_high_va());
+            assert_eq!(gens.space.load(Ordering::SeqCst), space_gen0);
+            // Existing low data remains intact in Window 0 and high data is readable/writable.
             let mut buf = [0u8; 8];
             mm.read(UserSlice::new(low_addr, 8), &mut buf).unwrap();
             assert_eq!(u64::from_le_bytes(buf), 0x1111_2222_3333_4444);
+            assert!(mm.fault_in(too_high, prot::WRITE));
+            mm.write_kernel(too_high, &0x5555_6666_7777_8888u64.to_le_bytes())
+                .unwrap();
+            mm.read(UserSlice::new(too_high, 8), &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0x5555_6666_7777_8888);
         }
         owners.borrow_mut().remove(mm_rc.borrow().id);
     }
@@ -3222,7 +3235,7 @@ mod tests {
     }
 
     #[test]
-    fn mapping_above_max_arena_demotes_and_idle_eviction_reclaims_block() {
+    fn mapping_above_max_arena_stays_hybrid_and_idle_eviction_reclaims_block() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !host_page_eligible() {
             return;
@@ -3234,7 +3247,8 @@ mod tests {
             assert_ne!(mm.direct_arena_base(), 0);
             let gen_before = mm.generations().space.load(Ordering::SeqCst);
 
-            // Mapping past max_arena_size() must cleanly demote off Direct Arena.
+            // Mapping past max_arena_size() keeps the compact 4 GiB Window 0 in Hybrid Tier 2
+            // sparse-high-VA mode instead of demoting off Direct Arena.
             let high = max_arena_size() + (4u64 << 30);
             let mapped = mm
                 .mmap(
@@ -3246,9 +3260,13 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(mapped, high);
-            assert_eq!(mm.direct_arena_base(), 0);
-            assert!(mm.generations().space.load(Ordering::SeqCst) > gen_before);
+            assert_ne!(mm.direct_arena_base(), 0);
+            assert_eq!(mm.direct_arena_size(), MIN_ARENA_SIZE);
+            assert!(mm.is_arena_sparse_high_va());
+            assert_eq!(mm.generations().space.load(Ordering::SeqCst), gen_before);
         }
+        drop(mm_rc);
+        trim_idle_superblocks();
 
         // Fill the entire soft cap with max-order sleeping Mms and verify eviction succeeds.
         let max_sz = max_arena_size();
@@ -6006,8 +6024,9 @@ mod tests {
             assert!(!c.arena_is_mirrored_for_test(addr + 2 * PAGE_SIZE, PAGE_SIZE));
         }
 
-        // Case B: unpromoted forked child mapping past `max_arena_size() - GUARD_BYTES` clears
-        // `arena_promotable` cleanly.
+        // Case B: unpromoted forked child mapping past `max_arena_size() - GUARD_BYTES` switches
+        // into sparse-high-VA mode while remaining `arena_promotable` so it still promotes into
+        // Hybrid Tier 2 with a compact 4 GiB Window 0.
         let child_b = parent_rc.borrow_mut().fork().expect("fork B");
         {
             let mut c = child_b.borrow_mut();
@@ -6022,8 +6041,9 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            assert!(!c.is_arena_promotable());
-            assert!(!c.needs_arena_promotion_check());
+            assert!(c.is_arena_sparse_high_va());
+            assert!(c.is_arena_promotable());
+            assert!(c.is_fork_promotion_pending());
         }
 
         drop(child_b);
@@ -6797,7 +6817,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_arena_loader_uses_svc_vdso_and_shares_code_group() {
+    fn direct_arena_loader_uses_high_va_native_vdso_and_shares_code_group() {
         use crate::loader::{self, Args, Executable};
         use crate::mm::CodeGroups;
         use crate::uaccess::UserSlice;
@@ -6827,8 +6847,9 @@ mod tests {
         .unwrap();
         assert_eq!(mm_t1.vdso_svc, !crate::vdso::host());
 
-        // Tier 2 load: maps `vdso::svc_image()` and sets `vdso_svc == true` so clock reads bypass
-        // unmirrorable foreign `[vvar]` (while still mapping `[vvar]` when `vdso::vvar().is_some()`).
+        // Tier 2 load: when `vdso::host()` is available, maps native host `[vvar]` + `[vdso]` at a
+        // fixed high VA (`VDSO_TOP_DIRECT`, above `max_arena_size()`) so `STUB_ARENA_TLB` resolves
+        // `[vvar]` loads with 0 host SIGSEGVs and 0 `exits_svc` without triggering sparse-high-VA.
         let load_t2 = || {
             let mut mm = Mm::new();
             loader::load_with_arena(&mut mm, &exe, &args, true, &mut |_| {
@@ -6836,12 +6857,19 @@ mod tests {
             })
             .unwrap();
             assert!(mm.is_direct_arena_eligible());
-            assert!(mm.vdso_svc);
-            let svc_img = crate::vdso::svc_image();
-            let mut got = vec![0u8; svc_img.len()];
-            mm.read(UserSlice::new(mm.vdso, svc_img.len()), &mut got)
+            assert!(!mm.is_arena_sparse_high_va());
+            assert_eq!(mm.vdso_svc, !crate::vdso::host());
+            let expected_img = if crate::vdso::host() {
+                assert!(mm.vdso >= max_arena_size());
+                assert!(mm.vdso < (1u64 << 47));
+                crate::vdso::image()
+            } else {
+                crate::vdso::svc_image()
+            };
+            let mut got = vec![0u8; expected_img.len()];
+            mm.read(UserSlice::new(mm.vdso, expected_img.len()), &mut got)
                 .unwrap();
-            assert_eq!(got, svc_img);
+            assert_eq!(got, expected_img);
             if let Some(v) = crate::vdso::vvar() {
                 assert!(mm.is_mapped(mm.vdso - v.len));
             }
@@ -6852,12 +6880,13 @@ mod tests {
         let mm2 = load_t2();
         assert_eq!(mm1.vdso, mm2.vdso);
 
-        // Fork preserves `vdso_svc == true`.
+        // Fork preserves `vdso_svc` and high-VA `[vdso]` address.
         let child = mm1.fork().unwrap();
-        assert!(child.borrow().vdso_svc);
+        assert_eq!(child.borrow().vdso_svc, mm1.vdso_svc);
+        assert_eq!(child.borrow().vdso, mm1.vdso);
         drop(child);
 
-        // Both Tier 2 address spaces share one `CodeGroup` including their `VDSO_SVC_ID` vDSO.
+        // Both Tier 2 address spaces share one `CodeGroup` including their high-VA `[vdso]`.
         let groups = CodeGroups::default();
         let owners = Rc::new(crate::cell::RefCell::new(ArenaOwners::default()));
         let mm1_rc = mm1.into_shared();
@@ -6881,7 +6910,7 @@ mod tests {
     }
 
     #[test]
-    fn prot_none_reservations_skip_growth_within_cap_and_demote_past_cap() {
+    fn prot_none_reservations_skip_growth_within_cap_and_stay_hybrid_past_cap() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !is_supported() {
             return;
@@ -6905,14 +6934,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r16, 8u64 << 30);
-        {
+        let child = {
             let mut mm = mm_rc.borrow_mut();
             assert!(mm.is_direct_arena_eligible());
+            assert!(!mm.is_arena_sparse_high_va());
             assert_eq!(mm.direct_arena_size(), MIN_ARENA_SIZE);
             assert_eq!(gens.arena.load(Ordering::SeqCst), arena_gen0);
-            let child = mm.fork().unwrap();
-            assert!(child.borrow().is_fork_promotion_pending());
-        }
+            mm.fork().unwrap()
+        };
+        assert!(child.borrow().is_fork_promotion_pending());
+        drop(child);
 
         // 2. Committing a sub-range at 8 GiB via `mprotect(RW)` elastically grows 4 GiB -> 16 GiB
         //    and mirrors it coherently.
@@ -6935,7 +6966,9 @@ mod tests {
         }
 
         // 3. A `PROT_NONE` reservation exceeding `max_arena_size() - GUARD_BYTES` (e.g. V8's 1 TiB
-        //    sandbox) immediately demotes to Tier 1 without wasting further arena growths.
+        //    sandbox) locks into Hybrid Tier 2 (`arena_sparse_high_va = true`) without demoting or
+        //    growing Window 0 further, and forked children inherit `arena_sparse_high_va` +
+        //    `arena_promotable` so they promote into a compact 4 GiB Window 0.
         let r1t = mm_rc
             .borrow_mut()
             .mmap(
@@ -6947,10 +6980,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(r1t, 1u64 << 40);
-        {
+        let child = {
             let mut mm = mm_rc.borrow_mut();
-            assert!(!mm.is_direct_arena_eligible());
-            assert!(mm.direct_arena_window().is_none());
+            assert!(mm.is_direct_arena_eligible());
+            assert!(mm.is_arena_sparse_high_va());
+            assert_eq!(mm.direct_arena_size(), 16 << 30);
+            assert_eq!(gens.arena.load(Ordering::SeqCst), arena_gen0 + 1);
             mm.mprotect(r1t, PAGE_SIZE, prot::READ | prot::WRITE)
                 .unwrap();
             assert!(mm.fault_in(r1t, prot::WRITE));
@@ -6959,15 +6994,22 @@ mod tests {
             let mut got = [0u8; 8];
             mm.read(UserSlice::new(r1t, 8), &mut got).unwrap();
             assert_eq!(u64::from_le_bytes(got), 0x1111_2222_3333_4444);
-        }
+            // Low Window 0 data remains intact and mirrored.
+            mm.read(UserSlice::new(r16, 8), &mut got).unwrap();
+            assert_eq!(u64::from_le_bytes(got), 0x8888_1616_aaaa_bbbb);
+            // Forked child inherits sparse-high-VA and remains promotable (4 GiB Window 0).
+            mm.fork().unwrap()
+        };
+        assert!(child.borrow().is_arena_sparse_high_va());
+        assert!(child.borrow().is_fork_promotion_pending());
+        drop(child);
         drop(mm_rc);
         trim_idle_superblocks();
     }
 
     #[test]
-    fn demote_restores_host_vdso_unless_timens_or_multithreaded() {
+    fn high_va_vdso_stays_native_across_eviction_demotion_and_timens_override() {
         use crate::loader::{self, Args, Executable};
-        use crate::task::TaskSync;
         use crate::uaccess::UserSlice;
 
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6975,11 +7017,11 @@ mod tests {
             return;
         }
         let exe = Executable::from_bytes(minimal_dyn_elf());
-        let argv = [b"vdso-demote".to_vec()];
+        let argv = [b"vdso-hybrid".to_vec()];
         let args = Args {
             argv: &argv,
             envp: &[],
-            execfn: b"/vdso-demote",
+            execfn: b"/vdso-hybrid",
             ids: [0; 4],
             secure: false,
             stack_limit: 8 * 1024 * 1024,
@@ -6991,17 +7033,14 @@ mod tests {
                 Err(crate::errno::Errno::ENOENT)
             })
             .unwrap();
-            assert!(mm.vdso_svc);
+            assert_eq!(mm.vdso_svc, !crate::vdso::host());
             mm
         };
 
-        // 1. Reversible eviction keeps `vdso_svc == true`.
+        // 1. Eviction and explicit demotion preserve the native host `[vdso]` without patching.
         let mut mm = load_t2();
         mm.evict_direct_arena();
-        assert!(mm.vdso_svc);
-
-        // 2. Permanent demotion while single-threaded restores host `vdso::image()` when
-        //    `vdso::host()` is true.
+        assert_eq!(mm.vdso_svc, !crate::vdso::host());
         mm.demote_direct_arena();
         assert_eq!(mm.vdso_svc, !crate::vdso::host());
         let expected = if crate::vdso::host() {
@@ -7014,41 +7053,214 @@ mod tests {
             .unwrap();
         assert_eq!(got, expected);
 
-        // 3. Time namespace (`vdso_syscalls`) suppresses host vDSO restoration even on permanent
-        //    demotion, and `vdso_timens` propagates across `Mm::fork`.
+        // 2. Time namespace (`vdso_syscalls`) switches `[vdso]` to the `svc` image and keeps it
+        //    across `Mm::fork` and demotion.
         let mut mm_ns = load_t2();
         mm_ns.vdso_syscalls().unwrap();
+        assert!(mm_ns.vdso_svc);
         let child_ns = mm_ns.fork().unwrap();
         mm_ns.demote_direct_arena();
         assert!(mm_ns.vdso_svc);
         child_ns.borrow_mut().demote_direct_arena();
         assert!(child_ns.borrow().vdso_svc);
-
-        // 4. Multithreaded permanent demotion (`users.len() > 1`) keeps `vdso_svc == true` so no
-        //    sibling thread parked at `vdso + off + 8` can execute overwritten host bytes.
-        let mut mm_mt = load_t2();
-        // SAFETY: `mm_mt` outlives `cpu1` and `cpu2` in this scope.
-        let cpu1 = unsafe { appine_engine::Cpu::new(mm_mt.mmu()) };
-        let cpu2 = unsafe { appine_engine::Cpu::new(mm_mt.mmu()) };
-        let mk_sync = |cpu: &appine_engine::Cpu| {
-            Arc::new(TaskSync {
-                in_guest: AtomicBool::new(false),
-                kicker: cpu.kicker(),
-                entry: crate::task::KernelEntry::default(),
-                native_host_ids: std::sync::atomic::AtomicU64::new(0),
-            })
-        };
-        let t1 = mk_sync(&cpu1);
-        let t2 = mk_sync(&cpu2);
-        mm_mt.add_user(Arc::clone(&t1));
-        mm_mt.add_user(Arc::clone(&t2));
-        mm_mt.demote_direct_arena();
-        assert!(mm_mt.vdso_svc);
-        mm_mt.remove_user(&t2);
-        mm_mt.remove_user(&t1);
-        drop(cpu2);
-        drop(cpu1);
         trim_idle_superblocks();
+    }
+
+    #[test]
+    fn hybrid_tier2_sparse_high_va_machine_end_to_end() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        // Real AArch64 guest on `Machine` (`Tier::DirectArena`):
+        // 1. Maps a low 4 KiB RW page at 0x2000_0000 and writes a sentinel (Window 0).
+        // 2. Maps a 1 TiB `PROT_NONE` reservation at 0x100_0000_0000 (1 TiB, V8 sandbox shape),
+        //    which switches the process into Hybrid Tier 2 (`arena_sparse_high_va = true`) with a
+        //    compact 4 GiB Window 0 instead of demoting.
+        // 3. Commits 2 RW pages at 0x100_0000_0000 via `mprotect(RW)` and writes sentinels via
+        //    `STUB_ARENA_TLB`.
+        // 4. Forks (`clone(SIGCHLD)`), child loops 300 `close(-1)` to cross `FORK_PROMOTE_EXITS`
+        //    and promote lazily into Hybrid Tier 2 (`fork_promotions_for_test()` increments!),
+        //    verifies both low and 1 TiB sentinels, performs a CoW write at 1 TiB + 0x1000, and
+        //    exits 0.
+        // 5. Parent `wait4`s child and verifies both low and 1 TiB pages remain intact.
+        let movz = |d: u32, imm16: u32, shift: u32| 0xd280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let movk = |d: u32, imm16: u32, shift: u32| 0xf280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let movn = |d: u32, imm16: u32, shift: u32| 0x9280_0000 | (shift << 21) | (imm16 << 5) | d;
+        let add_imm = |d: u32, n: u32, imm12: u32| 0x9100_0000 | (imm12 << 10) | (n << 5) | d;
+        let sub_imm = |d: u32, n: u32, imm12: u32| 0xd100_0000 | (imm12 << 10) | (n << 5) | d;
+        let ldr = |t: u32, n: u32, off8: u32| 0xf940_0000 | (off8 << 10) | (n << 5) | t;
+        let str_ = |t: u32, n: u32, off8: u32| 0xf900_0000 | (off8 << 10) | (n << 5) | t;
+        let cmp_reg = |n: u32, m: u32| 0xeb00_001f | (m << 16) | (n << 5);
+        let cbz = |t: u32, rel: i32| 0xb400_0000 | (((rel as u32) & 0x7ffff) << 5) | t;
+        let cbnz = |t: u32, rel: i32| 0xb500_0000 | (((rel as u32) & 0x7ffff) << 5) | t;
+        let b_eq = |rel: i32| 0x5400_0000 | (((rel as u32) & 0x7ffff) << 5);
+        const SVC: u32 = 0xd400_0001;
+
+        let mut w: Vec<u32> = vec![
+            // x19 = 0x2000_0000 (low page), x20 = 0x100_0000_0000 (1 TiB), x26 = 0x100_0000_1000
+            movz(19, 0x2000, 1),
+            movz(20, 0x0100, 2),
+            movz(26, 0x0100, 2),
+            movk(26, 0x1000, 0),
+            // mmap(0x2000_0000, 0x2000, RW, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0)
+            add_imm(0, 19, 0),
+            movz(1, 0x2000, 0),
+            movz(2, 3, 0),
+            movz(3, 0x32, 0),
+            movn(4, 0, 0),
+            movz(5, 0, 0),
+            movz(8, 222, 0),
+            SVC,
+            // x21 = 0x1122_3344_5566_7788 (low sentinel)
+            movz(21, 0x7788, 0),
+            movk(21, 0x5566, 1),
+            movk(21, 0x3344, 2),
+            movk(21, 0x1122, 3),
+            str_(21, 19, 0),
+            // mmap(1 TiB, 1 TiB, PROT_NONE, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0)
+            // MAP_NORESERVE = 0x4000 -> flags = 0x4032
+            add_imm(0, 20, 0),
+            add_imm(1, 20, 0),
+            movz(2, 0, 0),
+            movz(3, 0x4032, 0),
+            movn(4, 0, 0),
+            movz(5, 0, 0),
+            movz(8, 222, 0),
+            SVC,
+            // mprotect(1 TiB, 0x2000, RW) (syscall 226)
+            add_imm(0, 20, 0),
+            movz(1, 0x2000, 0),
+            movz(2, 3, 0),
+            movz(8, 226, 0),
+            SVC,
+            // x27 = 0xdead_beef_cafe_babe (high sentinel)
+            movz(27, 0xbabe, 0),
+            movk(27, 0xcafe, 1),
+            movk(27, 0xbeef, 2),
+            movk(27, 0xdead, 3),
+            str_(27, 20, 0),
+            str_(27, 26, 0),
+            // Verify immediate readback of both low and 1 TiB pages.
+            ldr(10, 19, 0),
+            cmp_reg(10, 21),
+            b_eq(4),
+            movz(0, 1, 0),
+            movz(8, 94, 0),
+            SVC,
+            ldr(11, 20, 0),
+            cmp_reg(11, 27),
+            b_eq(4),
+            movz(0, 2, 0),
+            movz(8, 94, 0),
+            SVC,
+            // clone(SIGCHLD=17, 0, 0, 0, 0) (syscall 220)
+            movz(0, 17, 0),
+            movz(1, 0, 0),
+            movz(2, 0, 0),
+            movz(3, 0, 0),
+            movz(4, 0, 0),
+            movz(8, 220, 0),
+            SVC,
+        ];
+        let branch_to_child_idx = w.len();
+        w.push(0); // patched: cbz x0, child
+
+        // --- Parent path ---
+        w.push(add_imm(22, 0, 0)); // child pid
+        w.push(movz(23, 0x2000, 1));
+        w.push(movk(23, 0x1000, 0)); // status slot at 0x2000_1000
+        w.push(add_imm(0, 22, 0));
+        w.push(add_imm(1, 23, 0));
+        w.push(movz(2, 0, 0));
+        w.push(movz(3, 0, 0));
+        w.push(movz(8, 260, 0)); // wait4
+        w.push(SVC);
+        w.push(ldr(10, 23, 0));
+        w.push(cbz(10, 4));
+        w.push(movz(0, 10, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // Verify parent low and 1 TiB + 0x1000 pages are untouched by child CoW write.
+        w.push(ldr(12, 19, 0));
+        w.push(cmp_reg(12, 21));
+        w.push(b_eq(4));
+        w.push(movz(0, 11, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        w.push(ldr(13, 26, 0));
+        w.push(cmp_reg(13, 27));
+        w.push(b_eq(4));
+        w.push(movz(0, 12, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        w.push(movz(0, 0, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+
+        // --- Child path ---
+        let child_idx = w.len();
+        w[branch_to_child_idx] = cbz(0, (child_idx - branch_to_child_idx) as i32);
+        // Cross FORK_PROMOTE_EXITS (256) so child promotes lazily into Hybrid Tier 2!
+        w.push(movz(24, 300, 0));
+        let loop_idx = w.len();
+        w.push(movn(0, 0, 0));
+        w.push(movz(8, 57, 0)); // close(-1)
+        w.push(SVC);
+        w.push(sub_imm(24, 24, 1));
+        w.push(cbnz(24, -((w.len() - loop_idx) as i32)));
+        // Verify inherited low + 1 TiB sentinels after Tier 2 promotion.
+        w.push(ldr(10, 19, 0));
+        w.push(cmp_reg(10, 21));
+        w.push(b_eq(4));
+        w.push(movz(0, 20, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        w.push(ldr(11, 20, 0));
+        w.push(cmp_reg(11, 27));
+        w.push(b_eq(4));
+        w.push(movz(0, 21, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // CoW write at 1 TiB + 0x1000 and verify readback.
+        w.push(movz(25, 0x4242, 0));
+        w.push(str_(25, 26, 0));
+        w.push(ldr(12, 26, 0));
+        w.push(cmp_reg(12, 25));
+        w.push(b_eq(4));
+        w.push(movz(0, 22, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        w.push(movz(0, 0, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+
+        let bytes: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+        let elf = crate::loader::tests::tiny_elf(2, &bytes);
+        let dir = std::env::temp_dir().join(format!("appine-da-hybrid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(crate::Store::create(&dir).unwrap());
+        crate::write_file(&dir, "/prog", &elf, 0o755, true, 0, 0).unwrap();
+
+        let promos_before = fork_promotions_for_test();
+        let machine = crate::Machine::start(&crate::MachineOptions {
+            tier: crate::Tier::DirectArena,
+            rootfs: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let pid = machine
+            .spawn(b"/prog", &[b"/prog".to_vec()], &[], crate::Stdio::Host)
+            .unwrap();
+        let st = machine.wait(pid);
+        drop(machine);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(st, crate::ExitStatus::Exited(0), "guest failed: {st:?}");
+        assert!(
+            fork_promotions_for_test() > promos_before,
+            "sparse-high-VA forked child must still promote to Hybrid Tier 2"
+        );
     }
 
     #[test]

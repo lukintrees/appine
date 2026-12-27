@@ -15387,11 +15387,11 @@ fn direct_arena_base_cache_literal_and_sp() {
                 "{regs:?} struct load #{i}"
             );
         }
-        // Uncached Direct Arena emitted 2(kick) + 8*4(loads) + 4(svc) + 1*4(R_INTERP) = ~42 words;
-        // Base-register caching emits 2(kick) + 4 + 7*1 + 4(svc) + 4(R_INTERP) = ~21 words.
+        // Uncached Hybrid Direct Arena would emit 2(kick) + 8*(4 + 13 STUB_ARENA_TLB) = ~138 words;
+        // Base-register caching emits 2(kick) + 4 + 7*1 + 4(svc) + ~15(1 STUB_ARENA_TLB) = ~35 words.
         assert!(
-            w_struct <= 26,
-            "{regs:?} 8-load struct chain expected <= 26 host words (uncached ~42), got {w_struct}"
+            w_struct <= 38,
+            "{regs:?} 8-load struct chain expected <= 38 host words (uncached ~138), got {w_struct}"
         );
 
         // Demand fault on 3rd cached load off same base x0 (page 1 PROT_NONE -> recover -> map -> resume).
@@ -15580,8 +15580,8 @@ fn direct_arena_base_cache_literal_and_sp() {
         let w_stolen = code_words(&space) - w_before;
         assert_eq!(g.cpu.state().x[stolen_acc as usize], 105);
         assert!(
-            w_stolen <= 34,
-            "{regs:?} stolen-base 4-load+acc block expected <= 34 host words, got {w_stolen}"
+            w_stolen <= 46,
+            "{regs:?} stolen-base 4-load+acc block expected <= 46 host words, got {w_stolen}"
         );
 
         // 4. Upper guard-band boundary: base at 32 GiB - 4 KiB, 1st load at +0 succeeds (caching
@@ -17466,18 +17466,13 @@ fn direct_arena_shared_space_concurrent_dual_windows() {
                     expected_hi,
                     "{regs:?} HIGH_6G is_b={is_b}"
                 );
-                if is_b {
-                    assert_eq!(
-                        dbt.stats().exits_interp,
-                        interps_before,
-                        "{regs:?} 16 GiB window must run HIGH_6G in-arena"
-                    );
-                } else {
-                    assert!(
-                        dbt.stats().exits_interp > interps_before,
-                        "{regs:?} 4 GiB window must bail HIGH_6G via ARENA_MASK"
-                    );
-                }
+                // Both 16 GiB (in-arena) and 4 GiB (Hybrid Tier 2 STUB_ARENA_TLB) execute
+                // HIGH_6G in translated code with zero Tier 0 exits.
+                assert_eq!(
+                    dbt.stats().exits_interp,
+                    interps_before,
+                    "{regs:?} HIGH_6G (is_b={is_b}) must stay in translated code"
+                );
 
                 // 3. Guard-band straddle at 4 GiB - 4:
                 //    Window A hits its upper 64 KiB PROT_NONE guard band -> STEP_TIER0;
@@ -17767,7 +17762,7 @@ fn direct_arena_live_relocation_zero_retranslation_and_pool_reuse() {
         assert_eq!(g.cpu.state().x[0], 11);
         assert_eq!(read_u64(mem1.page_ptr(0), 8), 11);
 
-        // HIGH_6G bails to Tier 0 on Window 1 (4 GiB).
+        // HIGH_6G executes via Hybrid Tier 2 STUB_ARENA_TLB on Window 1 (4 GiB) with 0 Tier 0 exits.
         let interps_w1 = dbt.stats().exits_interp;
         {
             let st = g.cpu.state_mut();
@@ -17776,7 +17771,7 @@ fn direct_arena_live_relocation_zero_retranslation_and_pool_reuse() {
         }
         assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
         assert_eq!(g.cpu.state().x[0], 0x1010_2020_3030_4041);
-        assert!(dbt.stats().exits_interp > interps_w1);
+        assert_eq!(dbt.stats().exits_interp, interps_w1);
 
         {
             let st = g.cpu.state_mut();
@@ -17939,6 +17934,286 @@ fn direct_arena_live_relocation_zero_retranslation_and_pool_reuse() {
                 "{regs:?} pooled arena_faults must recover against new window base"
             );
         }
+    }
+}
+
+/// Hybrid Tier 2 (Layer 1): verify out-of-arena (`>= arena_size`) accesses route through
+/// `STUB_ARENA_TLB` with zero Tier 0 exits across both `DefaultArena` and `GoArena`, covering
+/// high-VA (`320 GiB`) loads/stores, `LDP`/`STP` aliasing, `M_PRE`/`M_POST`/`M_REG`, `DC ZVA`,
+/// `LDADD`, TBI0-tagged pointers, high-VA `M_LITERAL`, exact write-fault precision inside
+/// coalesced `t2_base_reg` runs, scattered non-contiguous host pages, and `.dbt` template
+/// export/prewarm round-trip.
+#[test]
+#[cfg(target_os = "linux")]
+fn direct_arena_hybrid_soft_tlb_high_va_and_precision() {
+    let _g = lock_pool();
+    if !Dbt::is_supported() || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as i64 {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const WIN_4G: u64 = 4u64 << 30;
+    const HI_RW: u64 = 0x50_0000_0000; // 320 GiB (V8/PartitionAlloc range)
+    const HI_RO: u64 = 0x50_0001_0000;
+    const HI_SCAT: u64 = 0x50_0002_0000;
+    const HI_CODE: u64 = 0x7fff_feff_0000; // high-VA code (like high-VA [vdso])
+
+    let win = DirectArenaReservation::reserve_sized(WIN_4G as usize);
+    let rw_mem = SharedMemfd::new(c"da-hyb-rw", 2);
+    let ro_mem = SharedMemfd::new(c"da-hyb-ro", 1);
+    let scat0 = SharedMemfd::new(c"da-hyb-sc0", 1);
+    let scat1 = SharedMemfd::new(c"da-hyb-sc1", 1);
+    let hi_code_mem = SharedMemfd::new(c"da-hyb-code", 1);
+
+    let write_u64 = |ptr: *mut u8, off: usize, val: u64| unsafe {
+        ptr.add(off).cast::<u64>().write_volatile(val);
+    };
+    let read_u64 = |ptr: *mut u8, off: usize| unsafe { ptr.add(off).cast::<u64>().read_volatile() };
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let mut g = Guest::new();
+        let rw = prot::READ | prot::WRITE;
+        unsafe {
+            g.mmu
+                .map(HI_RW, rw_mem.page_non_null(0), 2 * PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(HI_RO, ro_mem.page_non_null(0), PAGE_SIZE, prot::READ)
+                .unwrap();
+            // Two separate allocations for HI_SCAT + 0 and HI_SCAT + PAGE_SIZE so cross-page
+            // accesses cannot share a single contiguous host addend.
+            g.mmu
+                .map(HI_SCAT, scat0.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(HI_SCAT + PAGE_SIZE, scat1.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(
+                    HI_CODE,
+                    hi_code_mem.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::EXEC,
+                )
+                .unwrap();
+        }
+
+        // Seed values in high-VA pages.
+        write_u64(rw_mem.page_ptr(0), 0, 0x1122_3344_5566_7788);
+        write_u64(rw_mem.page_ptr(0), 8, 0x99aa_bbcc_ddee_ff00);
+        write_u64(rw_mem.page_ptr(0), 0x100, 0xdead_beef_0000_0001);
+        write_u64(rw_mem.page_ptr(0), 0x108, 0xdead_beef_0000_0002);
+        write_u64(rw_mem.page_ptr(0), 0x300, 41);
+        write_u64(ro_mem.page_ptr(0), 0, 0xaaaa_bbbb_cccc_dddd);
+        write_u64(ro_mem.page_ptr(0), 8, 0x1234_5678_9abc_def0);
+        write_u64(
+            scat0.page_ptr(0),
+            (PAGE_SIZE - 8) as usize,
+            0xfeed_face_0000_0001,
+        );
+        write_u64(scat1.page_ptr(0), 0, 0xfeed_face_0000_0002);
+        write_u64(scat1.page_ptr(0), 8, 0xfeed_face_0000_0003);
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert!(unsafe { dbt.set_arena(win.base, WIN_4G) });
+
+        // 1. High-VA coalesced struct loads/stores + M_PRE + M_POST + M_REG + LDP Rt==Rn + DC ZVA
+        //    + LDADDAL.
+        let prog_hi = CODE;
+        g.code(
+            prog_hi,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]
+                0xf940_0402, // ldr x2, [x0, #8]   (t2_hit)
+                0xf900_0801, // str x1, [x0, #16]  (t2_hit)
+                0xf802_0c02, // str x2, [x0, #32]! (M_PRE writeback -> x0 += 32)
+                0xf940_0003, // ldr x3, [x0, #0]   (t2_hit off post-M_PRE x0)
+                0xf840_8404, // ldr x4, [x0], #8   (M_POST writeback -> x0 += 8)
+                0xf865_6806, // ldr x6, [x0, x5]   (M_REG: x0 + x5)
+                0xa940_24e7, // ldp x7, x9, [x7, #0] (LDP Rt == Rn aliasing!)
+                0xd50b_7428, // dc zva, x8
+                0xf8ea_018b, // ldaddal x10, x11, [x12]
+                SVC,
+            ],
+        );
+        let interps0 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog_hi;
+            st.x[0] = HI_RW;
+            st.x[5] = 0x100 - 40; // x0 is HI_RW + 40 at M_REG -> HI_RW + 0x100
+            st.x[7] = HI_RW + 0x100;
+            st.x[8] = HI_RW + 0x200;
+            st.x[10] = 1;
+            st.x[12] = HI_RW + 0x300;
+        }
+        // Seed non-zero bytes at HI_RW + 0x200 to verify DC ZVA zeros them.
+        write_u64(rw_mem.page_ptr(0), 0x200, 0xffff_ffff_ffff_ffff);
+        write_u64(rw_mem.page_ptr(0), 0x238, 0xffff_ffff_ffff_ffff);
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            dbt.stats().exits_interp,
+            interps0,
+            "{regs:?} high-VA hybrid ops must run with 0 exits_interp"
+        );
+        assert_eq!(g.cpu.state().x[0], HI_RW + 40);
+        assert_eq!(g.cpu.state().x[1], 0x1122_3344_5566_7788);
+        assert_eq!(g.cpu.state().x[2], 0x99aa_bbcc_ddee_ff00);
+        assert_eq!(g.cpu.state().x[3], 0x99aa_bbcc_ddee_ff00);
+        assert_eq!(g.cpu.state().x[4], 0x99aa_bbcc_ddee_ff00);
+        assert_eq!(g.cpu.state().x[6], 0xdead_beef_0000_0001);
+        assert_eq!(g.cpu.state().x[7], 0xdead_beef_0000_0001);
+        assert_eq!(g.cpu.state().x[9], 0xdead_beef_0000_0002);
+        assert_eq!(g.cpu.state().x[11], 41);
+        assert_eq!(read_u64(rw_mem.page_ptr(0), 16), 0x1122_3344_5566_7788);
+        assert_eq!(read_u64(rw_mem.page_ptr(0), 32), 0x99aa_bbcc_ddee_ff00);
+        assert_eq!(read_u64(rw_mem.page_ptr(0), 0x200), 0);
+        assert_eq!(read_u64(rw_mem.page_ptr(0), 0x238), 0);
+        assert_eq!(read_u64(rw_mem.page_ptr(0), 0x300), 42);
+
+        // 2. TBI0-tagged high-VA pointer executes with 0 exits_interp via STUB_ARENA_TLB.
+        let prog_tbi = CODE + 0x80;
+        g.code(prog_tbi, &[0xf940_0001, 0xf900_0401, SVC]); // ldr x1, [x0]; str x1, [x0, #8]
+        let interps1 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog_tbi;
+            st.x[0] = (0xabu64 << 56) | HI_RW;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            dbt.stats().exits_interp,
+            interps1,
+            "{regs:?} TBI0-tagged high-VA must run with 0 exits_interp"
+        );
+        assert_eq!(g.cpu.state().x[1], 0x1122_3344_5566_7788);
+        assert_eq!(read_u64(rw_mem.page_ptr(0), 8), 0x1122_3344_5566_7788);
+
+        // 3. Exact write-fault precision inside a coalesced read+write t2_base_reg run on HI_RO:
+        //    `ldr x1, [x0, #0]` must commit x1, then `str x1, [x0, #16]` must fault at its own PC.
+        let prog_ro_fault = CODE + 0xc0;
+        g.code(
+            prog_ro_fault,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]
+                0xf940_0402, // ldr x2, [x0, #8]
+                0xf900_0801, // str x1, [x0, #16]  <- must fault here!
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog_ro_fault;
+            st.x[0] = HI_RO;
+            st.x[1] = 0;
+            st.x[2] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: HI_RO + 16,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} write past RO read in coalesced t2 run must fault precisely"
+        );
+        assert_eq!(g.cpu.state().pc, prog_ro_fault + 8);
+        assert_eq!(g.cpu.state().x[1], 0xaaaa_bbbb_cccc_dddd);
+        assert_eq!(g.cpu.state().x[2], 0x1234_5678_9abc_def0);
+
+        // 4. Scattered non-contiguous high-VA pages straddled by a coalesced t2_base_reg run:
+        //    [x0, #0] is on page 0 (HI_SCAT + 0xff8), [x0, #8] and [x0, #16] are on page 1.
+        let prog_scat = CODE + 0x100;
+        g.code(
+            prog_scat,
+            &[
+                0xf940_0001, // ldr x1, [x0, #0]
+                0xf940_0402, // ldr x2, [x0, #8]
+                0xf940_0803, // ldr x3, [x0, #16]
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog_scat;
+            st.x[0] = HI_SCAT + PAGE_SIZE - 8;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[1], 0xfeed_face_0000_0001);
+        assert_eq!(g.cpu.state().x[2], 0xfeed_face_0000_0002);
+        assert_eq!(g.cpu.state().x[3], 0xfeed_face_0000_0003);
+
+        // 5. High-VA PC-relative M_LITERAL (e.g. high-VA [vdso] loading from adjacent [vvar])
+        //    executes with 0 exits_interp via STUB_ARENA_TLB.
+        for (i, &w) in [
+            0x5800_0040u32, // ldr x0, [pc, #8]  (literal at HI_CODE + 8)
+            SVC,
+            0x3456_789a,
+            0x1234_5678,
+        ]
+        .iter()
+        .enumerate()
+        {
+            unsafe {
+                hi_code_mem
+                    .page_ptr(0)
+                    .add(i * 4)
+                    .cast::<u32>()
+                    .write_volatile(w);
+            }
+        }
+        let interps2 = dbt.stats().exits_interp;
+        g.cpu.state_mut().pc = HI_CODE;
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 0x1234_5678_3456_789a);
+        assert_eq!(
+            dbt.stats().exits_interp,
+            interps2,
+            "{regs:?} high-VA M_LITERAL must run with 0 exits_interp"
+        );
+
+        // 6. `.dbt` export + prewarm round-trip for Tier 2 blocks containing `STUB_ARENA_TLB`
+        //    relocs (`TO_REFILL_READ` / `TO_REFILL_WRITE`).
+        let src = DbtSource {
+            start: CODE,
+            len: PAGE_SIZE,
+            id: [0xda, 0x11, 0x22, 0x33, regs as u64],
+        };
+        let exported = space
+            .export_source(&src, None, 4, 0)
+            .expect("export Hybrid Tier 2 blocks");
+        let space2 = DbtSpace::new(0, regs).unwrap();
+        let prewarmed = space2
+            .prewarm_source(&g.mmu, &src, &exported)
+            .expect("prewarm Hybrid Tier 2 blocks with STUB_ARENA_TLB relocs");
+        assert!(prewarmed >= 4, "{regs:?} prewarmed={prewarmed}");
+        let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+        assert!(unsafe { dbt2.set_arena(win.base, WIN_4G) });
+        write_u64(rw_mem.page_ptr(0), 0x300, 99);
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog_hi;
+            st.x[0] = HI_RW;
+            st.x[5] = 0x100 - 40;
+            st.x[7] = HI_RW + 0x100;
+            st.x[8] = HI_RW + 0x200;
+            st.x[10] = 1;
+            st.x[12] = HI_RW + 0x300;
+        }
+        assert_eq!(dbt2.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            dbt2.stats().blocks,
+            0,
+            "{regs:?} prewarmed block must not retranslate"
+        );
+        assert_eq!(
+            dbt2.stats().exits_interp,
+            0,
+            "{regs:?} prewarmed STUB_ARENA_TLB must not exit to Tier 0"
+        );
+        assert_eq!(g.cpu.state().x[11], 99);
+        assert_eq!(read_u64(rw_mem.page_ptr(0), 0x300), 100);
     }
 }
 

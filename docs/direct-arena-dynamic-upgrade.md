@@ -423,31 +423,64 @@ Eliminate permanent demotion past `max_arena_size() - GUARD_BYTES` by keeping th
 
 Accelerate hot PartitionAlloc and V8 heap accesses with hardware MMU mirroring—without mirroring empty `PROT_NONE` gaps—by pairing Window 0 with a small, position-independent sparse segment table in `CTX`:
 
-- **Window 0 + direct-mapped segment table (zero extra stolen registers)**:
+- **Window 0 + XOR-hashed direct-mapped segment table (zero extra stolen registers)**:
   - Window 0 (`[0, arena_size)`) keeps its existing 3-instruction `ARENA_BASE` / `ARENA_MASK` fast path (zero regression on Firefox, compilers, and stack accesses).
-  - On Window 0 miss, the cold path probes a small L1-resident direct-mapped segment table in `CTX`—for example **64 entries × `256 MiB`** (`1 KiB` total, covering `16 GiB` of sparse active heap)—in 6 NZCV-preserving instructions before falling back to Layer 1's Soft-TLB:
+  - On Window 0 miss, the cold path probes a small L1-resident direct-mapped segment table in `CTX`—**128 entries × `128 MiB`** (`2 KiB` total, covering `16 GiB` of sparse active heap; or `128 × 256 MiB`) indexed by an XOR-folded hash (`(seg ^ (seg >> 5)) & 127` for `128 MiB` or `(seg ^ (seg >> 7)) & 127` for `256 MiB`) to prevent `16 GiB`-aligned PartitionAlloc/V8 pools from colliding at slot 0—in 8 NZCV-preserving instructions before falling back to Layer 1's Soft-TLB:
 
     ```asm
-    ubfx T1, Rn, #28, #6          ; 256 MiB guest segment index (64 entries = 1 KiB in L1)
+    lsr  T1, Rn, #27              ; 128 MiB guest segment number (or #28 for 256 MiB)
+    eor  T1, T1, T1, lsr #5       ; fold upper bits so 16 GiB-aligned pools never collide
+    and  T1, T1, #127             ; 128 entries = 2 KiB in L1
     add  T1, CTX, T1, lsl #4
     ldp  T1, T2, [T1, #SEG_OFF]   ; T1 = expected guest_seg_tag, T2 = host_base - guest_base
-    eor  T1, T1, Rn, lsr #28
+    eor  T1, T1, Rn, lsr #27
     cbnz T1, .soft_tlb_fallback   ; unmirrored segment -> Layer 1 Soft-TLB (never Tier 0)
     add  T2, Rn, T2
     b    .rejoin                  ; rejoins the same hardware-MMU ldr/str [T2, #imm]
     ```
 
-- **Demand-allocated `256 MiB` host segment slots & outer `±64 KiB` guards**:
-  - Allocate a `256 MiB` host slot from the buddy pool only when a guest `256 MiB` segment has committed (`prot != 0`) demand-faulted pages; pure `PROT_NONE` regions consume **0 bytes of host VA and 0 host VMAs**. A typical Chromium renderer fits in `4 GiB + 4–8 × 256 MiB ≈ 5–6 GiB` host VA—compatible with 39-bit Android's `128 GiB` budget.
-  - Flank each `256 MiB` host slot with outer `±64 KiB` `PROT_NONE` guards so the entire `[0, 256 MiB)` interior is hole-free while any `[T2, #imm]` (`|imm| <= 32 KiB`) straddling a segment boundary faults cleanly into `guard.c` for exact Tier 0 single-stepping.
+- **Demand-allocated `128 MiB` (or `256 MiB`) host segment slots & outer `±64 KiB` guards**:
+  - Allocate a `128 MiB` host slot from the buddy pool only when a guest `128 MiB` segment has committed (`prot != 0`) demand-faulted pages; pure `PROT_NONE` regions consume **0 bytes of host VA and 0 host VMAs**. Measured across all 13 live Chromium processes and all 17 live VS Code processes, 100% of active high-VA segments fit in just `7.4 GiB` (Chromium) and `20.1 GiB` (VS Code) of host VA at `128 MiB` granularity—keeping total host VA (`59.4 GiB` / `88.1 GiB` including `4 GiB` Window 0s) comfortably inside 39-bit Android's `128 GiB` budget.
+  - Flank each host segment slot with outer `±64 KiB` `PROT_NONE` guards so the entire `[0, seg_size)` interior is hole-free while any `[T2, #imm]` (`|imm| <= 32 KiB`) straddling a segment boundary faults cleanly into `guard.c` for exact Tier 0 single-stepping.
 - **Zero impact on code sharing**: Because the segment table lives in per-thread/`Mm` `CTX` rather than translated instructions, all generated code remains bit-identical across processes—preserving Tier 2 `CodeGroup` and `.dbt` disk-cache sharing and allowing live segment updates via `arena_generation` with zero JIT invalidation.
 - **High-VA hot-code optimizations**:
-  - *Loop / trace preheader hoisting* (`core/engine/src/c/dbt_loop.c`, `core/engine/src/c/dbt_trace.c`): Hoist segment lookup and `256 MiB` runway checks into loop/trace preheaders so V8 TypedArray and Blink scan loops run at native Tier 2 speed with zero per-iteration lookup.
-  - *High-VA-dominated blocks*: For anonymous JIT blocks inside V8's `CodeRange` (or blocks profiled as predominantly hitting high-VA segments), inline the 6-instruction segment lookup directly for non-`SP` bases while keeping `SP` on Window 0, eliminating the taken Window 0 branch penalty.
-- **Lower-effort prototype option (Dual-Window)**: Before building a full 64-entry segment table, a minimal **Window 0 + Window 1** variant can hold a single dynamic `4 GiB` high-VA window `(win1_guest_base, win1_mask, win1_delta)` in `CTX` (automatically bound to the hottest `4 GiB`-aligned high-VA region, i.e., V8's entire Pointer Compression Cage) to validate the upper-bound speedup on V8 / VS Code with a fraction of the kernel/buddy-allocator complexity.
+  - *Loop / trace preheader hoisting* (`core/engine/src/c/dbt_loop.c`, `core/engine/src/c/dbt_trace.c`): Hoist segment lookup and `128 MiB` runway checks into loop/trace preheaders so V8 TypedArray, Blink scan, and TypeScript compiler loops (`20.0–26.2%` of all high-VA accesses) run at native Tier 2 speed with zero per-iteration lookup.
+  - *Window 0 first everywhere*: Step 1 profiling confirmed that under `compact_layout`, `94–100%` of dynamic accesses originate from `< 4 GiB` PCs (V8 `CodeRange` lands below `4 GiB` in nearly all processes) and even `>= 4 GiB` JIT code still performs `43.7%` of its accesses `< 4 GiB`, so keeping Window 0 as the universal inline fast path is optimal without JIT-only codegen variants.
 
-### 6.4 Recommended Staging
+### 6.4 Step 1 Empirical Survey Findings (Done)
 
-1. **Step 1 — Empirical VA/access survey (no engine changes)**: Measure active `prot != 0` `256 MiB` segment counts, hot-island concentration (single `4 GiB` V8 cage vs. multiple PartitionAlloc pools), and `< 4 GiB` vs. `>= 4 GiB` dynamic access ratios on Chromium and VS Code to decide directly between Dual-Window and the 64-entry Sparse Segment Table.
-2. **Step 2 — Layer 1 foundation**: Implement Hybrid Tier 2 + JIT Soft-TLB fallback + high-VA `[vvar]`/`[vdso]` and remove past-cap permanent demotion.
-3. **Step 3 — Layer 2 acceleration**: Implement Dual-Window or the `64 × 256 MiB` Sparse Segment Table plus `dbt_loop.c`/`dbt_trace.c` preheader hoisting, guided by Step 1 measurements.
+Measured on headless 48-bit ARM64 Linux (`Debian 13`, Chromium `156.0.8078.159` + VS Code `1.151.1` under `--tier 2 --sandbox` compact layout) via `/proc/<pid>/smaps` + `/proc/<pid>/stat` snapshots and an isolated exact dynamic load/store profiler (`5.25 B` Chromium memops, `28.94 B` VS Code memops, `0` counter overflows, zero committed engine changes):
+
+- **Dynamic `< 4 GiB` vs. `>= 4 GiB` access split**:
+  - **Chromium 156**: `82.32%` `< 4 GiB` vs. `17.68%` `>= 4 GiB` (`gpu-process` `98.1%` `< 4 GiB`; `browser` `69.5% / 30.5%`; active `renderer`s `64.0–68.9%` `< 4 GiB` vs. `31.1–36.0%` `>= 4 GiB`).
+  - **VS Code 1.151.1**: `53.63%` `< 4 GiB` vs. `46.37%` `>= 4 GiB` (main renderer `46.5%` `>= 4 GiB`; `tsserver` `50.8–51.1%` `>= 4 GiB`; `extHost`/`NodeService` `42.7–51.1%` `>= 4 GiB`).
+  - **`SP`-based accesses**: `100.0%` `< 4 GiB` (`27.2%` of Chromium / `25.1%` of VS Code total memops).
+  - **`[4 GiB, 8 GiB)` spillover**: negligible (`0.06%` Chromium / `0.48%` VS Code) — keeping Window 0 fixed at `4 GiB` is optimal.
+  - **Self-loop concentration**: `20.0%` of Chromium's high-VA accesses and `26.2%` of VS Code's high-VA accesses (`12.1%` of all VS Code memops) execute inside self-loops.
+- **Dual-Window rejected**: Every renderer/Electron/Node process splits hot high-VA accesses across 2–5 separate `4 GiB`/`16 GiB`-aligned islands (PartitionAlloc pools + V8 Pointer Compression Cage). Window 0 + Top-1 `4 GiB` Window 1 captures only **`57.04%`** of high-VA accesses on both Chromium (`92.4%` total) and VS Code (`80.1%` total; main renderer `52.3%`) while requiring `136.0 GiB` total host VA across 17 VS Code processes (exceeding 39-bit Android's `128 GiB` budget).
+- **Direct-mapped hash finding (`ubfx #28, #6` conflict bug caught before implementation)**: PartitionAlloc pools (`0x8_0000_0000`, `0xc_0000_0000`, `0x14_0000_0000`, `0x1c_0000_0000`) and V8 cages (`0x50_0000_0000`, `0x60_0000_0000`) are `16 GiB`-aligned (`seg256 & 63 == 0`), so naive `dm64 raw (s & 63)` maps all of them to slot 0 (only `2.4%` / `12.5%` conflict-free hi-VA accesses; `59.7%` / `76.7%` best-in-slot hit rate). Adding a single XOR fold + 128 entries (`2 KiB`) resolves conflicts almost completely:
+  - **`128 × 128 MiB`, `(s ^ (s >> 5)) & 127`**: Chromium **`100.00%`** hi-VA hit (`100.0%` conflict-free, `7.38 GiB` host VA for 100% / `5.50 GiB` for 99%), VS Code **`99.92%`** hi-VA hit (`99.71%` conflict-free, `20.12 GiB` host VA for 100% / `11.00 GiB` for 99%, total `88.1 GiB` incl. 17 × `4 GiB` Window 0s).
+  - **`128 × 256 MiB`, `(s ^ (s >> 7)) & 127`**: Chromium **`100.00%`** hi-VA hit (`100.0%` conflict-free, `14.75 GiB` host VA), VS Code **`99.99%`** hi-VA hit (`97.0%` conflict-free, `38.75 GiB` host VA, total `106.8 GiB`).
+- **Selected architecture**: Skip Dual-Window; proceed to Step 2 (Layer 1 Hybrid Tier 2 + JIT Soft-TLB + high-VA `[vvar]`/`[vdso]`) followed by Step 3 (Layer 2 `128 × 128 MiB` XOR-hashed sparse segment table + `dbt_loop.c`/`dbt_trace.c` preheader hoisting).
+
+### 6.5 Step 2 Implementation & Verification (Done)
+
+Implemented Layer 1 across `core/engine` (`dbt_internal.h`, `dbt.c`, `dbt_translate.c`, `dbt_trace.c`) and `core/kernel` (`direct_arena.rs`, `loader.rs`, `mm.rs`):
+
+- **Engine Hybrid Tier 2 (`STUB_ARENA_TLB`)**:
+  - Replaced out-of-arena `R_INTERP` bailouts in `emit_memop_direct_arena`, `M_LITERAL > 4 GiB`, `M_REG`, atomics, `DC ZVA`, and `DC CVAC`/`IC IVAU` with an out-of-line Soft-TLB stub (`STUB_ARENA_TLB`, `<= 18` words, using existing `TO_REFILL_READ`/`TO_REFILL_WRITE` relocs so `.dbt` disk templates remain format-compatible).
+  - Added straight-line `arena_scan_t2_span` lookahead (up to `GROUP_SPAN = 2048 B`, skipping non-clobbering DP-imm/DP-reg/SIMD/hint ops) and per-block `[t2_tlb_lo, t2_tlb_hi)` / `t2_tlb_write` tracking (met across forward joins in `resolve_fwd_join`), keeping runtime-checked bases out of `arena_ok_mask` while preserving full `t2_hit` coalescing for both in-arena and high-VA accesses.
+- **Kernel High-VA `[vvar]`/`[vdso]` & Non-Demoting Sparse-VA Mode**:
+  - Mapped host `[vvar]` + native `vdso::image()` at `VDSO_TOP_DIRECT = (1 << 47) - 16 MiB` (`mm.vdso_svc = !vdso::host()`), removing `vdso_timens` and `restore_host_vdso()`.
+  - Added `Mm::arena_sparse_high_va` (inherited across `Mm::fork`): past-cap `PROT_NONE` or accessible VMAs lock into a compact `4 GiB` Window 0 instead of permanently demoting to Tier 1, allow advisory hints up to `DEFAULT_MMAP_TOP` (still shielding `[1 GiB, 3.5 GiB)`), and skip `memfd` backing for out-of-window anonymous mappings (`arena_prefers_memfd(start)`).
+- **Verification & Benchmarks**:
+  - `appine-engine` (all 148 `dbt` tests including new `direct_arena_hybrid_soft_tlb_high_va_and_precision` + `.dbt` round-trip, `dbt_loop`, `dbt_trace`, `guard`, `interp`, `mmu`), `appine-kernel` (`43/43` `direct_arena`/`dbt_cache`/`loader` tests including `hybrid_tier2_sparse_high_va_machine_end_to_end`), `clippy --workspace --all-targets -- -D warnings`, `cargo fmt`, macOS `!DBT_SUPPORTED` check, and `difftest -t 2 vdso ptrace seccomp` all passed.
+  - **`appine-bench` (pure in-arena Tier 2)**: `1.16×` geomean vs Tier 1 `1.41×` (zero regression).
+  - **Chromium 156 (`--sandbox`, warm `.dbt`, 15 procs)**: **0 permanent demotions** (all 11 Chromium procs on Tier 2 in 1 `CodeGroup`, 1 × `64 GiB` superblock); `window = 1050 ms` (Tier 1 `900 ms`), `anim/scroll = 59.4–60.0 fps`, `V8 = 40.0–46.9 ms` (Tier 1 `31.3 ms`), `exits_svc = 147,840` (Tier 1 `147,619`, confirming native high-VA vDSO), `exits_interp = 5,664` (Tier 1 `5,806`, `-2.4%`), `Pss = 1112.7 MiB` (Tier 1 `1133.2 MiB`), `host_vmas = 2,795` (Tier 1 `3,584`, `-22%`), `host_va = 79.32 GiB`, live `trim_memory = 5.1 ms` (`wake ok=true`).
+  - **VS Code 1.151.1 (`--sandbox`, warm `.dbt`, 18 procs)**: **0 permanent demotions** (all 17 Code/Electron procs on Tier 2, 1 × `64 GiB` superblock); `window = 1284 ms` / `visual_ready = 4152 ms` (Tier 1 `1134 ms` / `3819 ms`), `scroll = 27.6–32.2 fps` (`j33=12, j50=9` vs Tier 1 `j33=15, j50=13`), `typing p50 = 22.35 ms` (Tier 1 `22.28 ms`), `exits_svc = 524,887` (Tier 1 `545,253`), `exits_interp = 93,053` (Tier 1 `98,708`, `-5.7%`), `Pss = 2790.0 MiB` (Tier 1 `2906.1 MiB`, `-116 MiB`), `host_vmas = 6,778` (Tier 1 `9,021`, `-25%`), `host_va = 88.43 GiB`, live `trim_memory` wake `ok=true`.
+
+### 6.6 Recommended Staging
+
+1. **Step 1 — Empirical VA/access survey (Done)**: Completed above; selected `4 GiB` Window 0 + `128 × 128 MiB` XOR-hashed sparse segment table (`idx = (s ^ (s >> 5)) & 127`).
+2. **Step 2 — Layer 1 foundation (Done)**: Implemented Hybrid Tier 2 + `STUB_ARENA_TLB` + high-VA `[vvar]`/`[vdso]` and eliminated past-cap permanent demotion (`0` demotions on Chromium 156 & VS Code 1.151.1; remaining V8/startup delta is pure high-VA `STUB_ARENA_TLB` overhead).
+3. **Step 3 — Layer 2 acceleration (Next)**: Implement the `128 × 128 MiB` XOR-hashed sparse segment table (with demand-allocated `±64 KiB`-guarded `128 MiB` buddy slots) plus `dbt_loop.c`/`dbt_trace.c` preheader hoisting.
