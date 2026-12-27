@@ -64,7 +64,7 @@ static bool member_insn(const struct memop *m, int64_t off, uint32_t *out)
  * through T0/T1 because the host base is renamed from Rn to `addr`. */
 static inline bool member_stage_reg(const struct xlate *x, const struct memop *m, unsigned reg)
 {
-    return x->d->direct_arena_base != 0 && m->pair && m->load && !m->simd && m->rn != 31 &&
+    return dbt_uses_arena(x->d) && m->pair && m->load && !m->simd && m->rn != 31 &&
            !is_stolen(reg) && reg == m->rn;
 }
 

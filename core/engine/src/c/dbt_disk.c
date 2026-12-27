@@ -291,15 +291,10 @@ uint64_t appine_dbt_disk_checksum_for_test(const uint8_t *buf, size_t len)
     return checksum(buf, len);
 }
 
-static bool valid_regs(enum appine_dbt_regs regs)
-{
-    return regs == APPINE_DBT_REGS_DEFAULT || regs == APPINE_DBT_REGS_GO;
-}
-
 void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4])
 {
     memset(out, 0, 4 * sizeof(*out));
-    if (!valid_regs(regs))
+    if (!dbt_valid_regs(regs))
         return;
     const struct regs *r = &dbt_reg_sets[regs];
 #define OFF(field) offsetof(struct appine_cpu, field)
@@ -310,7 +305,7 @@ void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4])
         JC_OFF, JC_BITS, RS_SHIFT, APPINE_TLB_ENTRIES, APPINE_STLB_ENTRIES, MAX_BLOCK_INSNS,
         MAX_BLOCK_WORDS, ENTRY_CHECK_WORDS, LINK_FP_LIVE, TO_COUNT, GROUP_SPAN, GROUP_SLOTS, appine_guest_hwcap(),
         appine_guest_hwcap2(), appine_guest_midr(), appine_fpcr_write_mask(), appine_native_available(),
-        regs, r->ctx, r->t0, r->t1, r->t2, r->sp,
+        regs, r->ctx, r->t0, r->t1, r->t2, r->sp, r->arena_base, r->arena_mask,
     };
 #undef OFF
     out[0] = APPINE_DBT_BUILD_FP_LO;
@@ -745,7 +740,7 @@ static bool source_union(const struct appine_dbt_source *a, const struct appine_
 static bool validate_header(const uint8_t *buf, size_t len, const struct appine_dbt_source *s,
                             enum appine_dbt_regs regs, struct disk_header *h)
 {
-    if (!buf || len < sizeof(*h) || len > APPINE_DBT_DISK_MAX_BYTES || !valid_regs(regs) ||
+    if (!buf || len < sizeof(*h) || len > APPINE_DBT_DISK_MAX_BYTES || !dbt_valid_regs(regs) ||
         !valid_source(s))
         return false;
     memcpy(h, buf, sizeof(*h));
@@ -1799,7 +1794,7 @@ int appine_dbt_export_new_source(struct appine_dbt *d, const struct appine_dbt_s
     *len = 0;
     if (!d || !valid_source(s))
         return APPINE_EINVAL;
-    if (d->direct_arena_base)
+    if (dbt_uses_arena(d))
         return APPINE_OK;
     return export_source_stream(d, s, regs_of(d), min_blocks, min_host_bytes, true, out, len);
 }
@@ -1814,7 +1809,7 @@ int appine_dbt_export_source(struct appine_dbt *d, const struct appine_dbt_sourc
     *len = 0;
     if (!d || !valid_source(s))
         return APPINE_EINVAL;
-    if (d->direct_arena_base)
+    if (dbt_uses_arena(d))
         return APPINE_OK;
     enum appine_dbt_regs regs = regs_of(d);
     struct disk_header prior;
@@ -2357,7 +2352,7 @@ int appine_dbt_prewarm_source(struct appine_dbt *d, const struct appine_mmu *mmu
     struct disk_header h;
     if (!d || !mmu || !validate(buf, len, s, regs_of(d), &h, NULL))
         return APPINE_EINVAL;
-    if (d->direct_arena_base)
+    if (dbt_uses_arena(d))
         return APPINE_OK;
     return prewarm_checked(d, mmu, buf, &h, s, out);
 }
@@ -2375,7 +2370,7 @@ int appine_dbt_prewarm_validated(struct appine_dbt *d, const struct appine_mmu *
     if (!d || !mmu || !buf || len < sizeof(struct disk_header) || len > APPINE_DBT_DISK_MAX_BYTES ||
         !valid_source(s))
         return APPINE_EINVAL;
-    if (d->direct_arena_base)
+    if (dbt_uses_arena(d))
         return APPINE_OK;
     struct disk_header h;
     memcpy(&h, buf, sizeof(h));
@@ -2829,7 +2824,7 @@ int appine_dbt_prewarm_mapped(struct appine_dbt *d, const struct appine_dbt_sour
     *out = 0;
     if (!d || !valid_source(s) || !max_host_bytes)
         return APPINE_EINVAL;
-    if (d->direct_arena_base || bg_prewarm_cancelled(d))
+    if (dbt_uses_arena(d) || bg_prewarm_cancelled(d))
         return APPINE_OK;
     const size_t max_host_words = max_host_bytes / 4;
     const size_t scan_budget = bg_prewarm_est_avail_words(d, max_host_words);

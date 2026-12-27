@@ -475,17 +475,17 @@ static inline void kill_rd_state(struct xlate *x, unsigned rd, bool writes_sp)
     }
 }
 
-/* Emit Direct Arena bounds check + single-cycle ORR transform: T2 = addr_reg | H_BASE.
- * Any address >= 32 GiB, kernel-half VA, or TBI0-tagged pointer branches cleanly to R_INTERP. */
+/* Emit Direct Arena bounds check + register-based transform: T2 = addr_reg + ARENA_BASE.
+ * Any address >= arena_size, kernel-half VA, or TBI0-tagged pointer branches cleanly to R_INTERP. */
 static void emit_arena_addr(struct xlate *x, unsigned addr_reg, uint64_t pc, bool skip_check)
 {
     dbt_grp_kill_reg(x, T2);
     if (!skip_check) {
-        emit(x, enc_lsr_imm(T1, addr_reg, APPINE_DIRECT_ARENA_BITS));
+        emit(x, enc_bic_reg(T1, addr_reg, ARENA_MASK));
         dbt_tmp_kill(x, T1);
         emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_INTERP, pc);
     }
-    emit(x, enc_orr_imm_run(T2, addr_reg, x->d->direct_arena_imm_lsb, x->d->direct_arena_imm_ones));
+    emit(x, enc_add_lsl(T2, addr_reg, ARENA_BASE, 0));
 }
 
 /* Emit pre-/post-index base writeback (runs strictly after the access for exact fault precision). */
@@ -557,10 +557,10 @@ static inline bool arena_imm_fits(const struct memop *m, int64_t off, bool *is_u
 }
 
 /* Direct Arena lowering for single/pair/SIMD-structure loads & stores:
- * - Reuses cached host base T2 = base | H_BASE (with ±16 KiB drift t2_base_off) to emit a single
- *   native load/store without touching T1 (preserving stolen-reg cache tmp_guest[1]).
- * - Skips lsr+cbnz when base is already in arena_ok_mask (proven < 32 GiB).
- * - Folds compile-time M_LITERAL < 32 GiB directly into T2 (reusing T2 across nearby literals).
+ * - Reuses cached host base T2 = base + ARENA_BASE (with ±16 KiB drift t2_base_off) to emit a
+ *   single native load/store without touching T1 (preserving stolen-reg cache tmp_guest[1]).
+ * - Skips bic+cbnz when base is already in arena_ok_mask (proven < arena_size).
+ * - Folds compile-time M_LITERAL <= 4 GiB directly into T2 (reusing T2 across nearby literals).
  * - Keeps SP validated across M_PRE prologues (stp [sp, #-N]!) and bounded add/sub sp drift. */
 static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint64_t pc)
 {
@@ -576,7 +576,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
     if (m->mode == M_LITERAL) {
         uint64_t addr = (uint64_t)m->imm;
         unsigned bytes = memop_bytes(m);
-        if (addr <= APPINE_DIRECT_ARENA_SIZE - bytes) {
+        if (addr <= APPINE_DIRECT_ARENA_MIN_SIZE - bytes) {
             bool hit_const = false;
             if (x->t2_base_reg == ARENA_T2_CONST) {
                 int64_t diff = (int64_t)(addr - x->t2_const_gva);
@@ -587,7 +587,8 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
             }
             if (!hit_const) {
                 dbt_grp_kill_reg(x, T2);
-                emit_mov_const(x, T2, addr | x->d->direct_arena_base);
+                emit_mov_const(x, T2, addr);
+                emit(x, enc_add_lsl(T2, T2, ARENA_BASE, 0));
                 dbt_arena_t2_set_const(x, addr);
             }
         } else {
@@ -961,7 +962,7 @@ static bool emit_memop(struct xlate *x, const struct memop *m, uint64_t pc, uint
         if (m->pair && m->rt2 < 31)
             x->adrp_elided &= ~(1u << m->rt2);
     }
-    if (x->d->direct_arena_base) {
+    if (dbt_uses_arena(x->d)) {
         emit_memop_direct_arena(x, m, pc);
         return false;
     }
@@ -1104,7 +1105,7 @@ static void emit_atomic_address_off(struct xlate *x, unsigned rn, int64_t off, u
         emit(x, enc_and_low(T1, addr_reg, (unsigned)__builtin_ctz(bytes)));
         emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_INTERP, pc);
     }
-    if (x->d->direct_arena_base) {
+    if (dbt_uses_arena(x->d)) {
         emit_arena_addr(x, addr_reg, pc, false);
         dbt_tmp_reset(x);
         x->st->insns_memory++;
@@ -1964,7 +1965,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
         emit_xreg_to_t0(x, insn & 31);
         emit(x, enc_and_clear_low(T0, T0, 6));
         _Static_assert(DCZ_BLOCK == 64, "the block size of DC ZVA");
-        if (x->d->direct_arena_base) {
+        if (dbt_uses_arena(x->d)) {
             emit_arena_addr(x, T0, pc, false);
         } else {
             dbt_emit_tlb_check(x, pc, DCZ_BLOCK, true, true, false, R_INTERP);
@@ -1992,7 +1993,7 @@ static bool translate_branch_sys(struct xlate *x, uint32_t insn, uint64_t pc)
     if (cmo == 0xd50b7a20u || cmo == 0xd50b7b20u || cmo == 0xd50b7e20u || cmo == 0xd50b7520u ||
         cmo == 0xd50b7c20u || cmo == 0xd50b7d20u) {
         emit_xreg_to_t0(x, insn & 31);
-        if (x->d->direct_arena_base) {
+        if (dbt_uses_arena(x->d)) {
             emit_arena_addr(x, T0, pc, false);
             dbt_record_arena_fault(x, pc, false, 0);
             emit(x, enc_ldr_size(0, T1, T2));
@@ -2109,7 +2110,7 @@ static inline void emit_decoded_memop(struct xlate *x, const struct memop *m, ui
         x->konst |= 1u << m->rt;
         x->kval[m->rt] = folded_val;
         dbt_arena_kill_reg(x, m->rt);
-        if (folded_val < APPINE_DIRECT_ARENA_SIZE)
+        if (folded_val < APPINE_DIRECT_ARENA_MIN_SIZE)
             x->arena_ok_mask |= UINT32_C(1) << m->rt;
         if (x->last_const_gen < x->limit)
             x->last_const_gen = x->limit;
@@ -2407,7 +2408,7 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
                 x->konst |= 1u << rd;
                 x->kval[rd] = v;
                 dbt_arena_kill_reg(x, rd);
-                if (v < APPINE_DIRECT_ARENA_SIZE)
+                if (v < APPINE_DIRECT_ARENA_MIN_SIZE)
                     x->arena_ok_mask |= UINT32_C(1) << rd;
                 if (x->affine_valid)
                     dbt_affine_kill(x, rd);
@@ -2451,7 +2452,7 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
                         uint64_t v = x->kval[rn] + (uint64_t)delta;
                         x->kval[rd] = v;
                         x->konst |= 1u << rd;
-                        if (v < APPINE_DIRECT_ARENA_SIZE)
+                        if (v < APPINE_DIRECT_ARENA_MIN_SIZE)
                             x->arena_ok_mask |= UINT32_C(1) << rd;
                     } else {
                         x->konst &= ~(1u << rd);

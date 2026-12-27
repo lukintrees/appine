@@ -2631,8 +2631,8 @@ fn affine_aliases_group_before_and_after_leader() {
         // 1. Pre-leader SUB #8 from a stolen base (x28 in Default, x25 in Go):
         //    sub x20, xBase, #8; ldr x0, [x20]; ldr x1, [xBase, #0]; ldr x2, [xBase, #16]
         let base_reg: u32 = match regs {
-            DbtRegs::Default => 28,
-            DbtRegs::Go => 25,
+            DbtRegs::Default | DbtRegs::DefaultArena => 28,
+            DbtRegs::Go | DbtRegs::GoArena => 25,
         };
         let f1 = CODE + 0x200;
         g.code(
@@ -2772,8 +2772,8 @@ fn stolen_base_and_mreg_accesses_group_correctly() {
         };
         let mut g = Guest::with_data();
         let (stolen_a, stolen_b): (u32, u32) = match regs {
-            DbtRegs::Default => (28, 16),
-            DbtRegs::Go => (25, 21),
+            DbtRegs::Default | DbtRegs::DefaultArena => (28, 16),
+            DbtRegs::Go | DbtRegs::GoArena => (25, 21),
         };
 
         // 1. Stolen base with negative g->lo, post-index writeback, and TBI tag.
@@ -3039,8 +3039,8 @@ fn fast_loop_accelerates_canonical_strided_loops() {
         // 4. Loop 4 shape (ggml_gemm_q4_0): 5 pointers including stolen base (x28 in Default, x25
         //    in Go), derived alias sub x20, xBase, #8, mid-body subs x24, x24, #1 + b.gt.
         let base_s: u32 = match regs {
-            DbtRegs::Default => 28,
-            DbtRegs::Go => 25,
+            DbtRegs::Default | DbtRegs::DefaultArena => 28,
+            DbtRegs::Go | DbtRegs::GoArena => 25,
         };
         let f4 = CODE + 0x820;
         g.code(
@@ -4062,8 +4062,8 @@ fn fast_loop_flash_attn_mreg_regstride_and_nzcv() {
         //    5b. Written stolen alias mov xS0, x2 + written stolen counter xS1 (npin == 2).
         //    5c. 3 distinct stolen registers across separate instructions (npin == 0 fallback path).
         let (s0, s1, s2): (u32, u32, u32) = match regs {
-            DbtRegs::Default => (16, 17, 28),
-            DbtRegs::Go => (21, 22, 23),
+            DbtRegs::Default | DbtRegs::DefaultArena => (16, 17, 28),
+            DbtRegs::Go | DbtRegs::GoArena => (21, 22, 23),
         };
         let f6 = CODE + 0xe80;
         g.code(
@@ -4209,8 +4209,8 @@ fn superpage_refill_prefill_fast_loops_demotion_and_memops() {
             g.mmu.map(buf_va, super_host, 2 * SUPER, RW).unwrap();
         }
         let s0: u32 = match regs {
-            DbtRegs::Default => 16,
-            DbtRegs::Go => 21,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16,
+            DbtRegs::Go | DbtRegs::GoArena => 21,
         };
 
         // 1. Sequential scan across 80 pages (320 KiB, crossing a 256 KiB tlb_used word boundary
@@ -5767,8 +5767,8 @@ fn tbi0_register_branches_memop_returns_and_entry_match_tier0() {
         };
         let mut dbt = Dbt::attach(&space, 0).unwrap();
         let stolen = match regs {
-            DbtRegs::Default => 16u32,
-            DbtRegs::Go => 21u32,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16u32,
+            DbtRegs::Go | DbtRegs::GoArena => 21u32,
         };
 
         // 1. Tagged BR (non-stolen x1 and stolen reg), BLR (x1, stolen, and x30), RET (x30 and
@@ -6087,8 +6087,8 @@ fn stlb_fast_path_in_emit_fill() {
             g.mmu.map(ro_va, ro_host, SUPER, RO).unwrap();
         }
         let s0: usize = match regs {
-            DbtRegs::Default => 16,
-            DbtRegs::Go => 21,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16,
+            DbtRegs::Go | DbtRegs::GoArena => 21,
         };
 
         // Single-access blocks: preserve x3, stolen s0, and NZCV across emit_refill / emit_fill.
@@ -6652,8 +6652,8 @@ fn enter_exit_fpcr_skip_and_restore() {
 fn stolen_rd_write_only_and_read_modify_write() {
     for regs in [DbtRegs::Default, DbtRegs::Go] {
         let stolen: [u32; 6] = match regs {
-            DbtRegs::Default => [16, 17, 18, 26, 27, 28],
-            DbtRegs::Go => [18, 21, 22, 23, 24, 25],
+            DbtRegs::Default | DbtRegs::DefaultArena => [16, 17, 18, 26, 27, 28],
+            DbtRegs::Go | DbtRegs::GoArena => [18, 21, 22, 23, 24, 25],
         };
         let mut g_t1 = Guest::with_data();
         let mut g_t0 = Guest::with_data();
@@ -7304,8 +7304,8 @@ fn inlined_sysregs_dit_fpsr_and_128bit_exclusives_match_tier0() {
         let mut g_t0 = Guest::with_data();
         let mut dbt = Dbt::with_regs(regs).expect("tier 1");
         let stolen = match regs {
-            DbtRegs::Default => 16u32,
-            DbtRegs::Go => 21u32,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16u32,
+            DbtRegs::Go | DbtRegs::GoArena => 21u32,
         };
 
         // 1. System registers + MSR FPSR (including stolen register)
@@ -7394,8 +7394,8 @@ fn inlined_sysregs_dit_fpsr_and_128bit_exclusives_match_tier0() {
         let f_excl = CODE + 0x300;
         let s1 = stolen;
         let s2 = match regs {
-            DbtRegs::Default => 17u32,
-            DbtRegs::Go => 22u32,
+            DbtRegs::Default | DbtRegs::DefaultArena => 17u32,
+            DbtRegs::Go | DbtRegs::GoArena => 22u32,
         };
         let ldaxp_s = 0xc87f_8160 | (s2 << 10) | s1; // ldaxp xS1, xS2, [x11]
         let stlxp_s = 0xc820_8160 | (s1 << 16) | (s2 << 10) | s1; // stlxp wS1, xS1, xS2, [x11]
@@ -9443,8 +9443,8 @@ fn stolen_reg_write_through_cache_and_aliasing() {
             return;
         };
         let (s0, s1, s2): (u32, u32, u32) = match regs {
-            DbtRegs::Default => (16, 17, 26),
-            DbtRegs::Go => (21, 22, 23),
+            DbtRegs::Default | DbtRegs::DefaultArena => (16, 17, 26),
+            DbtRegs::Go | DbtRegs::GoArena => (21, 22, 23),
         };
         let mut g = Guest::with_data();
         let rw = DATA;
@@ -9563,8 +9563,8 @@ fn const_br_blr_direct_chaining_and_konst_affine() {
             return;
         };
         let stolen: u32 = match regs {
-            DbtRegs::Default => 16,
-            DbtRegs::Go => 21,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16,
+            DbtRegs::Go | DbtRegs::GoArena => 21,
         };
         let mut g = Guest::with_data();
 
@@ -9674,8 +9674,8 @@ fn lse_exclusives_non_excl_tbi_halfword_align_dczva_and_swar_memops() {
             return;
         };
         let (s0, s1): (u32, u32) = match regs {
-            DbtRegs::Default => (16, 17),
-            DbtRegs::Go => (21, 22),
+            DbtRegs::Default | DbtRegs::DefaultArena => (16, 17),
+            DbtRegs::Go | DbtRegs::GoArena => (21, 22),
         };
         let mut g = Guest::with_data();
         let rw = DATA;
@@ -10005,8 +10005,8 @@ fn same_page_constant_address_grouping_coalesces_and_respects_boundaries() {
 
     for regs in [DbtRegs::Default, DbtRegs::Go] {
         let (s1, s2) = match regs {
-            DbtRegs::Default => (16u32, 17u32),
-            DbtRegs::Go => (21u32, 22u32),
+            DbtRegs::Default | DbtRegs::DefaultArena => (16u32, 17u32),
+            DbtRegs::Go | DbtRegs::GoArena => (21u32, 22u32),
         };
 
         // Subtest A: Same-page constant accesses across distinct ADRP/ADD/SUB/MOV bases,
@@ -10446,8 +10446,8 @@ fn forward_cond_folding_groups_and_join_meets() {
         // 1. Dominating group on x2 spanning a folded CBZ (on stolen x27/x26) + non-dominating
         //    group on x3 inside the skipped arm (must not leak past join into x8 load).
         let stolen = match regs {
-            DbtRegs::Default => 27u32,
-            DbtRegs::Go => 26u32,
+            DbtRegs::Default | DbtRegs::DefaultArena => 27u32,
+            DbtRegs::Go | DbtRegs::GoArena => 26u32,
         };
         let p1 = CODE;
         g.code(
@@ -10794,8 +10794,8 @@ fn group_max_128_multireg_cache_join_preserve_and_anchor() {
         // 2. Four interleaved groups (exercising {T2, T1, T0} hits, LRU eviction, stolen-reg
         //    promotion, and group-completion slot release).
         let stolen = match regs {
-            DbtRegs::Default => 27u32,
-            DbtRegs::Go => 23u32,
+            DbtRegs::Default | DbtRegs::DefaultArena => 27u32,
+            DbtRegs::Go | DbtRegs::GoArena => 23u32,
         };
         let p2 = CODE + 0x200;
         g.code(
@@ -11118,7 +11118,7 @@ fn rodata_constant_folding_watchpoint_and_revocation() {
         // (matching set_ro_sources -> 0 flushes) and safe flush (omitted set_ro_sources -> flush).
         drop(dbt);
         drop(space);
-        trim_dbt_pool();
+        appine_engine::trim_dbt_pool();
         ro_page.0[0x10..0x18].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
         let text_src = DbtSource {
             start: TEXT_VA,
@@ -12294,8 +12294,8 @@ fn wave3_group_plan_fast_paths_and_fused_translate_parity() {
     for regs in [DbtRegs::Default, DbtRegs::Go] {
         // Pick 3 distinct stolen regs for each convention (Default: 16/17/27; Go: 21/22/23).
         let (s0, s1, s2) = match regs {
-            DbtRegs::Default => (16u32, 17u32, 27u32),
-            DbtRegs::Go => (21u32, 22u32, 23u32),
+            DbtRegs::Default | DbtRegs::DefaultArena => (16u32, 17u32, 27u32),
+            DbtRegs::Go | DbtRegs::GoArena => (21u32, 22u32, 23u32),
         };
 
         let mut g = Guest::with_data_pattern(|p, i| ((p * 37 + i * 3) & 0xff) as u8);
@@ -13609,6 +13609,7 @@ fn code_group_private_invalidate_preserves_other_members() {
 #[cfg(target_os = "linux")]
 struct DirectArenaReservation {
     base: u64,
+    size: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -13617,38 +13618,30 @@ impl DirectArenaReservation {
     const GUARD_BYTES: usize = 64 << 10;
 
     fn reserve() -> Self {
-        const MAP_FIXED_NOREPLACE: libc::c_int = 0x10_0000;
-        let candidates = [
-            0x40_0000_0000u64,
-            0x60_0000_0000,
-            0x30_0000_0000,
-            0x20_0000_0000,
-            0x70_0000_0000,
-            0x10_0000_0000,
-        ];
-        for base in candidates {
-            let start = (base - Self::GUARD_BYTES as u64) as *mut libc::c_void;
-            let ptr = unsafe {
-                libc::mmap(
-                    start,
-                    Self::SIZE + 2 * Self::GUARD_BYTES,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE
-                        | libc::MAP_ANONYMOUS
-                        | libc::MAP_NORESERVE
-                        | MAP_FIXED_NOREPLACE,
-                    -1,
-                    0,
-                )
-            };
-            if ptr != libc::MAP_FAILED && ptr == start {
-                return Self { base };
-            }
-            if ptr != libc::MAP_FAILED {
-                unsafe { libc::munmap(ptr, Self::SIZE + 2 * Self::GUARD_BYTES) };
-            }
+        Self::reserve_sized(Self::SIZE)
+    }
+
+    fn reserve_sized(size: usize) -> Self {
+        let total = size + 2 * Self::GUARD_BYTES;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(
+            ptr,
+            libc::MAP_FAILED,
+            "could not reserve {size:#x} Direct Arena"
+        );
+        Self {
+            base: (ptr as u64) + Self::GUARD_BYTES as u64,
+            size,
         }
-        panic!("could not reserve a 32 GiB Direct Arena slot");
     }
 
     fn reset_prot_none(&self, gva: u64, len: usize) {
@@ -13673,7 +13666,7 @@ impl Drop for DirectArenaReservation {
         unsafe {
             libc::munmap(
                 (self.base - Self::GUARD_BYTES as u64) as *mut libc::c_void,
-                Self::SIZE + 2 * Self::GUARD_BYTES,
+                self.size + 2 * Self::GUARD_BYTES,
             );
         }
     }
@@ -13764,10 +13757,15 @@ fn direct_arena_loads_stores_faults_tbi_atomics_watchpoints_and_mt() {
     }
     appine_engine::install_fault_guard();
 
-    // Non-contiguous bitmask bases (like 0x50_0000_0000) must be rejected; power-of-two /
-    // contiguous-run bases must be accepted.
-    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x50_0000_0000) }.is_none());
-    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x40_0000_1000) }.is_none());
+    // Unaligned bases, bases lacking lower/upper 64 KiB guard room, and overflow must be rejected;
+    // arbitrary 4 KiB-aligned bases (including non-ORR bitmasks like 0x50_0000_0000) are accepted.
+    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x40_0000_0001) }.is_none());
+    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x1000) }.is_none());
+    assert!(
+        unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, u64::MAX - (32 << 30) + 1) }
+            .is_none()
+    );
+    assert!(unsafe { DbtSpace::new_with_arena(0, DbtRegs::Default, 0x50_0000_0000) }.is_some());
 
     let arena = DirectArenaReservation::reserve();
     let arena_base = arena.base;
@@ -14733,8 +14731,8 @@ fn direct_arena_fast_loop_and_fault_recovery() {
         //    Default stolen: {x16, x17, x18, x26, x27, x28} -> ptr=x26, acc=x27, inc=x28
         //    Go stolen:      {x18, x21, x22, x23, x24, x25} -> ptr=x21, acc=x22, inc=x23
         let (ptr_reg, acc_reg, inc_reg): (usize, usize, usize) = match regs {
-            DbtRegs::Default => (26, 27, 28),
-            DbtRegs::Go => (21, 22, 23),
+            DbtRegs::Default | DbtRegs::DefaultArena => (26, 27, 28),
+            DbtRegs::Go | DbtRegs::GoArena => (21, 22, 23),
         };
         let fl_prog = CODE;
         g.code(
@@ -15406,8 +15404,8 @@ fn direct_arena_base_cache_literal_and_sp() {
 
         // 3. Stolen base register caching + T1 stolen-reg cache preservation!
         let (stolen_base, stolen_acc): (u32, u32) = match regs {
-            DbtRegs::Default => (26, 17),
-            DbtRegs::Go => (22, 23),
+            DbtRegs::Default | DbtRegs::DefaultArena => (26, 17),
+            DbtRegs::Go | DbtRegs::GoArena => (22, 23),
         };
         let enc_ldr_uimm = |rt: u32, rn: u32, off_bytes: u32| -> u32 {
             0xf940_0000u32 | ((off_bytes / 8) << 10) | (rn << 5) | rt
@@ -15742,8 +15740,8 @@ fn direct_arena_base_cache_literal_and_sp() {
                 .unwrap();
         }
         let stolen_b: u32 = match regs {
-            DbtRegs::Default => 28,
-            DbtRegs::Go => 25,
+            DbtRegs::Default | DbtRegs::DefaultArena => 28,
+            DbtRegs::Go | DbtRegs::GoArena => 25,
         };
         let b_sh = stolen_b << 5;
         // 9a: CPython ceval SWAP pattern: ldur [xB,#-8], M_REG ldr/str [xB,x0,lsl#3], stur [xB,#-8]
@@ -15980,8 +15978,8 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
 
         // ---- Part A: Direct Arena dbt_trace multi-block hot-loop hoisting + faults + FP ----
         let stolen_b: u32 = match regs {
-            DbtRegs::Default => 26,
-            DbtRegs::Go => 22,
+            DbtRegs::Default | DbtRegs::DefaultArena => 26,
+            DbtRegs::Go | DbtRegs::GoArena => 22,
         };
         let b_sh = stolen_b << 5;
         let head = CODE;
@@ -17011,6 +17009,798 @@ fn direct_arena_trace_hoist_memop_and_leaf_inline() {
             17.0,
             "{regs:?} FP state across SVC-exiting callee return pad must remain exact"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_shared_space_concurrent_dual_windows() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    // All four register profiles must produce distinct cache fingerprints.
+    let fps = [
+        appine_engine::dbt_cache_fingerprint(DbtRegs::Default),
+        appine_engine::dbt_cache_fingerprint(DbtRegs::Go),
+        appine_engine::dbt_cache_fingerprint(DbtRegs::DefaultArena),
+        appine_engine::dbt_cache_fingerprint(DbtRegs::GoArena),
+    ];
+    for i in 0..fps.len() {
+        assert_ne!(fps[i], [0; 4]);
+        for j in (i + 1)..fps.len() {
+            assert_ne!(fps[i], fps[j], "fingerprints {i} and {j} must differ");
+        }
+    }
+
+    const WIN_4G: u64 = 4 << 30;
+    const WIN_16G: u64 = 16 << 30;
+    const DATA_GVA: u64 = 0x10_0000;
+    const HIGH_6G: u64 = (6 << 30) + 0x1000;
+    const UNMAPPED_GVA: u64 = 0x20_0000;
+    const EDGE_4G_PAGE: u64 = WIN_4G - PAGE_SIZE;
+
+    let win_a = DirectArenaReservation::reserve_sized(WIN_4G as usize);
+    let win_b = DirectArenaReservation::reserve_sized(WIN_16G as usize);
+    let mem_a = SharedMemfd::new(c"da-dual-a", 8);
+    let mem_b = SharedMemfd::new(c"da-dual-b", 8);
+
+    let rw_prot = libc::PROT_READ | libc::PROT_WRITE;
+    // Window A (4 GiB): DATA_GVA -> mem_a[0..2], EDGE_4G_PAGE -> mem_a[2].
+    mem_a.mirror_pages(&win_a, DATA_GVA, 0, 2, rw_prot);
+    mem_a.mirror_pages(&win_a, EDGE_4G_PAGE, 2, 1, rw_prot);
+    // Window B (16 GiB): DATA_GVA -> mem_b[0..2], EDGE_4G_PAGE..+2p -> mem_b[2..4], HIGH_6G -> mem_b[4].
+    mem_b.mirror_pages(&win_b, DATA_GVA, 0, 2, rw_prot);
+    mem_b.mirror_pages(&win_b, EDGE_4G_PAGE, 2, 2, rw_prot);
+    mem_b.mirror_pages(&win_b, HIGH_6G, 4, 1, rw_prot);
+
+    let write_u64 = |ptr: *mut u8, off: usize, val: u64| unsafe {
+        ptr.add(off).cast::<u64>().write_volatile(val);
+    };
+
+    // Validation checks on set_arena: soft-MMU rejects; arena space rejects bad windows and
+    // safely falls back to Tier 0 when unbound `(0, 0)`.
+    {
+        let soft = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        assert!(!soft.uses_arena());
+        let mut t = Dbt::attach(&soft, 0).unwrap();
+        assert!(!unsafe { t.set_arena(win_a.base, WIN_4G) });
+    }
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let space = DbtSpace::new(0, regs).expect("dynamic arena space");
+        assert!(space.uses_arena());
+        assert_eq!(space.arena_base(), 0);
+
+        let (r_mask, r_base) = match regs {
+            DbtRegs::DefaultArena => (24u32, 25u32),
+            DbtRegs::GoArena => (19u32, 20u32),
+            _ => unreachable!(),
+        };
+
+        // Validate rejection of bad windows on arena space and unbound Tier 0 fallback.
+        {
+            let mut probe = Dbt::attach(&space, 0).unwrap();
+            assert!(!unsafe { probe.set_arena(win_a.base, 2 << 30) }); // < 4 GiB
+            assert!(!unsafe { probe.set_arena(win_a.base, 6 << 30) }); // non power-of-two
+            assert!(!unsafe { probe.set_arena(win_a.base + 1, WIN_4G) }); // unaligned
+            assert!(!unsafe { probe.set_arena(0x1000, WIN_4G) }); // < 64 KiB guard
+            assert!(!unsafe { probe.set_arena(0, WIN_4G) });
+            assert!(!unsafe { probe.set_arena(win_a.base, 0) });
+            assert!(unsafe { probe.set_arena(0, 0) });
+            let mut g_unbound = Guest::new();
+            g_unbound.code(CODE, &[0xd280_0540, SVC]); // mov x0, #42; svc #0
+            g_unbound.cpu.state_mut().pc = CODE;
+            assert_eq!(probe.run(&mut g_unbound.cpu), Exit::Svc { imm: 0 });
+            assert_eq!(g_unbound.cpu.state().x[0], 42);
+        }
+
+        // Program layout shared identically across Thread A (4 GiB) and Thread B (16 GiB):
+        //   FN_RW:        ldr x0, [x1]; add x0, x0, x3; str x0, [x1, #8]; svc #0
+        //   FN_STRADDLE:  ldr x0, [x1]; svc #0  (tests 4 GiB-4 crossing into guard on A vs in-arena on B)
+        //   FN_FAST_LOOP: counted loop using stolen ARENA_MASK/ARENA_BASE guest regs
+        //   FN_TRACE:     multi-block hot loop with hoisted invariant base x1
+        //   FN_MEMSET / FN_STRLEN: registered memop entry stubs + call sites
+        let fn_rw = CODE + 0x40;
+        let fn_straddle = CODE + 0x80;
+        let fn_fast_loop = CODE + 0x100;
+        let fn_trace = CODE + 0x200;
+        let fn_memset = CODE + 0x300;
+        let fn_strlen = CODE + 0x340;
+        let call_memset = CODE + 0x380;
+        let call_strlen = CODE + 0x3c0;
+
+        space.set_memops(&[
+            DbtMemop {
+                pc: fn_memset,
+                kind: MEMOP_MEMSET,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: fn_strlen,
+                kind: MEMOP_STRLEN,
+                reserved: 0,
+            },
+        ]);
+
+        let install_code = |g: &mut Guest| {
+            g.code(
+                fn_rw,
+                &[
+                    0xf940_0020, // ldr x0, [x1]
+                    0x8b03_0000, // add x0, x0, x3
+                    0xf900_0420, // str x0, [x1, #8]
+                    SVC,
+                ],
+            );
+            g.code(fn_straddle, &[0xf940_0020, SVC]); // ldr x0, [x1]; svc #0
+            // Counted fast loop: loads x3 = *x1++; r_mask += x3; r_base += 1; x2--; cbnz x2, loop
+            g.code(
+                fn_fast_loop,
+                &[
+                    0xf840_8423,                          // ldr x3, [x1], #8
+                    0x8b03_0000 | (r_mask << 5) | r_mask, // add x<r_mask>, x<r_mask>, x3
+                    0x9100_0400 | (r_base << 5) | r_base, // add x<r_base>, x<r_base>, #1
+                    0xd100_0442,                          // sub x2, x2, #1
+                    0xb5ff_ff82,                          // cbnz x2, fn_fast_loop
+                    SVC,
+                ],
+            );
+            // Multi-block trace (diamond + backward edge) reading invariant base [x1, #0] and [x1, #8]:
+            g.code(
+                fn_trace,
+                &[
+                    0xf940_0024, // +0x00: ldr x4, [x1, #0]
+                    0x3600_0062, // +0x04: tbz w2, #0, +12 (+0x10)
+                    0x8b04_0000, // +0x08: add x0, x0, x4
+                    0x1400_0003, // +0x0c: b +12 (+0x18)
+                    0xf940_0425, // +0x10: ldr x5, [x1, #8]
+                    0x8b05_0000, // +0x14: add x0, x0, x5
+                    0xd100_0442, // +0x18: sub x2, x2, #1
+                    0xb5ff_ff22, // +0x1c: cbnz x2, fn_trace (-28)
+                    SVC,
+                ],
+            );
+            // Fallback guest memset(x0=dst, x1=byte, x2=n)
+            g.code(
+                fn_memset,
+                &[
+                    0xaa00_03e9, // mov x9, x0
+                    0xb400_0082, // cbz x2, +16
+                    0x3800_1521, // strb w1, [x9], #1
+                    0xd100_0442, // sub x2, x2, #1
+                    0xb5ff_ffc2, // cbnz x2, -8
+                    RET,
+                ],
+            );
+            // Fallback guest strlen(x0=s)
+            g.code(
+                fn_strlen,
+                &[
+                    0xaa00_03e9, // mov x9, x0
+                    0x3840_152a, // ldrb w10, [x9], #1
+                    0x35ff_ffea, // cbnz w10, -4
+                    0xcb00_0120, // sub x0, x9, x0
+                    0xd100_0400, // sub x0, x0, #1
+                    RET,
+                ],
+            );
+            let bl_memset = 0x9400_0000u32
+                | (((fn_memset.wrapping_sub(call_memset) as i64 >> 2) as u32) & 0x03ff_ffff);
+            let bl_strlen = 0x9400_0000u32
+                | (((fn_strlen.wrapping_sub(call_strlen) as i64 >> 2) as u32) & 0x03ff_ffff);
+            g.code(call_memset, &[bl_memset, SVC]);
+            g.code(call_strlen, &[bl_strlen, SVC]);
+        };
+
+        // Initialize distinct backing memory for Window A and Window B.
+        for i in 0..64usize {
+            write_u64(mem_a.page_ptr(0), i * 8, 1000 + i as u64);
+            write_u64(mem_b.page_ptr(0), i * 8, 9000 + i as u64);
+        }
+        // Page 2 tail + Page 3 head for 4 GiB-4 straddle test:
+        // Thread A maps EDGE_4G_PAGE (mem_a[2]) and WIN_4G (mem_a[3]) in soft-MMU only (WIN_4G
+        // is PROT_NONE guard in win_a). Thread B mirrors both in win_b!
+        write_u64(
+            mem_a.page_ptr(2),
+            PAGE_SIZE as usize - 8,
+            0xaaaa_1111_0000_0000,
+        );
+        write_u64(mem_a.page_ptr(3), 0, 0x0000_0000_bbbb_2222);
+        write_u64(
+            mem_b.page_ptr(2),
+            PAGE_SIZE as usize - 8,
+            0xcccc_3333_0000_0000,
+        );
+        write_u64(mem_b.page_ptr(3), 0, 0x0000_0000_dddd_4444);
+        // HIGH_6G backing: mem_a[4] (soft-MMU only for Thread A), mem_b[4] (mirrored in win_b for Thread B).
+        write_u64(mem_a.page_ptr(4), 0, 0x1111_2222_3333_4444);
+        write_u64(mem_b.page_ptr(4), 0, 0x5555_6666_7777_8888);
+        write_u64(mem_b.page_ptr(4), 8, 0x0000_0000_0000_0007);
+        // Strings at DATA_GVA + 0x800 (distinct lengths: 11 on A, 17 on B)
+        unsafe {
+            std::ptr::write_bytes(mem_a.page_ptr(0).add(0x800), 0, 64);
+            std::ptr::copy_nonoverlapping(
+                b"hello_win_a".as_ptr(),
+                mem_a.page_ptr(0).add(0x800),
+                11,
+            );
+            std::ptr::write_bytes(mem_b.page_ptr(0).add(0x800), 0, 64);
+            std::ptr::copy_nonoverlapping(
+                b"hello_from_win_bb".as_ptr(),
+                mem_b.page_ptr(0).add(0x800),
+                17,
+            );
+        }
+
+        let barrier = std::sync::Barrier::new(2);
+        let space_a = space.clone();
+        let space_b = space.clone();
+        let win_a_base = win_a.base;
+        let win_b_base = win_b.base;
+        let mem_a_pages: Vec<usize> = (0..5).map(|i| mem_a.page_ptr(i) as usize).collect();
+        let mem_b_pages: Vec<usize> = (0..5).map(|i| mem_b.page_ptr(i) as usize).collect();
+
+        let run_worker =
+            |is_b: bool, sp: std::sync::Arc<DbtSpace>, base: u64, size: u64, pages: Vec<usize>| {
+                let mut g = Guest::new();
+                install_code(&mut g);
+                let rw = prot::READ | prot::WRITE;
+                unsafe {
+                    g.mmu
+                        .map(
+                            DATA_GVA,
+                            NonNull::new(pages[0] as *mut u8).unwrap(),
+                            2 * PAGE_SIZE,
+                            rw,
+                        )
+                        .unwrap();
+                    g.mmu
+                        .map(
+                            EDGE_4G_PAGE,
+                            NonNull::new(pages[2] as *mut u8).unwrap(),
+                            PAGE_SIZE,
+                            rw,
+                        )
+                        .unwrap();
+                    g.mmu
+                        .map(
+                            WIN_4G,
+                            NonNull::new(pages[3] as *mut u8).unwrap(),
+                            PAGE_SIZE,
+                            rw,
+                        )
+                        .unwrap();
+                    g.mmu
+                        .map(
+                            HIGH_6G,
+                            NonNull::new(pages[4] as *mut u8).unwrap(),
+                            PAGE_SIZE,
+                            rw,
+                        )
+                        .unwrap();
+                }
+
+                let mut dbt = Dbt::attach(&sp, 0).unwrap();
+                assert!(unsafe { dbt.set_arena(base, size) });
+                barrier.wait();
+
+                // 1. Concurrent isolated load/store at DATA_GVA.
+                for round in 0..32u64 {
+                    {
+                        let st = g.cpu.state_mut();
+                        st.pc = fn_rw;
+                        st.x[1] = DATA_GVA;
+                        st.x[3] = if is_b { 200 + round } else { 10 + round };
+                    }
+                    assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                    let expected = if is_b {
+                        9000 + 200 + round
+                    } else {
+                        1000 + 10 + round
+                    };
+                    assert_eq!(g.cpu.state().x[0], expected, "{regs:?} is_b={is_b}");
+                    assert_eq!(
+                        unsafe { (pages[0] as *mut u8).add(8).cast::<u64>().read_volatile() },
+                        expected
+                    );
+                }
+
+                // 2. Dynamic ARENA_MASK boundary at HIGH_6G (6 GiB):
+                //    Thread B (16 GiB) executes in Direct Arena (0 Tier 0 exits);
+                //    Thread A (4 GiB) bails cleanly via `bic + cbnz` to Tier 0!
+                let interps_before = dbt.stats().exits_interp;
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = fn_rw;
+                    st.x[1] = HIGH_6G;
+                    st.x[3] = 5;
+                }
+                assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                let expected_hi = if is_b {
+                    0x5555_6666_7777_8888u64 + 5
+                } else {
+                    0x1111_2222_3333_4444u64 + 5
+                };
+                assert_eq!(
+                    g.cpu.state().x[0],
+                    expected_hi,
+                    "{regs:?} HIGH_6G is_b={is_b}"
+                );
+                if is_b {
+                    assert_eq!(
+                        dbt.stats().exits_interp,
+                        interps_before,
+                        "{regs:?} 16 GiB window must run HIGH_6G in-arena"
+                    );
+                } else {
+                    assert!(
+                        dbt.stats().exits_interp > interps_before,
+                        "{regs:?} 4 GiB window must bail HIGH_6G via ARENA_MASK"
+                    );
+                }
+
+                // 3. Guard-band straddle at 4 GiB - 4:
+                //    Window A hits its upper 64 KiB PROT_NONE guard band -> STEP_TIER0;
+                //    Window B (16 GiB) reads directly in-arena!
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = fn_straddle;
+                    st.x[1] = WIN_4G - 4;
+                }
+                assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                let expected_straddle = if is_b {
+                    0xdddd_4444_cccc_3333u64
+                } else {
+                    0xbbbb_2222_aaaa_1111u64
+                };
+                assert_eq!(
+                    g.cpu.state().x[0],
+                    expected_straddle,
+                    "{regs:?} straddle 4 GiB-4 is_b={is_b}"
+                );
+
+                // 4. In-arena SIGSEGV fault recovery + stolen ARENA_MASK/ARENA_BASE preservation.
+                let sentinel_mask = if is_b { 0xbeef_b001 } else { 0xbeef_a001 };
+                let sentinel_base = if is_b { 0xcafe_b002 } else { 0xcafe_a002 };
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = fn_rw;
+                    st.x[1] = UNMAPPED_GVA + 0x128;
+                    st.x[r_mask as usize] = sentinel_mask;
+                    st.x[r_base as usize] = sentinel_base;
+                }
+                assert_eq!(
+                    dbt.run(&mut g.cpu),
+                    Exit::Fault {
+                        addr: UNMAPPED_GVA + 0x128,
+                        access: Access::Read,
+                        kind: FaultKind::Page,
+                    },
+                    "{regs:?} fault recovery is_b={is_b}"
+                );
+                assert_eq!(g.cpu.state().pc, fn_rw);
+                assert_eq!(g.cpu.state().x[r_mask as usize], sentinel_mask);
+                assert_eq!(g.cpu.state().x[r_base as usize], sentinel_base);
+
+                // 5. Fast loop using stolen ARENA_MASK/ARENA_BASE + mid-loop fault recovery!
+                let base_val = if is_b { 9000u64 } else { 1000u64 };
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = fn_fast_loop;
+                    st.x[1] = DATA_GVA + 16; // indices 2..18
+                    st.x[2] = 16;
+                    st.x[r_mask as usize] = 0;
+                    st.x[r_base as usize] = 100;
+                }
+                assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                let sum_expected: u64 = (2..18).map(|i| base_val + i).sum();
+                assert_eq!(g.cpu.state().x[r_mask as usize], sum_expected);
+                assert_eq!(g.cpu.state().x[r_base as usize], 116);
+                assert_eq!(g.cpu.state().x[1], DATA_GVA + 16 + 16 * 8);
+
+                // Mid-loop fault crossing from DATA_GVA + 2*PAGE_SIZE - 24 into unmapped page!
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = fn_fast_loop;
+                    st.x[1] = DATA_GVA + 2 * PAGE_SIZE - 24; // 3 valid u64 loads, 4th faults!
+                    st.x[2] = 10;
+                    st.x[r_mask as usize] = 0;
+                    st.x[r_base as usize] = 50;
+                }
+                assert_eq!(
+                    dbt.run(&mut g.cpu),
+                    Exit::Fault {
+                        addr: DATA_GVA + 2 * PAGE_SIZE,
+                        access: Access::Read,
+                        kind: FaultKind::Page,
+                    },
+                    "{regs:?} fast loop mid-loop fault is_b={is_b}"
+                );
+                assert_eq!(g.cpu.state().pc, fn_fast_loop);
+                assert_eq!(g.cpu.state().x[1], DATA_GVA + 2 * PAGE_SIZE);
+                assert_eq!(g.cpu.state().x[2], 7);
+                assert_eq!(g.cpu.state().x[r_base as usize], 53);
+
+                // 6. Hot trace with hoisted invariant base (warm > 4096 iters).
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = fn_trace;
+                    st.x[0] = 0;
+                    st.x[1] = DATA_GVA; // [0] = base_val, [8] = last fn_rw write
+                    st.x[2] = 5000;
+                }
+                assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                let v0 = unsafe { (pages[0] as *mut u8).cast::<u64>().read_volatile() };
+                let v1 = unsafe { (pages[0] as *mut u8).add(8).cast::<u64>().read_volatile() };
+                assert_eq!(g.cpu.state().x[0], 2500 * v0 + 2500 * v1);
+
+                // Re-run trace on HIGH_6G: Window B runs hoisted in-arena, Window A bails R_UNGROUP!
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = fn_trace;
+                    st.x[0] = 0;
+                    st.x[1] = HIGH_6G;
+                    st.x[2] = 20;
+                }
+                assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                let hv0 = unsafe { (pages[4] as *mut u8).cast::<u64>().read_volatile() };
+                let hv1 = unsafe { (pages[4] as *mut u8).add(8).cast::<u64>().read_volatile() };
+                assert_eq!(
+                    g.cpu.state().x[0],
+                    hv0.wrapping_mul(10).wrapping_add(hv1.wrapping_mul(10))
+                );
+
+                // 7. Direct Arena in-cache memops (strlen & memset) on both windows + fault!
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = call_strlen;
+                    st.x[0] = DATA_GVA + 0x800;
+                }
+                assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                assert_eq!(g.cpu.state().x[0], if is_b { 17 } else { 11 });
+
+                let fill_byte = if is_b { 0x5bu8 } else { 0x3au8 };
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = call_memset;
+                    st.x[0] = DATA_GVA + 0x900;
+                    st.x[1] = fill_byte as u64;
+                    st.x[2] = 128;
+                }
+                assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+                let filled =
+                    unsafe { std::slice::from_raw_parts((pages[0] as *mut u8).add(0x900), 128) };
+                assert!(filled.iter().all(|&b| b == fill_byte));
+
+                // Memop fault on unmapped address inside each thread's own window!
+                {
+                    let st = g.cpu.state_mut();
+                    st.pc = call_strlen;
+                    st.x[0] = UNMAPPED_GVA + 0x40;
+                }
+                assert_eq!(
+                    dbt.run(&mut g.cpu),
+                    Exit::Fault {
+                        addr: UNMAPPED_GVA + 0x40,
+                        access: Access::Read,
+                        kind: FaultKind::Page,
+                    },
+                    "{regs:?} memop fault is_b={is_b}"
+                );
+            };
+
+        std::thread::scope(|s| {
+            let rw_ref = &run_worker;
+            let h_a = s.spawn(move || rw_ref(false, space_a, win_a_base, WIN_4G, mem_a_pages));
+            let h_b = s.spawn(move || rw_ref(true, space_b, win_b_base, WIN_16G, mem_b_pages));
+            h_a.join().unwrap();
+            h_b.join().unwrap();
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_live_relocation_zero_retranslation_and_pool_reuse() {
+    let _pool_guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const WIN_4G: u64 = 4 << 30;
+    const WIN_16G: u64 = 16 << 30;
+    const DATA_GVA: u64 = 0x10_0000;
+    const HIGH_6G: u64 = (6 << 30) + 0x1000;
+    const UNMAPPED_GVA: u64 = 0x20_0000;
+    const LIT_GVA: u64 = CODE + 0x30;
+
+    let win1 = DirectArenaReservation::reserve_sized(WIN_4G as usize);
+    let win2 = DirectArenaReservation::reserve_sized(WIN_16G as usize);
+    let mem1 = SharedMemfd::new(c"da-reloc-1", 4);
+    let mem2 = SharedMemfd::new(c"da-reloc-2", 4);
+    let code_mem1 = SharedMemfd::new(c"da-reloc-code1", 1);
+    let code_mem2 = SharedMemfd::new(c"da-reloc-code2", 1);
+
+    let rw_prot = libc::PROT_READ | libc::PROT_WRITE;
+    mem1.mirror_pages(&win1, DATA_GVA, 0, 2, rw_prot);
+    mem2.mirror_pages(&win2, DATA_GVA, 0, 2, rw_prot);
+    mem2.mirror_pages(&win2, HIGH_6G, 2, 1, rw_prot);
+    code_mem1.mirror_pages(&win1, CODE, 0, 1, libc::PROT_READ);
+    code_mem2.mirror_pages(&win2, CODE, 0, 1, libc::PROT_READ);
+
+    let write_u64 = |ptr: *mut u8, off: usize, val: u64| unsafe {
+        ptr.add(off).cast::<u64>().write_volatile(val);
+    };
+    let read_u64 = |ptr: *mut u8, off: usize| unsafe { ptr.add(off).cast::<u64>().read_volatile() };
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let space = DbtSpace::new(0, regs).expect("dynamic arena space");
+        let fn_lit = CODE;
+        let fn_rw = CODE + 0x40;
+        let fn_loop = CODE + 0x80;
+        let fn_memset = CODE + 0xc0;
+        let call_memset = CODE + 0x100;
+
+        space.set_memops(&[DbtMemop {
+            pc: fn_memset,
+            kind: MEMOP_MEMSET,
+            reserved: 0,
+        }]);
+
+        let mut g = Guest::new();
+        let rw = prot::READ | prot::WRITE;
+        unsafe {
+            g.mmu.unmap(CODE, PAGE_SIZE).unwrap();
+            g.mmu
+                .map(
+                    CODE,
+                    code_mem1.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::EXEC,
+                )
+                .unwrap();
+            g.mmu
+                .map(DATA_GVA, mem1.page_non_null(0), 2 * PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(HIGH_6G, mem1.page_non_null(2), PAGE_SIZE, rw)
+                .unwrap();
+        }
+        let write_code = |dst: *mut u8, lit_val: u64| {
+            let put = |off: usize, insns: &[u32]| unsafe {
+                for (i, &w) in insns.iter().enumerate() {
+                    dst.add(off + i * 4).cast::<u32>().write_volatile(w);
+                }
+            };
+            // fn_lit: ldr x0, [pc, #0x30]; svc #0
+            put(0x00, &[0x5800_0180, SVC]);
+            write_u64(dst, 0x30, lit_val);
+            // fn_rw: ldr x0, [x1]; add x0, x0, #1; str x0, [x1, #8]; svc #0
+            put(0x40, &[0xf940_0020, 0x9100_0400, 0xf900_0420, SVC]);
+            // fn_loop: ldr x3, [x1], #8; add x0, x0, x3; sub x2, x2, #1; cbnz x2, -12; svc #0
+            put(
+                0x80,
+                &[0xf840_8423, 0x8b03_0000, 0xd100_0442, 0xb5ff_ffa2, SVC],
+            );
+            // fn_memset fallback
+            put(
+                0xc0,
+                &[
+                    0xaa00_03e9,
+                    0xb400_0082,
+                    0x3800_1521,
+                    0xd100_0442,
+                    0xb5ff_ffc2,
+                    RET,
+                ],
+            );
+            let bl_memset = 0x9400_0000u32
+                | (((fn_memset.wrapping_sub(call_memset) as i64 >> 2) as u32) & 0x03ff_ffff);
+            put(0x100, &[bl_memset, SVC]);
+        };
+        write_code(code_mem1.page_ptr(0), 0x1111_aaaa_2222_bbbb);
+        write_code(code_mem2.page_ptr(0), 0x9999_cccc_8888_dddd);
+        assert_eq!(LIT_GVA, CODE + 0x30);
+
+        for i in 0..16usize {
+            write_u64(mem1.page_ptr(0), i * 8, 10 + i as u64);
+            write_u64(mem2.page_ptr(0), i * 8, 500 + i as u64);
+        }
+        write_u64(mem1.page_ptr(2), 0, 0x1010_2020_3030_4040);
+        write_u64(mem2.page_ptr(2), 0, 0x5050_6060_7070_8080);
+
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert!(unsafe { dbt.set_arena(win1.base, WIN_4G) });
+
+        // Warm all blocks on Window 1 (4 GiB).
+        g.cpu.state_mut().pc = fn_lit;
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 0x1111_aaaa_2222_bbbb);
+
+        {
+            let st = g.cpu.state_mut();
+            st.pc = fn_rw;
+            st.x[1] = DATA_GVA;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 11);
+        assert_eq!(read_u64(mem1.page_ptr(0), 8), 11);
+
+        // HIGH_6G bails to Tier 0 on Window 1 (4 GiB).
+        let interps_w1 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = fn_rw;
+            st.x[1] = HIGH_6G;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 0x1010_2020_3030_4041);
+        assert!(dbt.stats().exits_interp > interps_w1);
+
+        {
+            let st = g.cpu.state_mut();
+            st.pc = fn_loop;
+            st.x[0] = 0;
+            st.x[1] = DATA_GVA + 16;
+            st.x[2] = 8;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], (2..10).map(|i| 10 + i).sum::<u64>());
+        assert!(dbt.stats().fast_loops > 0);
+
+        {
+            let st = g.cpu.state_mut();
+            st.pc = call_memset;
+            st.x[0] = DATA_GVA + 0x400;
+            st.x[1] = 0x22;
+            st.x[2] = 64;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(unsafe { *mem1.page_ptr(0).add(0x400) }, 0x22);
+
+        // Record exact block count, then live-relocate to Window 2 (16 GiB) WITHOUT detaching!
+        let blocks_before = dbt.stats().blocks;
+        assert!(unsafe { dbt.set_arena(win2.base, WIN_16G) });
+
+        // Re-run every block: MUST hit Window 2 with ZERO block retranslations!
+        g.cpu.state_mut().pc = fn_lit;
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            g.cpu.state().x[0],
+            0x9999_cccc_8888_dddd,
+            "{regs:?} M_LITERAL must read from relocated Window 2"
+        );
+
+        {
+            let st = g.cpu.state_mut();
+            st.pc = fn_rw;
+            st.x[1] = DATA_GVA;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 501);
+        assert_eq!(read_u64(mem2.page_ptr(0), 8), 501);
+        assert_eq!(
+            read_u64(mem1.page_ptr(0), 8),
+            11,
+            "Window 1 must remain untouched"
+        );
+
+        // HIGH_6G now runs in Direct Arena on Window 2 (16 GiB) with ZERO Tier 0 exits!
+        let interps_w2 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = fn_rw;
+            st.x[1] = HIGH_6G;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 0x5050_6060_7070_8081);
+        assert_eq!(
+            dbt.stats().exits_interp,
+            interps_w2,
+            "{regs:?} HIGH_6G must hit Direct Arena after 4G -> 16G live relocation"
+        );
+
+        {
+            let st = g.cpu.state_mut();
+            st.pc = fn_loop;
+            st.x[0] = 0;
+            st.x[1] = DATA_GVA + 16;
+            st.x[2] = 8;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], (2..10).map(|i| 500 + i).sum::<u64>());
+
+        {
+            let st = g.cpu.state_mut();
+            st.pc = call_memset;
+            st.x[0] = DATA_GVA + 0x400;
+            st.x[1] = 0x77;
+            st.x[2] = 64;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(unsafe { *mem2.page_ptr(0).add(0x400) }, 0x77);
+        assert_eq!(unsafe { *mem1.page_ptr(0).add(0x400) }, 0x22);
+
+        // Exact SIGSEGV fault recovery against Window 2 proves guard.c updated its cached base/size.
+        {
+            let st = g.cpu.state_mut();
+            st.pc = fn_rw;
+            st.x[1] = UNMAPPED_GVA + 0x338;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: UNMAPPED_GVA + 0x338,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} post-relocation fault must use Window 2 base"
+        );
+        assert_eq!(
+            dbt.stats().blocks,
+            blocks_before,
+            "{regs:?} live relocation must incur ZERO block retranslations"
+        );
+
+        // Pool reuse across different arena bases: drop keyed space into pool, reacquire with same
+        // key and bind a different window — kept blocks & fault tables must remain valid.
+        drop(dbt);
+        drop(space);
+        appine_engine::trim_dbt_pool();
+
+        let key = 0xda7a_0000 + regs as u64;
+        {
+            let sp1 = DbtSpace::new(key, regs).unwrap();
+            let mut t1 = Dbt::attach(&sp1, 0).unwrap();
+            assert!(unsafe { t1.set_arena(win1.base, WIN_4G) });
+            {
+                let st = g.cpu.state_mut();
+                st.pc = fn_rw;
+                st.x[1] = DATA_GVA;
+            }
+            assert_eq!(t1.run(&mut g.cpu), Exit::Svc { imm: 0 });
+            assert!(sp1.block_count() > 0);
+        }
+        {
+            let sp2 = DbtSpace::new(key, regs).unwrap();
+            let blocks_pooled = sp2.block_count();
+            assert!(
+                blocks_pooled > 0,
+                "{regs:?} keyed arena space must stay warm in pool"
+            );
+            let mut t2 = Dbt::attach(&sp2, 0).unwrap();
+            assert!(unsafe { t2.set_arena(win2.base, WIN_16G) });
+            {
+                let st = g.cpu.state_mut();
+                st.pc = fn_rw;
+                st.x[1] = DATA_GVA;
+            }
+            assert_eq!(t2.run(&mut g.cpu), Exit::Svc { imm: 0 });
+            assert_eq!(g.cpu.state().x[0], 501);
+            assert_eq!(
+                t2.stats().blocks,
+                0,
+                "{regs:?} pooled block must run without retranslating"
+            );
+            // Verify preserved arena_faults work on the new window!
+            {
+                let st = g.cpu.state_mut();
+                st.pc = fn_rw;
+                st.x[1] = UNMAPPED_GVA + 0x558;
+            }
+            assert_eq!(
+                t2.run(&mut g.cpu),
+                Exit::Fault {
+                    addr: UNMAPPED_GVA + 0x558,
+                    access: Access::Read,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} pooled arena_faults must recover against new window base"
+            );
+        }
     }
 }
 

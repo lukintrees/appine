@@ -384,11 +384,18 @@ enum appine_dbt_regs {
     APPINE_DBT_REGS_DEFAULT, /* x16, x17, x26–x28: rarely used in compiler-generated code */
     /* x21–x25: Go programs use x16 and x26–x28 heavily and these hardly at all */
     APPINE_DBT_REGS_GO,
+    /* Default + x25 (ARENA_BASE), x24 (ARENA_MASK): position-independent Direct Arena */
+    APPINE_DBT_REGS_DEFAULT_ARENA,
+    /* Go + x20 (ARENA_BASE), x19 (ARENA_MASK): position-independent Direct Arena */
+    APPINE_DBT_REGS_GO_ARENA,
 };
 struct appine_dbt *appine_dbt_new(uint64_t key, enum appine_dbt_regs regs);
 /*
- * Creates a Direct-Arena-enabled instance whose Tier 1 loads and stores lower directly against
- * `[arena_base, arena_base + 32 GiB)` (passing `arena_base == 0` is identical to appine_dbt_new()).
+ * Compatibility wrapper creating a Direct-Arena-enabled instance with a default 32 GiB window at
+ * `[arena_base, arena_base + 32 GiB)` inherited by attached threads (passing `arena_base == 0` is
+ * identical to appine_dbt_new()). Callers using dynamic windows should create a space with
+ * `APPINE_DBT_REGS_DEFAULT_ARENA` / `APPINE_DBT_REGS_GO_ARENA` and bind per-thread windows with
+ * `appine_dbt_set_arena()`.
  *
  * Safety contract: when `arena_base != 0`, the caller MUST reserve 64 KiB `PROT_NONE` guard bands
  * at `[arena_base - 64 KiB, arena_base)` and `[arena_base + 32 GiB, arena_base + 32 GiB + 64 KiB)`
@@ -610,6 +617,14 @@ struct appine_dbt_thread *appine_dbt_attach(struct appine_dbt *dbt, unsigned tag
  * tag-0 shared blocks and rodata/RELRO folding) while `tag != 0` is relocating GNU_RELRO. */
 struct appine_dbt_thread *appine_dbt_attach_private(struct appine_dbt *dbt, unsigned tag);
 void appine_dbt_detach(struct appine_dbt_thread *t);
+/*
+ * Binds or live-relocates this thread's Direct Arena host VA window `[arena_base, arena_base +
+ * arena_size)` without detaching or invalidating translated code. Passing `(0, 0)` unbinds the
+ * window. `arena_size` must be a power of two >= 4 GiB (and <= 2^48) and `arena_base` must be
+ * 4 KiB-aligned with room for 64 KiB `PROT_NONE` guard bands on both ends. Returns false if the
+ * space is not a Direct Arena profile or the window is invalid.
+ */
+bool appine_dbt_set_arena(struct appine_dbt_thread *t, uint64_t arena_base, uint64_t arena_size);
 
 /* Discards all translations: this has to wait until every thread has left translated code, so it
  * is only a request, completed by the next thread to enter appine_dbt_run() */

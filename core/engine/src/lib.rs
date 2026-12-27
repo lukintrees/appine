@@ -355,6 +355,7 @@ unsafe extern "C" {
     fn appine_dbt_attach(dbt: *mut RawDbt, tag: c_uint) -> *mut RawDbtThread;
     fn appine_dbt_attach_private(dbt: *mut RawDbt, tag: c_uint) -> *mut RawDbtThread;
     fn appine_dbt_detach(t: *mut RawDbtThread);
+    fn appine_dbt_set_arena(t: *mut RawDbtThread, arena_base: u64, arena_size: u64) -> bool;
     fn appine_dbt_flush(t: *mut RawDbtThread);
     fn appine_dbt_invalidate(t: *mut RawDbtThread, cpu: *const CpuState, start: u64, len: u64);
     fn appine_dbt_run(t: *mut RawDbtThread, cpu: *mut CpuState) -> c_int;
@@ -931,6 +932,27 @@ pub enum DbtRegs {
     /// x21–x25: Go programs use x16 and x26–x28 heavily (stack checks, closure context, the
     /// assembler's temporary register, the current goroutine) and these hardly at all.
     Go,
+    /// Default stolen registers plus `x25` (`ARENA_BASE`) and `x24` (`ARENA_MASK`) for
+    /// position-independent Direct Arena execution.
+    DefaultArena,
+    /// Go stolen registers plus `x20` (`ARENA_BASE`) and `x19` (`ARENA_MASK`) for
+    /// position-independent Direct Arena execution.
+    GoArena,
+}
+
+impl DbtRegs {
+    /// Whether this register profile emits Direct Arena code using `ARENA_BASE` + `ARENA_MASK`.
+    pub const fn uses_arena(self) -> bool {
+        matches!(self, Self::DefaultArena | Self::GoArena)
+    }
+
+    /// Returns the Direct Arena counterpart of this register profile.
+    pub const fn with_arena(self) -> Self {
+        match self {
+            Self::Default | Self::DefaultArena => Self::DefaultArena,
+            Self::Go | Self::GoArena => Self::GoArena,
+        }
+    }
 }
 
 /// A known libc memory primitive entry PC registered with [`DbtSpace::set_memops`].
@@ -1471,13 +1493,28 @@ impl DbtSpace {
     /// and keep the entire `[arena_base - 64 KiB, arena_base + 32 GiB + 64 KiB)` virtual address
     /// span reserved for the lifetime of Tier 1 execution against this `DbtSpace`.
     pub unsafe fn new_with_arena(key: u64, regs: DbtRegs, arena_base: u64) -> Option<Arc<Self>> {
-        NonNull::new(unsafe { appine_dbt_new_arena(key, regs, arena_base) })
-            .map(|raw| Arc::new(DbtSpace { raw, key, regs }))
+        let eff_regs = if arena_base != 0 {
+            regs.with_arena()
+        } else {
+            regs
+        };
+        NonNull::new(unsafe { appine_dbt_new_arena(key, regs, arena_base) }).map(|raw| {
+            Arc::new(DbtSpace {
+                raw,
+                key,
+                regs: eff_regs,
+            })
+        })
     }
 
-    /// Returns the Direct Arena `H_BASE` configured for this space (`0` for soft-MMU).
+    /// Returns the default Direct Arena `H_BASE` configured on this space (`0` if unset or soft-MMU).
     pub fn arena_base(&self) -> u64 {
         unsafe { appine_dbt_arena_base(self.raw.as_ptr()) }
+    }
+
+    /// Whether this space uses a Direct Arena register profile.
+    pub const fn uses_arena(&self) -> bool {
+        self.regs.uses_arena()
     }
 
     /// Before translations taken from the pool first run in a new address space: blocks in
@@ -1685,6 +1722,21 @@ impl Dbt {
                 space: space.clone(),
             },
         )
+    }
+
+    /// Binds or live-relocates this thread's Direct Arena host VA window
+    /// `[arena_base, arena_base + arena_size)` without detaching or invalidating translated code.
+    /// Passing `(0, 0)` unbinds the window. Returns `false` if the attached space does not use an
+    /// arena register profile or if `(arena_base, arena_size)` is invalid.
+    ///
+    /// # Safety
+    ///
+    /// When `arena_base != 0`, the caller must keep
+    /// `[arena_base - 64 KiB, arena_base + arena_size + 64 KiB)` reserved with 64 KiB `PROT_NONE`
+    /// guard bands outside `[arena_base, arena_base + arena_size)` for the lifetime of Tier 1
+    /// execution against this window (until rebound via another `set_arena` call or dropped).
+    pub unsafe fn set_arena(&mut self, arena_base: u64, arena_size: u64) -> bool {
+        unsafe { appine_dbt_set_arena(self.raw.as_ptr(), arena_base, arena_size) }
     }
 
     /// Same semantics as [`Cpu::run`], but executes in translated code.

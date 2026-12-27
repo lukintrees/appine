@@ -117,8 +117,11 @@ _Static_assert((VENEER_MAX_WORDS / VENEER_WORDS) * 3 < VENEER_MAP_SIZE * 2,
  * (register allocation starts from the low numbers). So Go programs steal X21–X25 instead (the
  * engine map).
  */
+#define ARENA_REG_NONE 0xffu
+
 struct regs {
     unsigned ctx, t0, t1, t2, sp;
+    uint8_t arena_base, arena_mask; /* ARENA_REG_NONE when soft-MMU (Tier 1) */
     uint32_t stolen_mask; /* bit r set iff guest Xr is stolen (never sets bit 31) */
 };
 
@@ -127,7 +130,20 @@ struct regs {
 #define T1 (x->d->r->t1)
 #define T2 (x->d->r->t2)
 #define SP_HOST (x->d->r->sp)
+#define ARENA_BASE (x->d->r->arena_base)
+#define ARENA_MASK (x->d->r->arena_mask)
 #define REG_SP 32 /* pseudo register number: guest SP */
+
+static inline bool regs_uses_arena(const struct regs *r)
+{
+    return r->arena_base != ARENA_REG_NONE;
+}
+
+static inline bool dbt_valid_regs(enum appine_dbt_regs regs)
+{
+    return regs == APPINE_DBT_REGS_DEFAULT || regs == APPINE_DBT_REGS_GO ||
+           regs == APPINE_DBT_REGS_DEFAULT_ARENA || regs == APPINE_DBT_REGS_GO_ARENA;
+}
 
 /* Exit reasons (returning from translated code to the dispatcher). R_CHAIN_FWD is a forward
  * direct branch, which when linked skips the kick check at the target block's entry: block start
@@ -543,7 +559,7 @@ _Static_assert(2 * FLUSHED_BLOOM_SHIFT <= 64, "two disjoint bloom hashes fit in 
  * and lookup reads never false-share with lock acquisitions, bump allocations, or table counters.
  */
 /* Direct Arena fault-table capacities: 2M entries = 32 MiB virtual (0 B until touched, only
- * allocated when direct_arena_base != 0); at most 1024 faulting insns per block. */
+ * allocated for Direct Arena register profiles); at most 1024 faulting insns per block. */
 #define ARENA_FAULT_MAX (UINT32_C(1) << 21)
 #define ARENA_FAULT_BYTES ((size_t)ARENA_FAULT_MAX * sizeof(struct appine_arena_fault_entry))
 #define MAX_BLOCK_FAULTS 1024u
@@ -604,10 +620,10 @@ struct appine_dbt {
     /* Verified immutable read-only (non-writable, never-written private file) mappings eligible
      * for compile-time .rodata constant folding (appine_dbt_set_ro_sources). */
     struct immutable_sources *ro_immutable;
-    /* 32 GiB Direct Arena configuration (0 = soft-MMU; non-zero = 32 GiB H_BASE). */
-    uint64_t direct_arena_base;
-    uint8_t direct_arena_imm_lsb;
-    uint8_t direct_arena_imm_ones;
+    /* Default Direct Arena window set by compatibility wrapper appine_dbt_new_arena() (0 = none;
+     * inherited by attached threads and overridable per-thread via appine_dbt_set_arena()). */
+    uint64_t default_arena_base;
+    uint64_t default_arena_size;
     /* Lazily mapped sorted fault-recovery table (ARENA_FAULT_MAX entries) for Direct Arena mode. */
     struct appine_arena_fault_entry *arena_faults;
     _Atomic size_t arena_fault_count;
@@ -615,7 +631,7 @@ struct appine_dbt {
     struct appine_arena_fast_fixup *arena_fast_fixups;
     _Atomic size_t arena_fast_fixup_count;
     size_t arena_fast_fixup_high;
-    /* Prebuilt immutable guard.c Direct Arena context (constant for an active space). */
+    /* Prebuilt space-shared guard.c Direct Arena context (window base/size live per-thread). */
     struct appine_arena_guard_ctx arena_ctx;
     uint32_t *cache;    /* address for execution; every code pointer points here */
     intptr_t rw_delta;  /* writable alias minus execution address; 0 when mapped directly as RWX */
@@ -763,6 +779,11 @@ _Static_assert(offsetof(struct appine_dbt, flush_flags) / 64 !=
                    offsetof(struct appine_dbt, flush_flags) / 64 !=
                        offsetof(struct appine_dbt, table_count) / 64,
                "d->flush_flags must not share a 64-byte cache line with write-heavy fields");
+
+static inline bool dbt_uses_arena(const struct appine_dbt *d)
+{
+    return regs_uses_arena(d->r);
+}
 
 /* Flush coordination helpers over d->flush_flags (preserving Dekker SEQ_CST with t->cpu). */
 static inline bool dbt_flush_pending(const struct appine_dbt *d)
@@ -1304,6 +1325,8 @@ struct appine_dbt_thread {
     struct appine_dbt *d;
     unsigned tag; /* the group tag of the thread's address space, 0 if not in a group (TAG_SHIFT) */
     bool private_only; /* skip shared tag-0 blocks and ro_immutable (e.g. pending GNU_RELRO) */
+    uint64_t arena_base; /* per-thread Direct Arena host VA base (0 = unbound) */
+    uint64_t arena_size; /* per-thread Direct Arena power-of-two size >= 4 GiB (0 = unbound) */
     struct appine_dbt_thread *next; /* d->threads list, read and written holding d->lock */
     struct appine_cpu *cpu; /* cpu running in dbt_run or NULL (atomic): a full flush kicks it */
     bool sole_tag;          /* sole attachment for this nonzero tag (atomic, written under d->lock) */
@@ -1451,13 +1474,13 @@ _Static_assert(LEAF_INLINE_MAX_CALLER + LEAF_INLINE_MAX_CALLEE <= MAX_BLOCK_INSN
 
 /* Direct Arena intra-block base-register caching:
  * - arena_ok_mask: bit r (0..30 = X0..X30, 31 = SP) set iff guest reg r is proven in
- *   [0, APPINE_DIRECT_ARENA_SIZE) at this point in the block.
+ *   [0, arena_size) at this point in the block.
  * - t2_base_reg:
  *     ARENA_T2_NONE  (-1): T2 does not hold a cached Direct Arena host base
- *     0..30              : T2 == H_BASE + V_orig for Xr (0 <= V_orig < 32 GiB), and
+ *     0..30              : T2 == ARENA_BASE + V_orig for Xr (0 <= V_orig < arena_size), and
  *                          current Xr == (V_orig + t2_base_off) mod 2^64, |t2_base_off| <= 16 KiB
  *     ARENA_T2_SP    (31): same for guest SP
- *     ARENA_T2_CONST (32): T2 == H_BASE + t2_const_gva (compile-time M_LITERAL < 32 GiB)
+ *     ARENA_T2_CONST (32): T2 == ARENA_BASE + t2_const_gva (compile-time M_LITERAL < 4 GiB)
  */
 #define ARENA_T2_NONE (-1)
 #define ARENA_T2_SP 31
@@ -1656,7 +1679,7 @@ static inline void dbt_fwd_reset(struct xlate *x)
 static inline void dbt_record_arena_fault(struct xlate *x, uint64_t guest_pc, bool is_write,
                                           uint16_t borrow_mask)
 {
-    if (!x->d->direct_arena_base)
+    if (!dbt_uses_arena(x->d))
         return;
     if (x->nfaults >= MAX_BLOCK_FAULTS)
         appine_guard_fail();
@@ -1687,7 +1710,7 @@ static inline int dbt_add_arena_fast_fixup(struct xlate *x,
 static inline void dbt_record_arena_fault_fast(struct xlate *x, uint64_t guest_pc, bool is_write,
                                                uint16_t local_fixup_idx)
 {
-    if (!x->d->direct_arena_base)
+    if (!dbt_uses_arena(x->d))
         return;
     if (x->nfaults >= MAX_BLOCK_FAULTS)
         appine_guard_fail();
@@ -2265,7 +2288,7 @@ static inline void dbt_arena_kill_reg(struct xlate *x, unsigned r)
 }
 
 /* Update cache after `reg = reg + delta` (64-bit add/sub imm or pre/post writeback). Clears
- * arena_ok_mask[r] (since reg could wrap below 0 or cross 32 GiB), while preserving T2 via
+ * arena_ok_mask[r] (since reg could wrap below 0 or cross arena_size), while preserving T2 via
  * t2_base_off as long as cumulative drift stays inside ±ARENA_T2_DRIFT_MAX. */
 static inline void dbt_arena_add_inplace(struct xlate *x, unsigned r, int64_t delta)
 {
@@ -3118,7 +3141,7 @@ static inline void dbt_prep_copy_faults(struct prep *p, const struct xlate *x)
 static inline void dbt_append_arena_faults_locked(struct appine_dbt *d, const uint32_t *code,
                                                   const struct prep *p)
 {
-    if (!d->direct_arena_base || !p->nfaults)
+    if (!dbt_uses_arena(d) || !p->nfaults)
         return;
     size_t fx_base = 0;
     if (p->nfast_fixups) {

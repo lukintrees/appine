@@ -1174,8 +1174,8 @@ fn hoist_invariant_single_stolen_tbi_and_balanced_sp() {
 
     for_each_regs(|regs, dbt| {
         let stolen = match regs {
-            DbtRegs::Default => 16,
-            DbtRegs::Go => 21,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16,
+            DbtRegs::Go | DbtRegs::GoArena => 21,
         };
         let head_code = [
             // Single access on invariant x19 -> only hoisting can group this.
@@ -1961,8 +1961,8 @@ fn trace_hoist_tpidr_el0_and_msr_invalidation() {
 
     for_each_regs(|regs, dbt| {
         let stolen = match regs {
-            DbtRegs::Default => 16u32,
-            DbtRegs::Go => 21u32,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16u32,
+            DbtRegs::Go | DbtRegs::GoArena => 21u32,
         };
         let head_code = [
             cbz_x(head, done, 0),
@@ -2064,8 +2064,8 @@ fn trace_hoist_loop_invariant_mreg() {
 
     for_each_regs(|regs, dbt| {
         let (s1, s2) = match regs {
-            DbtRegs::Default => (16u32, 17u32),
-            DbtRegs::Go => (21u32, 22u32),
+            DbtRegs::Default | DbtRegs::DefaultArena => (16u32, 17u32),
+            DbtRegs::Go | DbtRegs::GoArena => (21u32, 22u32),
         };
         let head_code = [cbz_x(head, done, 0), b_imm(head + 4, body)];
         let body_code = [

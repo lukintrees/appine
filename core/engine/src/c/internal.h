@@ -373,11 +373,12 @@ static inline bool mem_write(struct appine_cpu *cpu, uint64_t va, const void *in
  * load/store/atomic instruction in a direct-arena Tier 1 code cache, stored sorted by
  * `host_word_off` for lock-free, async-signal-safe O(log N) lookup inside guard.c's SIGSEGV
  * handler. */
-#define APPINE_DIRECT_ARENA_BITS 35u
+#define APPINE_DIRECT_ARENA_MIN_SIZE (UINT64_C(4) << 30)
 #define APPINE_DIRECT_ARENA_SIZE (UINT64_C(32) << 30)
 #define APPINE_DIRECT_ARENA_GUARD (UINT64_C(64) << 10)
-_Static_assert((UINT64_C(1) << APPINE_DIRECT_ARENA_BITS) == APPINE_DIRECT_ARENA_SIZE,
-               "APPINE_DIRECT_ARENA_BITS must match APPINE_DIRECT_ARENA_SIZE");
+_Static_assert(APPINE_DIRECT_ARENA_MIN_SIZE <= APPINE_DIRECT_ARENA_SIZE &&
+                   (APPINE_DIRECT_ARENA_MIN_SIZE & (APPINE_DIRECT_ARENA_MIN_SIZE - 1)) == 0,
+               "APPINE_DIRECT_ARENA_MIN_SIZE must be a power of two <= APPINE_DIRECT_ARENA_SIZE");
 #define ARENA_FAULT_WRITE (1u << 0)
 #define ARENA_FAULT_FAST_LOOP (1u << 1)
 #define ARENA_FAST_FIXUP_MAX_PINS 6u
@@ -415,8 +416,6 @@ struct appine_arena_memop_range {
 };
 
 struct appine_arena_guard_ctx {
-    uint64_t arena_base;
-    uint64_t arena_size;
     uint64_t guard_bytes;
     uintptr_t cache_start;
     uintptr_t cache_end;
@@ -440,14 +439,16 @@ struct appine_arena_guard_ctx {
 enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_cpu *), void *ctx,
                                   struct appine_cpu *cpu);
 /* Same as appine_guard_run(), additionally enabling precise architectural SIGSEGV recovery for
- * Direct Arena loads/stores (`arena != NULL`). Only written on a recovered direct-arena fault
- * (returning `APPINE_EXIT_FAULT`), where `*out_arena_status` is set to `APPINE_ARENA_RECOVER_FAULT`
- * (fault fields populated on `cpu`) or `APPINE_ARENA_RECOVER_STEP_TIER0` (guard-band / SIGBUS:
- * Tier 0 single-step required at `cpu->pc`); callers should initialize `*out_arena_status` or check
- * the return value before reading it. */
+ * Direct Arena loads/stores (`arena != NULL`) against this thread's `[arena_base, arena_base +
+ * arena_size)` window. Only written on a recovered direct-arena fault (returning
+ * `APPINE_EXIT_FAULT`), where `*out_arena_status` is set to `APPINE_ARENA_RECOVER_FAULT` (fault
+ * fields populated on `cpu`) or `APPINE_ARENA_RECOVER_STEP_TIER0` (guard-band / SIGBUS: Tier 0
+ * single-step required at `cpu->pc`); callers should initialize `*out_arena_status` or check the
+ * return value before reading it. */
 enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct appine_cpu *),
                                         void *ctx, struct appine_cpu *cpu,
                                         const struct appine_arena_guard_ctx *arena,
+                                        uint64_t arena_base, uint64_t arena_size,
                                         enum appine_arena_recover *out_arena_status);
 /* Clears any cached Direct Arena guard binding for `arena` on the calling thread. */
 void appine_guard_unbind_arena(const struct appine_arena_guard_ctx *arena);

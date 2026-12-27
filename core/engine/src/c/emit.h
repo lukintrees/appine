@@ -343,15 +343,6 @@ static inline uint32_t enc_lsr_imm(unsigned rd, unsigned rn, unsigned shift)
     return 0xd340fc00u | (shift & 63u) << 16 | rn << 5 | rd;
 }
 
-/* ORR Xd, Xn, #imm where imm is a contiguous run of `ones` (1..63) bits starting at bit `lsb`
- * (0..63), without wrapping past bit 63. 64-bit logical immediate (N = 1), NZCV-free. */
-static inline uint32_t enc_orr_imm_run(unsigned rd, unsigned rn, unsigned lsb, unsigned ones)
-{
-    uint32_t immr = (64u - lsb) & 63u;
-    uint32_t imms = ones - 1u;
-    return 0xb2400000u | immr << 16 | imms << 10 | rn << 5 | rd;
-}
-
 /* LSR Xd, Xn, Xm (LSRV) */
 static inline uint32_t enc_lsrv(unsigned rd, unsigned rn, unsigned rm)
 {

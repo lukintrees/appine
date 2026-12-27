@@ -786,7 +786,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
     uint8_t mem_stream[FAST_LOOP_MAX_INSNS] = {0}; /* 1 + raw stream index */
     int8_t mem_root[FAST_LOOP_MAX_INSNS];
     memset(mem_root, -1, sizeof(mem_root));
-    bool is_da = x->d->direct_arena_base != 0;
+    bool is_da = dbt_uses_arena(x->d);
     uint8_t mem_snap_idx[FAST_LOOP_MAX_INSNS] = {0};
     int8_t snap_root[FAST_LOOP_MAX_DA_MEMS][31];
     uint32_t snap_written[FAST_LOOP_MAX_DA_MEMS];
@@ -962,8 +962,8 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                 unsigned bytes = memop_bytes(&m);
                 if (((addr ^ (addr + bytes - 1)) >> APPINE_PAGE_SHIFT) != 0)
                     return false;
-                if (is_da && (addr >= APPINE_DIRECT_ARENA_SIZE ||
-                              bytes > APPINE_DIRECT_ARENA_SIZE - addr))
+                if (is_da && (addr >= (UINT64_C(1) << APPINE_VA_BITS) ||
+                              bytes > (UINT64_C(1) << APPINE_VA_BITS) - addr))
                     return false;
                 unsigned li;
                 for (li = 0; li < nlits && lit_addrs[li] != addr; li++)
@@ -2304,16 +2304,18 @@ static void emit_fast_memop(struct xlate *x, uint32_t insn, const struct memop *
     }
 }
 
-/* Add or subtract T0 to/from guest register r (0..30 or 31 = SP) */
-static void emit_adjust_reg(struct xlate *x, unsigned r, bool sub)
+/* Add or subtract `addend_reg` (`ARENA_BASE` in Direct Arena or `T0` in soft-MMU) to/from guest
+ * register r (0..30 or 31 = SP) */
+static void emit_adjust_reg(struct xlate *x, unsigned r, bool sub, unsigned addend_reg)
 {
     if (r == 31) {
-        emit(x, sub ? enc_sub_reg(SP_HOST, SP_HOST, T0) : enc_add_lsl(SP_HOST, SP_HOST, T0, 0));
+        emit(x, sub ? enc_sub_reg(SP_HOST, SP_HOST, addend_reg)
+                    : enc_add_lsl(SP_HOST, SP_HOST, addend_reg, 0));
     } else if (!is_stolen(r)) {
-        emit(x, sub ? enc_sub_reg(r, r, T0) : enc_add_lsl(r, r, T0, 0));
+        emit(x, sub ? enc_sub_reg(r, r, addend_reg) : enc_add_lsl(r, r, addend_reg, 0));
     } else {
         emit_load_guest(x, T1, r);
-        emit(x, sub ? enc_sub_reg(T1, T1, T0) : enc_add_lsl(T1, T1, T0, 0));
+        emit(x, sub ? enc_sub_reg(T1, T1, addend_reg) : enc_add_lsl(T1, T1, addend_reg, 0));
         emit_store_guest(x, T1, r);
     }
 }
@@ -2341,42 +2343,28 @@ static void emit_fast_literal(struct xlate *x, const struct fast_loop *fl, uint3
     }
 }
 
-/* Load a pointer's host addend into `dst` (for Direct Arena, materialize `da_base` at most once
- * per register across the loop). */
-static void emit_fast_load_addend(struct xlate *x, unsigned dst, uint64_t da_base, bool *da_loaded,
-                                  size_t off)
-{
-    if (da_base) {
-        if (!*da_loaded) {
-            emit_mov_const(x, dst, da_base);
-            *da_loaded = true;
-        }
-    } else {
-        emit(x, enc_ldr_x(dst, CTX, off));
-    }
-}
-
 /* Strictly NZCV-free epilogue: flush written pinned stolen registers (unshifting pointers/aliases),
  * restore borrowed non-stolen host registers, and restore non-pinned root pointers and live aliases
  * to guest VAs. Preserves dbt_groups[7] (used by multi-target side exits). */
 static void emit_fast_epilogue(struct xlate *x, const struct fast_loop *fl, size_t grp_off)
 {
-    uint64_t da_base = x->d->direct_arena_base;
-    bool da_t2_loaded = false;
+    bool is_da = dbt_uses_arena(x->d);
     for (unsigned k = 0; k < fl->npin; k++) {
         if (!fl->pin_written[k])
             continue;
         unsigned gr = fl->pin_reg[k], hr = fl->pin_host[k];
         int pi = fast_ptr_or_alias_index(fl, gr);
         if (pi >= 0 && !fl->ptrs[pi].unshifted) {
-            emit_fast_load_addend(x, T2, da_base, &da_t2_loaded, grp_off + 8 * (size_t)pi);
-            emit(x, enc_sub_reg(hr, hr, T2));
+            unsigned add_reg = is_da ? ARENA_BASE : T2;
+            if (!is_da)
+                emit(x, enc_ldr_x(T2, CTX, grp_off + 8 * (size_t)pi));
+            emit(x, enc_sub_reg(hr, hr, add_reg));
         }
         emit_store_guest(x, hr, gr);
     }
     for (unsigned b = 0; b < fl->nborrow; b++)
         emit_load_guest(x, fl->borrow_host[b], fl->borrow_host[b]);
-    bool da_t0_loaded = false;
+    unsigned add_reg = is_da ? ARENA_BASE : T0;
     for (unsigned i = 0; i < fl->nptrs; i++) {
         const struct fast_ptr *p = &fl->ptrs[i];
         if (p->unshifted)
@@ -2390,11 +2378,12 @@ static void emit_fast_epilogue(struct xlate *x, const struct fast_loop *fl, size
         }
         if (!load_needed && !nonpin_aliases)
             continue;
-        emit_fast_load_addend(x, T0, da_base, &da_t0_loaded, grp_off + 8 * (size_t)i);
+        if (!is_da)
+            emit(x, enc_ldr_x(T0, CTX, grp_off + 8 * (size_t)i));
         if (load_needed)
-            emit_adjust_reg(x, p->reg, true);
+            emit_adjust_reg(x, p->reg, true, add_reg);
         for (uint32_t aliases = nonpin_aliases; aliases; aliases &= aliases - 1)
-            emit_adjust_reg(x, (unsigned)__builtin_ctz(aliases), true);
+            emit_adjust_reg(x, (unsigned)__builtin_ctz(aliases), true, add_reg);
     }
 }
 
@@ -2712,16 +2701,16 @@ static void emit_fast_da_stride_mul(struct xlate *x, size_t iters_off, uint32_t 
     }
 }
 
-/* Bail unless `reg` lies inside `[0, 32 GiB)`. Clobbers `T1`. */
+/* Bail unless `reg` lies inside `[0, arena_size)`. Clobbers `T1`. */
 static void emit_fast_da_in_bounds(struct xlate *x, unsigned reg, struct fast_bails *bails)
 {
-    emit(x, enc_lsr_imm(T1, reg, APPINE_DIRECT_ARENA_BITS));
+    emit(x, enc_bic_reg(T1, reg, ARENA_MASK));
     emit_bail(x, bails, enc_cbnz_x(T1));
 }
 
-/* Direct Arena stream range check: all `[0, 32 GiB)` addresses share constant addend `H_BASE`
- * with hardware page-table enforcement. Hoist only the `[0, 32 GiB)` endpoint checks into the
- * preheader; any demand-page, CoW, or unmapped fault traps precisely via guard.c.
+/* Direct Arena stream range check: all `[0, arena_size)` addresses share constant addend
+ * `ARENA_BASE` with hardware page-table enforcement. Hoist only the `[0, arena_size)` endpoint
+ * checks into the preheader; any demand-page, CoW, or unmapped fault traps precisely via guard.c.
  * Expects `T0 = first = G_eff + lo`; clobbers `T1`, `T2`. */
 static void emit_fast_da_range_check(struct xlate *x, const struct fast_stream *s, uint32_t span,
                                      size_t iters_off, struct fast_bails *bails)
@@ -2775,9 +2764,9 @@ static void emit_fast_loop(struct xlate *x, struct fast_loop *fl)
     size_t grp_off = offsetof(struct appine_cpu, dbt_groups);
     size_t iters_off = grp_off + 8 * 7;
     size_t last_addend = grp_off + 8 * (fl->nptrs + fl->nlits);
-    uint64_t da_base = x->d->direct_arena_base;
+    bool is_da = dbt_uses_arena(x->d);
 
-    if (da_base)
+    if (is_da)
         register_fast_da_fixups(x, fl);
 
     /* 1. Never bypass active hardware watchpoints; if SP is accessed, require 16-byte alignment */
@@ -2802,7 +2791,7 @@ static void emit_fast_loop(struct xlate *x, struct fast_loop *fl)
     }
 
     /* A single constant-stride sentinel can keep the final clamped runway in T2 through commit. */
-    bool keep_iters = !da_base && fl->kind == FL_SENTINEL && fl->nstreams == 1 &&
+    bool keep_iters = !is_da && fl->kind == FL_SENTINEL && fl->nstreams == 1 &&
                       fl->streams[0].stride_reg == 31 && !fl->streams[0].idx_w32_step &&
                       !fl->npin && !fl->nlits && !fl->nborrow;
 
@@ -2934,7 +2923,7 @@ static void emit_fast_loop(struct xlate *x, struct fast_loop *fl)
         }
         uint32_t span = (uint32_t)(s->hi - s->lo);
 
-        if (da_base) {
+        if (is_da) {
             emit_fast_da_range_check(x, s, span, iters_off, &bails);
             continue;
         }
@@ -3095,8 +3084,15 @@ static void emit_fast_loop(struct xlate *x, struct fast_loop *fl)
         patch_local(x, no_wrap, here(x));
     }
 
-    /* 3c. Probe 4 KiB read TLB for each single-page M_LITERAL and save its host address */
-    if (!da_base) {
+    /* 3c. Validate or probe 4 KiB read TLB for each single-page M_LITERAL */
+    if (is_da) {
+        for (unsigned l = 0; l < fl->nlits; l++) {
+            if (fl->lit_addr[l] >= APPINE_DIRECT_ARENA_MIN_SIZE) {
+                emit_mov_const(x, T0, fl->lit_addr[l]);
+                emit_fast_da_in_bounds(x, T0, &bails);
+            }
+        }
+    } else {
         for (unsigned l = 0; l < fl->nlits; l++) {
             emit_mov_const(x, T0, fl->lit_addr[l]);
             emit_fast_tlb4k_probe(x, false, &bails);
@@ -3153,35 +3149,39 @@ static void emit_fast_loop(struct xlate *x, struct fast_loop *fl)
         emit(x, enc_str_x(31, CTX, split_slot)); /* split lookup uses guest addresses */
         patch_local(x, same, here(x));
     }
-    bool da_t0_loaded = false;
+    unsigned add_reg = is_da ? ARENA_BASE : T0;
     for (unsigned i = 0; i < fl->nptrs; i++) {
         if (fl->ptrs[i].unshifted) {
-            if (da_base)
-                emit_mov_const(x, fl->ptrs[i].add_host, da_base);
+            if (is_da)
+                emit(x, enc_mov(fl->ptrs[i].add_host, ARENA_BASE));
             else
                 emit(x, enc_ldr_x(fl->ptrs[i].add_host, CTX, grp_off + 8 * (size_t)i));
             continue;
         }
         if (fl->ptrs[i].reg < 31 && fast_is_pinned(fl, fl->ptrs[i].reg))
             continue;
-        emit_fast_load_addend(x, T0, da_base, &da_t0_loaded, grp_off + 8 * (size_t)i);
-        emit_adjust_reg(x, fl->ptrs[i].reg, false);
+        if (!is_da)
+            emit(x, enc_ldr_x(T0, CTX, grp_off + 8 * (size_t)i));
+        emit_adjust_reg(x, fl->ptrs[i].reg, false, add_reg);
     }
-    bool da_t2_loaded = false;
     for (unsigned k = 0; k < fl->npin; k++) {
         unsigned gr = fl->pin_reg[k], hr = fl->pin_host[k];
         emit_load_guest(x, hr, gr);
         int pi = fast_ptr_index(fl, gr);
         if (pi >= 0 && !fl->ptrs[pi].unshifted) {
-            emit_fast_load_addend(x, T2, da_base, &da_t2_loaded, grp_off + 8 * (size_t)pi);
-            emit(x, enc_add_lsl(hr, hr, T2, 0));
+            unsigned pin_add = is_da ? ARENA_BASE : T2;
+            if (!is_da)
+                emit(x, enc_ldr_x(T2, CTX, grp_off + 8 * (size_t)pi));
+            emit(x, enc_add_lsl(hr, hr, pin_add, 0));
         }
     }
     for (unsigned l = 0; l < fl->nlits; l++) {
-        if (da_base)
-            emit_mov_const(x, fl->lit_host[l], fl->lit_addr[l] | da_base);
-        else
+        if (is_da) {
+            emit_mov_const(x, fl->lit_host[l], fl->lit_addr[l]);
+            emit(x, enc_add_lsl(fl->lit_host[l], fl->lit_host[l], ARENA_BASE, 0));
+        } else {
             emit(x, enc_ldr_x(fl->lit_host[l], CTX, grp_off + 8 * (size_t)(fl->nptrs + l)));
+        }
     }
     if (!keep_iters)
         emit(x, enc_ldr_x(T2, CTX, iters_off));

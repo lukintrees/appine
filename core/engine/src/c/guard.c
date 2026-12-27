@@ -41,9 +41,12 @@ struct guard {
     sigjmp_buf env;
     volatile sig_atomic_t armed; /* the handler reads it on the same thread */
     uint64_t fpcr;               /* the host's FPCR when armed: translated code holds the guest's */
-    /* Active Direct Arena fault-recovery context (NULL outside direct-arena Tier 1 runs). */
+    /* Active Direct Arena fault-recovery context (NULL outside direct-arena Tier 1 runs) and this
+     * thread's active `[arena_base, arena_base + arena_size)` host window. */
     const struct appine_arena_guard_ctx *arena;
     struct appine_cpu *arena_cpu;
+    uint64_t arena_base;
+    uint64_t arena_size;
     volatile sig_atomic_t arena_recovered; /* enum appine_arena_recover */
     /* Locks held, innermost last: the first MAX_LOCKS are recorded (nlocks), deeper ones only
      * counted, so that drops still pair with the right holds */
@@ -250,15 +253,17 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
 {
     const struct appine_arena_guard_ctx *a = g->arena;
     struct appine_cpu *cpu = g->arena_cpu;
-    if (!a || !cpu || !a->faults || !a->fault_count)
+    uint64_t arena_base = g->arena_base;
+    uint64_t arena_size = g->arena_size;
+    if (!a || !cpu || !arena_base || !arena_size || !a->faults || !a->fault_count)
         return APPINE_ARENA_RECOVER_NONE;
     const ucontext_t *u = (const ucontext_t *)uc;
     uint64_t host_pc = u->uc_mcontext.pc;
     if (host_pc < a->cache_start || host_pc >= a->cache_end || ((host_pc - a->cache_start) & 3u))
         return APPINE_ARENA_RECOVER_NONE;
     uint64_t fault_host_addr = (uint64_t)(uintptr_t)info->si_addr;
-    if (fault_host_addr < a->arena_base - a->guard_bytes ||
-        fault_host_addr >= a->arena_base + a->arena_size + a->guard_bytes)
+    if (fault_host_addr < arena_base - a->guard_bytes ||
+        fault_host_addr >= arena_base + arena_size + a->guard_bytes)
         return APPINE_ARENA_RECOVER_NONE;
     uint32_t word_off = (uint32_t)((host_pc - a->cache_start) >> 2);
     if (UNLIKELY(a->nmemop_ranges && word_off >= a->memop_min_word && word_off < a->memop_max_word)) {
@@ -300,19 +305,19 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
         uint32_t sh = fx->shifted_mask;
         for (uint32_t bits = sh & UINT32_C(0x7fffffff); bits; bits &= bits - 1) {
             unsigned r = (unsigned)__builtin_ctz(bits);
-            cpu->x[r] -= a->arena_base;
+            cpu->x[r] -= arena_base;
         }
         if (sh & UINT32_C(0x80000000))
-            cpu->sp -= a->arena_base;
+            cpu->sp -= arena_base;
     }
 
-    if (sig == SIGSEGV && fault_host_addr >= a->arena_base &&
-        fault_host_addr < a->arena_base + a->arena_size) {
+    if (sig == SIGSEGV && fault_host_addr >= arena_base &&
+        fault_host_addr < arena_base + arena_size) {
         /* Do not clear cpu->excl_size here: an in-arena SIGSEGV on an unmirrorable VMA
          * (gpu::Mapping, tmpfs, [vvar], Fill, borrowed CoW) is a non-architectural replay
          * into Tier 0 (arena_step_once), so STXR/STLXR must observe the active reservation.
          * appine_dbt_run() clears excl_size iff soft-MMU translation confirms a real fault. */
-        cpu->fault_addr = fault_host_addr - a->arena_base;
+        cpu->fault_addr = fault_host_addr - arena_base;
         cpu->fault_access =
             (e->flags & ARENA_FAULT_WRITE) ? APPINE_ACCESS_WRITE : APPINE_ACCESS_READ;
         cpu->fault_kind = APPINE_FAULT_PAGE;
@@ -497,6 +502,8 @@ static void recover_common(struct guard *g, struct appine_cpu *cpu)
     g->depth = 0;
     g->arena = NULL;
     g->arena_cpu = NULL;
+    g->arena_base = 0;
+    g->arena_size = 0;
 }
 
 /* After jumping back from the handler: fix any odd dbt_lookup_seq, run shared teardown, and
@@ -557,6 +564,7 @@ static enum appine_exit recover_arena(struct guard *g, struct appine_cpu *cpu,
 enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct appine_cpu *),
                                         void *ctx, struct appine_cpu *cpu,
                                         const struct appine_arena_guard_ctx *arena,
+                                        uint64_t arena_base, uint64_t arena_size,
                                         enum appine_arena_recover *out_arena_status)
 {
     /* Still needed after siglongjmp returns: keep in memory, not only in registers that may be
@@ -578,14 +586,17 @@ enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct ap
     g->fpcr = read_fpcr();
     g->depth = 0;
     g->nlocks = 0;
-    /* Cache the arena binding across consecutive runs on the same DbtSpace/thread (e.g. tight SVC
-     * loops). handler() only reads g->arena/g->arena_cpu while g->armed != 0, and any space switch,
-     * soft-MMU run (arena == NULL), detach, or space free updates or clears the cached pointer
-     * before g->armed is set. */
+    /* Cache the arena binding across consecutive runs on the same DbtSpace/thread/window (e.g.
+     * tight SVC loops). handler() only reads g->arena/g->arena_cpu/g->arena_base/g->arena_size
+     * while g->armed != 0, and any space switch, window relocation, soft-MMU run (arena == NULL),
+     * detach, or space free updates or clears the cached binding before g->armed is set. */
     if (UNLIKELY((uintptr_t)g->arena != (uintptr_t)arena ||
-                 (uintptr_t)g->arena_cpu != (uintptr_t)cpu)) {
+                 (uintptr_t)g->arena_cpu != (uintptr_t)cpu || g->arena_base != arena_base ||
+                 g->arena_size != arena_size)) {
         g->arena = arena;
         g->arena_cpu = cpu;
+        g->arena_base = arena_base;
+        g->arena_size = arena_size;
     }
     __atomic_signal_fence(__ATOMIC_RELEASE);
     g->armed = 1;
@@ -601,13 +612,15 @@ void appine_guard_unbind_arena(const struct appine_arena_guard_ctx *arena)
     if (g && (!arena || g->arena == arena)) {
         g->arena = NULL;
         g->arena_cpu = NULL;
+        g->arena_base = 0;
+        g->arena_size = 0;
     }
 }
 
 enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_cpu *), void *ctx,
                                   struct appine_cpu *cpu)
 {
-    return appine_guard_run_arena(fn, ctx, cpu, NULL, NULL);
+    return appine_guard_run_arena(fn, ctx, cpu, NULL, 0, 0, NULL);
 }
 
 bool appine_guard_armed(void)

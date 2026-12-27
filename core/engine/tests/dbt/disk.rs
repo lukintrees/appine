@@ -1037,6 +1037,8 @@ fn validate_and_prewarm_validated_source_round_trip() {
         let other_regs = match regs {
             DbtRegs::Default => DbtRegs::Go,
             DbtRegs::Go => DbtRegs::Default,
+            DbtRegs::DefaultArena => DbtRegs::GoArena,
+            DbtRegs::GoArena => DbtRegs::DefaultArena,
         };
         trim_dbt_pool();
         let mut dbt = Dbt::with_regs(regs).unwrap();

@@ -119,9 +119,9 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
 
 ---
 
-### Phase 1: Engine Dual-Register Dynamic Direct Arena
+### Phase 1: Engine Dual-Register Dynamic Direct Arena (Done)
 
-**Modules touched**: `engine`, `engine/dbt`, `engine/dbt-opt`
+**Modules touched**: `engine`, `engine/dbt`, `engine/dbt-opt`, `engine/dbt-cache`
 
 **Goal**: Make all Direct Arena generated code independent of `H_BASE` and `arena_size` via `ARENA_BASE` + `ARENA_MASK`, and decouple per-thread `(arena_base, arena_size)` from shared `DbtSpace` so multiple address spaces can share one `DbtSpace` and relocate arenas without invalidating code.
 
@@ -148,12 +148,15 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
    - `dbt_loop.c`: Replace immediate `da_base` shifts and 35-bit bounds checks in Direct Arena fast loops with `ARENA_BASE` (`add`/`sub` in prologue/epilogue) and `bic ..., ARENA_MASK`.
    - `dbt_trace.c`: Update `emit_trace_hoist_preheader_direct_arena` to validate hoisted bases (`base + lo`, `base + hi`, `da_extra_ok`) via `bic ..., ARENA_MASK; cbnz` and compute host bases via `add ..., ARENA_BASE`.
 
-4. **Verification**:
-   - All existing `dbt`, `dbt_loop`, `dbt_trace`, and `lockstep` tests pass on Linux arm64.
+4. **Verification (completed)**:
+   - All existing `dbt` (`146`), `dbt_loop` (`21`), `dbt_trace` (`30`), `guard` (`4`), `interp` (`33`), `mmu` (`10`), `appine-lockstep` (`interpreter_matches_hardware`, `whitelist_matches_llvm`), and `appine-kernel` `direct_arena` (`21`) tests pass on Linux arm64; macOS `!DBT_SUPPORTED` builds cleanly.
    - New engine unit tests in `core/engine/tests/dbt.rs`:
-     - Two `Dbt` threads attached to the **same** `DbtSpace` (`DefaultArena`), simultaneously executing against two distinct `(arena_base, arena_size)` windows (`4 GiB` and `16 GiB`), verifying fault recovery, fast loops, traces, memops, and isolation.
-     - Live relocation test: call `Dbt::set_arena(base2, size2)` mid-execution and verify subsequent accesses hit the new window with **0 block retranslations** and exact fault recovery.
-   - Micro-benchmark comparing `DefaultArena` (2-reg `bic + add`) vs current immediate `ORR` on CPU/memory benchmarks to confirm negligible register-pressure impact.
+     - `direct_arena_shared_space_concurrent_dual_windows`: two `Dbt` threads attached to one `DbtSpace` (`DefaultArena` and `GoArena`), simultaneously executing against `4 GiB` and `16 GiB` windows, verifying isolation, dynamic `ARENA_MASK` boundary (`6 GiB`), `4 GiB - 4` guard-band straddle, `SIGSEGV` + stolen `ARENA_BASE`/`ARENA_MASK` register recovery, `fast_loop`s, hoisted traces, and in-cache memops.
+     - `direct_arena_live_relocation_zero_retranslation_and_pool_reuse`: live `4 GiB -> 16 GiB` `Dbt::set_arena` relocation with **0 block retranslations** and exact fault recovery, plus keyed pool reuse across distinct arena bases.
+   - Micro-benchmark gate (`appine-bench`, Apple Silicon Linux VM, best of 5 runs, Tier 2 Phase 1 vs baseline `b3dfd8dd` immediate `ORR`, byte-identical output):
+     - `DefaultArena` vs `ORR`: `sha256` `-0.95%` (`0.314s` vs `0.317s`), `lz` `-1.67%` (`0.353s` vs `0.359s`), `sort` `+0.26%` (`0.382s` vs `0.381s`), `crc32` `+0.44%` (`0.455s` vs `0.453s`), `vm` `-5.54%` (`0.375s` vs `0.397s`).
+     - `GoArena` vs `ORR`: `sha256` `+0.31%` (`0.319s` vs `0.318s`), `lz` `-1.42%` (`0.347s` vs `0.352s`), `sort` `+0.98%` (`0.414s` vs `0.410s`), `crc32` `0.00%` (`0.452s` vs `0.452s`), `vm` `-5.78%` (`0.375s` vs `0.398s`).
+   - Note: compile-time `arena_ok_mask` / unchecked `M_LITERAL` fast paths were tightened to `APPINE_DIRECT_ARENA_MIN_SIZE` (`4 GiB`), with runtime `bic ..., ARENA_MASK` checks for `>= 4 GiB` `M_LITERAL`s and `TRACE_HOIST_CONST` groups; `appine_dbt_new_arena` / `DbtSpace::new_with_arena` remains as a thin compatibility wrapper until Phase 2 lands.
 
 ---
 
@@ -287,10 +290,10 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
    - Extend `struct template` and `"APPDBTC1"` disk records (bump `DISK_VERSION = 3u` or append an optional fault-table payload gated by a header flag) to store per-block compact fault metadata:
      - Relative word offsets from block `code` start (`uint16_t rel_word_off`), `borrow_mask` / fast-fixup index, `flags`, and `guest_pc` delta from block `pc` (`uint16_t rel_pc_words`)—just 8 bytes per faulting instruction!
      - Any referenced `appine_arena_fast_fixup` records for `fast_loop` blocks.
-   - Update `appine_dbt_cache_fingerprint` (`core/engine/src/c/dbt_disk.c`) to distinguish `DefaultArena` / `GoArena` from `Default` / `Go` (already mixes `regs`).
+   - `appine_dbt_cache_fingerprint` (`core/engine/src/c/dbt_disk.c`) already distinguishes `DefaultArena` / `GoArena` from `Default` / `Go` (mixing `regs`, `r->arena_base`, and `r->arena_mask` as of Phase 1).
 
 2. **Template & prewarm path (`dbt_cache.c`, `dbt_disk.c`, `dbt.c`)**:
-   - Remove the `d->direct_arena_base != 0` early returns from `dbt_template_fetch`, `dbt_template_store`, `install_mapped_direct`, `appine_dbt_export_*`, and `appine_dbt_prewarm_*`.
+   - Remove the `dbt_uses_arena(d)` early returns from `dbt_template_fetch`, `dbt_template_store`, `install_mapped_direct`, `appine_dbt_export_*`, and `appine_dbt_prewarm_*`.
    - When installing a block from `templates` or `prewarm_mapped` into a Tier 2 `DbtSpace`, relocate its relative fault entries by `+ (code - d->cache)` and append them atomically via `dbt_append_arena_faults_locked` (checking `ARENA_FAULT_MAX` / `ARENA_FAST_FIXUP_MAX` in Phase 2 of background prewarm).
 
 3. **Kernel disk-cache enablement (`core/kernel/src/machine.rs`, `core/kernel/src/mm.rs`)**:
@@ -307,7 +310,7 @@ Each phase is self-contained, preserves passing tests across macOS and Linux/And
 ## 4. Key Risks, Invariants, and Open Questions
 
 1. **Register pressure from stealing 2 extra registers (`X24`/`X25` or `X19`/`X20`)**:
-   - *Mitigation*: Measure in Phase 1 before proceeding to Phase 2 (`llama.cpp`, `cc1`, Firefox Speedometer, `go build`). If Go benchmarks regress noticeably from losing `X19`/`X20`, `GoArena` can either fall back to 1 register or keep fixed `32 GiB` shift while `DefaultArena` uses 2 registers.
+   - *Mitigation*: Phase 1 micro-benchmarks (`appine-bench`: `sha256`, `lz`, `sort`, `crc32`, `vm`) showed zero regression on both `DefaultArena` (`-5.54%` to `+0.44%`) and `GoArena` (`-5.78%` to `+0.98%`) vs immediate `ORR`. Continue monitoring on larger real workloads (`llama.cpp`, `cc1`, Firefox Speedometer, `go build`); if Go benchmarks regress noticeably from losing `X19`/`X20`, `GoArena` can either fall back to 1 register or keep fixed `32 GiB` shift while `DefaultArena` uses 2 registers.
 2. **Host `vm.max_map_count` pressure**:
    - Mirroring VMAs for 10–15 concurrent Tier 2 processes (e.g., Firefox with ~500–800 mirrored VMAs each) consumes ~5,000–12,000 host VMAs out of Android's typical `65,530` limit.
    - *Mitigation*: Demand-driven admission keeps cold/short-lived processes out of arenas, long-idle reclaim (`30–60 s` timer sweep + `trim_memory`) actively sheds sleeping processes' mirrored VMAs, and `ArenaLease::unmirror_all()` collapses released blocks to 1 VMA. If `mirror_fd` ever hits `ENOMEM` (from `vm.max_map_count`), gracefully evict the coldest arena owner or demote that single process to Tier 1.

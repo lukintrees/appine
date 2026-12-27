@@ -1434,19 +1434,19 @@ static void record_da_memop_range(struct appine_dbt *d, const uint32_t *start, c
         a->memop_max_word = ew;
 }
 
-/* Check [addr, addr + len_m1] stays strictly inside [0, 32 GiB) with no wraparound or TBI0 tag
+/* Check [addr, addr + len_m1] stays strictly inside [0, arena_size) with no wraparound or TBI0 tag
  * (caller guarantees len_m1 < MEMOP_SUPER_MAX). Clobbers T2; preserves addr, len_m1, T0, T1, NZCV. */
 static uint32_t *emit_da_memop_span_check(struct xlate *x, unsigned addr, unsigned len_m1)
 {
     emit(x, enc_add_lsl(T2, addr, len_m1, 0));
     emit(x, enc_orr_reg(T2, T2, addr));
-    emit(x, enc_lsr_imm(T2, T2, APPINE_DIRECT_ARENA_BITS));
+    emit(x, enc_bic_reg(T2, T2, ARENA_MASK));
     uint32_t *fail = here(x);
     emit(x, enc_cbnz_x(T2));
     return fail;
 }
 
-/* Check [addr, addr + MEMOP_SUPER_MAX) stays strictly inside [0, 32 GiB) with no wraparound or
+/* Check [addr, addr + MEMOP_SUPER_MAX) stays strictly inside [0, arena_size) with no wraparound or
  * TBI0 tag. Clobbers T2; preserves addr, T0, T1, NZCV. */
 static uint32_t *emit_da_memop_point_check(struct xlate *x, unsigned addr)
 {
@@ -1454,7 +1454,7 @@ static uint32_t *emit_da_memop_point_check(struct xlate *x, unsigned addr)
     emit(x, enc_movz(T2, (uint32_t)(MEMOP_SUPER_MAX - 1), 0));
     emit(x, enc_add_lsl(T2, addr, T2, 0));
     emit(x, enc_orr_reg(T2, T2, addr));
-    emit(x, enc_lsr_imm(T2, T2, APPINE_DIRECT_ARENA_BITS));
+    emit(x, enc_bic_reg(T2, T2, ARENA_MASK));
     uint32_t *fail = here(x);
     emit(x, enc_cbnz_x(T2));
     return fail;
@@ -1472,7 +1472,7 @@ static uint32_t *emit_memop_da_memset(struct xlate *x, struct appine_dbt *d)
 
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_orr_imm_run(T1, 0, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
+    emit(x, enc_add_lsl(T1, 0, ARENA_BASE, 0));
     emit(x, enc_add_lsl(T2, T1, 2, 0)); /* host_end */
 
     uint32_t *fault_start = here(x);
@@ -1510,8 +1510,8 @@ static uint32_t *emit_memop_da_memmove(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_orr_imm_run(3, 0, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
-    emit(x, enc_orr_imm_run(4, 1, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
+    emit(x, enc_add_lsl(3, 0, ARENA_BASE, 0));
+    emit(x, enc_add_lsl(4, 1, ARENA_BASE, 0));
 
     uint32_t *fault_start = here(x);
     /* Probe src read endpoints and dst no-op write endpoints before mutating any byte so
@@ -1555,8 +1555,8 @@ static uint32_t *emit_memop_da_memcmp(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_orr_imm_run(3, 0, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
-    emit(x, enc_orr_imm_run(4, 1, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
+    emit(x, enc_add_lsl(3, 0, ARENA_BASE, 0));
+    emit(x, enc_add_lsl(4, 1, ARENA_BASE, 0));
 
     uint32_t *fault_start = here(x);
     uint32_t *diff0, *diff1, *eq_tail;
@@ -1597,7 +1597,7 @@ static uint32_t *emit_memop_da_memchr(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_str_x(7, CTX, x0 + 56));
-    emit(x, enc_orr_imm_run(5, 0, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
+    emit(x, enc_add_lsl(5, 0, ARENA_BASE, 0));
     emit(x, enc_mov(T0, 5));
     emit(x, enc_movz(T1, 1, 1)); /* MEMOP_SUPER_MAX = 65536 */
     emit_clamp_to_x2(x, T1);
@@ -1713,7 +1713,7 @@ static uint32_t *emit_memop_da_strlen(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_str_x(5, CTX, x0 + 40));
-    emit(x, enc_orr_imm_run(3, 0, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
+    emit(x, enc_add_lsl(3, 0, ARENA_BASE, 0));
     emit(x, enc_and_clear_low(T0, 3, 3)); /* 8-byte aligned down (guaranteed same 4 KiB page) */
     emit_mov_const(x, 4, UINT64_C(0x0101010101010101));
 
@@ -1779,8 +1779,8 @@ static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt 
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_stp_x(7, 8, CTX, (int)x0 + 56));
-    emit(x, enc_orr_imm_run(3, 0, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
-    emit(x, enc_orr_imm_run(4, 1, d->direct_arena_imm_lsb, d->direct_arena_imm_ones));
+    emit(x, enc_add_lsl(3, 0, ARENA_BASE, 0));
+    emit(x, enc_add_lsl(4, 1, ARENA_BASE, 0));
     emit(x, enc_movz(8, 1, 1)); /* total_rem = MEMOP_SUPER_MAX (65536) */
     if (bounded)
         emit_clamp_to_x2(x, 8);
@@ -1867,10 +1867,12 @@ void dbt_emit_routines(struct appine_dbt *d)
     struct xlate *x = &routines;
     size_t x0 = offsetof(struct appine_cpu, x), v0 = offsetof(struct appine_cpu, v);
 
-    /* uint64_t enter(struct appine_cpu *cpu, uint32_t *code): save host callee-saved GPRs and
-     * reserve frame slots for host FPCR (+FRAME_FPCR_OFF) and d8–d15 (+FRAME_D8_OFF). Host FP/SIMD
-     * state is not touched until the first FP/SIMD block invokes d->load_fp, so integer-only runs
-     * skip saving and restoring 512 B of V0–V31, d8–d15, FPCR and FPSR. */
+    /* uint64_t enter(struct appine_cpu *cpu, uint32_t *code, uint64_t arena_base,
+     * uint64_t arena_mask): save host callee-saved GPRs and reserve frame slots for host FPCR
+     * (+FRAME_FPCR_OFF) and d8–d15 (+FRAME_D8_OFF). Direct Arena profiles bind ARENA_BASE and
+     * ARENA_MASK from x2/x3 before loading guest GPRs. Host FP/SIMD state is not touched until the
+     * first FP/SIMD block invokes d->load_fp, so integer-only runs skip saving and restoring 512 B
+     * of V0–V31, d8–d15, FPCR and FPSR. */
     d->enter = here(x);
     emit(x, enc_stp_x_pre(29, 30, 31, -FRAME_BYTES));
     emit(x, enc_stp_x(27, 28, 31, 16));
@@ -1880,6 +1882,10 @@ void dbt_emit_routines(struct appine_dbt *d)
     emit(x, enc_stp_x(19, 20, 31, 80));
     emit(x, enc_mov(CTX, 0));
     emit(x, enc_mov(T0, 1));
+    if (dbt_uses_arena(d)) {
+        emit(x, enc_mov(ARENA_BASE, 2));
+        emit(x, enc_mov(ARENA_MASK, 3));
+    }
     emit(x, enc_str_w(31, CTX, offsetof(struct appine_cpu, dbt_fp_loaded)));
     emit(x, enc_ldr_x(T1, CTX, offsetof(struct appine_cpu, nzcv)));
     emit(x, enc_msr_nzcv(T1));
@@ -1982,7 +1988,7 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->arena_ctx.nmemop_ranges = 0;
     d->arena_ctx.memop_min_word = UINT32_MAX;
     d->arena_ctx.memop_max_word = 0;
-    if (d->direct_arena_base) {
+    if (dbt_uses_arena(d)) {
         d->memop_memset = emit_memop_da_memset(x, d);
         d->memop_memmove = emit_memop_da_memmove(x, d);
         d->memop_memcmp = emit_memop_da_memcmp(x, d);
