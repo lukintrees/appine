@@ -2765,8 +2765,10 @@ impl Mm {
     }
 
     /// Cleanly demotes this address space off its Direct Arena back to soft-MMU (quiescing any
-    /// running threads before resetting the arena slot to `PROT_NONE`), and restores the standard
-    /// 47-bit `mmap_top` so future unhinted and canonical mappings can place above `32 GiB`.
+    /// running threads before resetting the arena slot to `PROT_NONE`). Keeps `mmap_top` anchored
+    /// below `32 GiB` so allocators with address-span metadata (e.g. Scudo's `PageMap`) never
+    /// suffer a `128 TiB` VA discontinuity; mappings that do not fit below `mmap_top` grow
+    /// contiguously upward from `32 GiB` via [`Mm::find_free`].
     pub(crate) fn demote_direct_arena(&mut self) {
         if self.direct_arena.is_some() {
             self.space_generation.fetch_add(1, Ordering::SeqCst);
@@ -2777,7 +2779,6 @@ impl Mm {
         }
         if self.direct_arena_eligible {
             self.direct_arena_eligible = false;
-            self.mmap_top = DEFAULT_MMAP_TOP;
         }
     }
 
@@ -3121,14 +3122,69 @@ impl Mm {
         }
     }
 
-    pub(crate) fn ensure_arena_mirrored(&self, addr: u64, need: u32) -> ArenaMirrorOutcome {
-        let Some(arena) = &self.direct_arena else {
+    pub(crate) fn ensure_arena_mirrored_for(
+        &mut self,
+        addr: u64,
+        need: u32,
+        current: Option<&Arc<TaskSync>>,
+    ) -> ArenaMirrorOutcome {
+        if self.direct_arena.is_none() {
             return ArenaMirrorOutcome::NotArena;
-        };
+        }
         let page = addr & !(PAGE_SIZE - 1);
         if page >= ARENA_SIZE {
             return ArenaMirrorOutcome::Unmirrorable;
         }
+        if self
+            .direct_arena
+            .as_ref()
+            .is_some_and(|a| a.is_mirrored_with_prot(page, PAGE_SIZE, need))
+            && self.mmu.translate(page, need).is_some()
+        {
+            return ArenaMirrorOutcome::Mirrored;
+        }
+        // A written `PrivateFile` VMA can lack `memfd` backing if it initially exceeded
+        // `WRITABLE_FILE_MEMFD_MAX` (e.g. musl mapping a PT_LOAD segment with a large `.bss`
+        // tail like `libscudo.so` before overwriting `.bss` with `MAP_ANONYMOUS`), came from
+        // `mremap`/`refresh_file_extent`, or was patched via `write_force`. Once its current
+        // slice fits `WRITABLE_FILE_MEMFD_MAX`, promote it to a pooled `memfd` on demand so
+        // Direct Arena mirrors it coherently instead of single-stepping every access in Tier 0.
+        let promote_private_file = {
+            let Some((&s, v)) = self.vmas.range(..=page).next_back() else {
+                return ArenaMirrorOutcome::Unmirrorable;
+            };
+            let end = s + v.contents_len().min(v.len);
+            let p = mmu_prot(v.prot);
+            if page >= end || p == 0 || p & need != need {
+                return ArenaMirrorOutcome::Unmirrorable;
+            }
+            if self.mmu.next_present(page, page + PAGE_SIZE) != page {
+                return ArenaMirrorOutcome::Unmirrorable;
+            }
+            if v.backing == Backing::PrivateFile
+                && !v.region.is_memfd()
+                && (v.written.get() || need & prot::WRITE != 0)
+                && !v.region.has_io_write_pins()
+                && self.vma_private_file_memfd_eligible(v)
+            {
+                Some((s, v.prot & prot::WRITE != 0))
+            } else {
+                None
+            }
+        };
+        if let Some((s, writable)) = promote_private_file {
+            if writable && self.shared_with_others() {
+                // Quiesce sibling threads before copying a writable `PrivateFile` into a fresh
+                // `memfd` so concurrent Tier 0 stores to the old host mapping are never lost.
+                self.quiesce_except(current);
+            }
+            if self.unshare(s).is_ok() && self.mmu.translate(page, need).is_none() {
+                let _ = self.try_fault_in(page, need);
+            }
+        }
+        let Some(arena) = &self.direct_arena else {
+            return ArenaMirrorOutcome::NotArena;
+        };
         if arena.is_mirrored_with_prot(page, PAGE_SIZE, need)
             && self.mmu.translate(page, need).is_some()
         {
@@ -3202,6 +3258,11 @@ impl Mm {
         } else {
             ArenaMirrorOutcome::Unmirrorable
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensure_arena_mirrored(&mut self, addr: u64, need: u32) -> ArenaMirrorOutcome {
+        self.ensure_arena_mirrored_for(addr, need, None)
     }
 
     /// Joins a consistently mapped group of the same program and returns its translations.
@@ -8932,14 +8993,11 @@ impl Mm {
         child.exe_open = self.exe_open.clone();
         child.dbt_regs = self.dbt_regs;
         child.memops = self.memops.clone();
-        // Forked children start on soft-MMU (`direct_arena_eligible == false`); if the parent
-        // was using the 32 GiB Direct Arena layout, restore the standard 47-bit mmap window so
-        // the child can map above 32 GiB and use canonical library slots `[96 TiB, 126 TiB)`.
-        child.mmap_top = if self.direct_arena_eligible {
-            DEFAULT_MMAP_TOP
-        } else {
-            self.mmap_top
-        };
+        // Forked children start on soft-MMU (`direct_arena_eligible == false`), but preserve the
+        // parent's `mmap_top` so allocators with address-span metadata (e.g. Scudo's `PageMap`)
+        // inherited from a 32 GiB Direct Arena layout do not jump to `128 TiB` on the next `mmap`.
+        // Mappings that do not fit below `mmap_top` grow contiguously upward from `32 GiB`.
+        child.mmap_top = self.mmap_top;
         child.fills = self.fills;
         child.start_stack = self.start_stack;
         child.stack_low = self.stack_low;
@@ -10192,7 +10250,12 @@ impl Mm {
     /// Whether an mmap hint can be used as it is: free below the top of the mmap area and clear of
     /// the guard gap below any grows-down mapping above it.
     fn hint_fits(&self, hint: u64, len: u64) -> bool {
-        self.range_fits(hint, len, self.mmap_top)
+        let limit = if self.direct_arena_eligible {
+            self.mmap_top
+        } else {
+            self.mmap_top.max(DEFAULT_MMAP_TOP)
+        };
+        self.range_fits(hint, len, limit)
     }
 
     /// Finds a deterministic 2 MiB-aligned slot for a shared library or dynamic linker inside
@@ -10201,7 +10264,7 @@ impl Mm {
     /// library lands at the same VA across different programs, `dlopen` orders, and `RLIMIT_STACK`
     /// settings (falling back to [`Mm::find_free`] when `mmap_top` or occupancy blocks the window).
     pub(crate) fn find_canonical_free(&self, key: u64, len: u64) -> Option<u64> {
-        let (win_start, win_end) = if self.direct_arena_eligible {
+        let (win_start, win_end) = if self.direct_arena_eligible || self.mmap_top <= ARENA_SIZE {
             (CANONICAL_LIB_START_DIRECT, CANONICAL_LIB_END_DIRECT)
         } else {
             (CANONICAL_LIB_START, CANONICAL_LIB_END)
@@ -10258,18 +10321,52 @@ impl Mm {
         if let Some(addr) = search_below(self.mmap_top, floor, PAGE_SIZE) {
             return Some(addr);
         }
-        // If a Direct-Arena-eligible process requests a giant mapping (e.g. V8/Chromium >32 GiB)
-        // that does not fit below 32 GiB, fall back into [32 GiB, STACK_TOP - MIN_GAP) so
-        // install_vma cleanly demotes it to soft-MMU without spurious ENOMEM.
-        if self.direct_arena_eligible {
-            let ext_top = DEFAULT_MMAP_TOP;
+        // If a 32 GiB-layout process (eligible, demoted, or forked from Direct Arena) requests a
+        // mapping that does not fit below `mmap_top`, grow contiguously bottom-up from `ARENA_SIZE`
+        // (`32 GiB`) up to `DEFAULT_MMAP_TOP` rather than jumping top-down from `128 TiB`, avoiding
+        // both spurious ENOMEM and a 128 TiB VA discontinuity for span-indexed allocators (Scudo).
+        if self.mmap_top < DEFAULT_MMAP_TOP {
+            let search_above = |min_floor: u64, limit_top: u64, align: u64| -> Option<u64> {
+                let mut effective_top = limit_top;
+                if let Some((&s, v)) = self.vmas.range(limit_top..).next()
+                    && v.growsdown
+                {
+                    effective_top = effective_top.min(s.saturating_sub(STACK_GUARD_GAP));
+                }
+                let mut cur = min_floor.checked_next_multiple_of(align)?;
+                if let Some((&s, v)) = self.vmas.range(..min_floor).next_back() {
+                    cur = cur
+                        .max(s.saturating_add(v.len))
+                        .checked_next_multiple_of(align)?;
+                }
+                for (&s, v) in self.vmas.range(min_floor..limit_top) {
+                    let end = cur.checked_add(len)?;
+                    if end > effective_top {
+                        return None;
+                    }
+                    let limit = if v.growsdown {
+                        s.saturating_sub(STACK_GUARD_GAP)
+                    } else {
+                        s
+                    };
+                    if end <= limit {
+                        return Some(cur);
+                    }
+                    cur = cur
+                        .max(s.saturating_add(v.len))
+                        .checked_next_multiple_of(align)?;
+                }
+                let end = cur.checked_add(len)?;
+                (end <= effective_top).then_some(cur)
+            };
             let ext_floor = ARENA_SIZE;
+            let ext_top = DEFAULT_MMAP_TOP;
             if len >= LEAF_SPAN
-                && let Some(addr) = search_below(ext_top, ext_floor, LEAF_SPAN)
+                && let Some(addr) = search_above(ext_floor, ext_top, LEAF_SPAN)
             {
                 return Some(addr);
             }
-            return search_below(ext_top, ext_floor, PAGE_SIZE);
+            return search_above(ext_floor, ext_top, PAGE_SIZE);
         }
         None
     }

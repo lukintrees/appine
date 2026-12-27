@@ -1170,11 +1170,17 @@ fn handle(cx: &mut Cx<'_>, cpu: &mut Cpu, exit: Exit, arena_step_once: &mut bool
                 Access::Write => prot::WRITE,
             };
             let resume_arena = |cx: &mut Cx<'_>, cpu: &mut Cpu, step_once: &mut bool| {
-                if access != Access::Exec
-                    && cx.mm().ensure_arena_mirrored(addr, need)
-                        == crate::direct_arena::ArenaMirrorOutcome::Unmirrorable
-                {
-                    *step_once = true;
+                if access != Access::Exec {
+                    let out =
+                        cx.mm_mut()
+                            .ensure_arena_mirrored_for(addr, need, Some(&cx.task.sync));
+                    if cx.mm().needs_sync() {
+                        cx.mm_mut().sync_except(Some(&cx.task.sync));
+                        cpu.tlb_flush();
+                    }
+                    if out == crate::direct_arena::ArenaMirrorOutcome::Unmirrorable {
+                        *step_once = true;
+                    }
                 }
                 signal::deliver(cx, cpu, false)
             };

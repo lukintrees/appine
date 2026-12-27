@@ -308,7 +308,10 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
 
     if (sig == SIGSEGV && fault_host_addr >= a->arena_base &&
         fault_host_addr < a->arena_base + a->arena_size) {
-        cpu->excl_size = 0;
+        /* Do not clear cpu->excl_size here: an in-arena SIGSEGV on an unmirrorable VMA
+         * (gpu::Mapping, tmpfs, [vvar], Fill, borrowed CoW) is a non-architectural replay
+         * into Tier 0 (arena_step_once), so STXR/STLXR must observe the active reservation.
+         * appine_dbt_run() clears excl_size iff soft-MMU translation confirms a real fault. */
         cpu->fault_addr = fault_host_addr - a->arena_base;
         cpu->fault_access =
             (e->flags & ARENA_FAULT_WRITE) ? APPINE_ACCESS_WRITE : APPINE_ACCESS_READ;

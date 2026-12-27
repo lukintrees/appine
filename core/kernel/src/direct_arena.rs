@@ -1735,14 +1735,112 @@ mod tests {
                 !mm.arena_is_mirrored_for_test(addr, PAGE_SIZE),
                 "write_force on non-memfd RO PrivateFile must unmirror stale MAP_PRIVATE view"
             );
+            // Subsequent Direct Arena fault promotes the eligible written PrivateFile to a
+            // coherent pooled memfd rather than re-mirroring stale raw-fd bytes.
             assert_eq!(
                 mm.ensure_arena_mirrored(addr, prot::READ),
-                ArenaMirrorOutcome::Unmirrorable,
-                "written non-memfd PrivateFile must not be re-mirrored from raw fd"
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(mm.vma_is_memfd_for_test(addr));
+            assert!(mm.arena_is_mirrored_for_test(addr, PAGE_SIZE));
+            let mirrored_after =
+                unsafe { std::slice::from_raw_parts((base + addr) as *const u8, 4).to_vec() };
+            assert_eq!(
+                mirrored_after,
+                vec![0x55, 0x66, 0x77, 0x88],
+                "promoted memfd mirror must expose the patched bytes, not stale file contents"
             );
             let mut got = [0u8; 4];
             mm.read(UserSlice::new(addr, 4), &mut got).unwrap();
             assert_eq!(got, [0x55, 0x66, 0x77, 0x88]);
+        }
+        owners.remove(mm_rc.borrow().id);
+    }
+
+    #[test]
+    fn oversized_private_file_shrunk_promotes_to_memfd_on_demand() {
+        use std::io::Write;
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !host_page_eligible() {
+            return;
+        }
+        // Mimics musl loading libscudo.so: a writable PT_LOAD segment with a huge `.bss` tail
+        // (`len > WRITABLE_FILE_MEMFD_MAX`, `file_len = 2 * PAGE_SIZE`), immediately followed by
+        // `MAP_ANONYMOUS | MAP_FIXED` overwriting `.bss` and `mprotect(PROT_READ)` for GNU_RELRO.
+        let mut file = appine_hal::memfd(c"direct-arena-scudo-like").unwrap();
+        let mut content = vec![0x22u8; PAGE_SIZE as usize];
+        content.extend(vec![0x33u8; PAGE_SIZE as usize]);
+        file.write_all(&content).unwrap();
+        let raw = file.as_raw_fd();
+
+        let mut owners = ArenaOwners::default();
+        let (mm_rc, base) = new_arena_mm(&mut owners);
+        {
+            let mut mm = mm_rc.borrow_mut();
+            let oversized_len = WRITABLE_FILE_MEMFD_MAX + 2 * PAGE_SIZE;
+            let addr = mm
+                .mmap(
+                    0,
+                    oversized_len,
+                    prot::READ | prot::WRITE,
+                    flags::MAP_PRIVATE,
+                    Some((raw, 0, true)),
+                )
+                .unwrap();
+            assert!(
+                !mm.vma_is_memfd_for_test(addr),
+                "oversized PrivateFile mapping should skip eager memfd allocation"
+            );
+
+            // Carve away the past-EOF `.bss` tail with MAP_ANONYMOUS | MAP_FIXED, leaving 8 KiB.
+            let bss_start = addr + 2 * PAGE_SIZE;
+            let bss_len = oversized_len - 2 * PAGE_SIZE;
+            let bss = mm
+                .mmap(
+                    bss_start,
+                    bss_len,
+                    prot::READ | prot::WRITE,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(bss, bss_start);
+
+            // Simulate dynamic linker relocations to the GOT page (page 0) and globals (page 1),
+            // then GNU_RELRO mprotect(PROT_READ) on page 0.
+            mm.write(UserSlice::new(addr, 4), &[0xde, 0xad, 0xbe, 0xef])
+                .unwrap();
+            mm.write(
+                UserSlice::new(addr + PAGE_SIZE, 4),
+                &[0xca, 0xfe, 0xba, 0xbe],
+            )
+            .unwrap();
+            mm.mprotect(addr, PAGE_SIZE, prot::READ).unwrap();
+
+            assert!(!mm.vma_is_memfd_for_test(addr));
+            assert!(!mm.vma_is_memfd_for_test(addr + PAGE_SIZE));
+
+            // First Direct Arena fault on each shrunk slice promotes it to a coherent pooled memfd.
+            assert_eq!(
+                mm.ensure_arena_mirrored(addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(mm.vma_is_memfd_for_test(addr));
+            assert!(mm.arena_is_mirrored_for_test(addr, PAGE_SIZE));
+            let relro =
+                unsafe { std::slice::from_raw_parts((base + addr) as *const u8, 4).to_vec() };
+            assert_eq!(relro, vec![0xde, 0xad, 0xbe, 0xef]);
+
+            assert_eq!(
+                mm.ensure_arena_mirrored(addr + PAGE_SIZE, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(mm.vma_is_memfd_for_test(addr + PAGE_SIZE));
+            assert!(mm.arena_is_mirrored_for_test(addr + PAGE_SIZE, PAGE_SIZE));
+            let data = unsafe {
+                std::slice::from_raw_parts((base + addr + PAGE_SIZE) as *const u8, 4).to_vec()
+            };
+            assert_eq!(data, vec![0xca, 0xfe, 0xba, 0xbe]);
         }
         owners.remove(mm_rc.borrow().id);
     }
@@ -1797,7 +1895,7 @@ mod tests {
     }
 
     #[test]
-    fn demote_and_fork_restore_mmap_top_above_32g() {
+    fn demote_and_fork_keep_compact_mmap_top_and_grow_bottom_up_above_32g() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !host_page_eligible() {
             return;
@@ -1809,36 +1907,60 @@ mod tests {
             assert!(parent.mmap_top_for_test() <= ARENA_SIZE);
         }
 
-        // 1. Forked child starts on soft-MMU and must have 47-bit mmap_top + canonical slots.
+        // 1. Forked child keeps compact <32 GiB mmap_top & canonical slots (avoiding a 128 TiB
+        //    gap for allocators like Scudo), while giant mappings grow bottom-up from 32 GiB.
         let child_rc = parent_rc.borrow_mut().fork().expect("fork");
         {
             let child = child_rc.borrow();
             assert!(
-                child.mmap_top_for_test() > ARENA_SIZE,
-                "forked child mmap_top must be restored above 32 GiB"
+                child.mmap_top_for_test() <= ARENA_SIZE,
+                "forked child must preserve compact <32 GiB mmap_top"
             );
             let canon = child
                 .find_canonical_free(0x1234_5678, 2 << 20)
-                .expect("canonical library slot in 47-bit window");
-            assert!(canon > ARENA_SIZE);
-            let free = child.find_free(4 * PAGE_SIZE).expect("free above 32 GiB");
-            assert!(free > ARENA_SIZE);
+                .expect("canonical library slot in compact <32 GiB window");
+            assert!((CANONICAL_LIB_START_DIRECT..CANONICAL_LIB_END_DIRECT).contains(&canon));
+            let small = child
+                .find_free(4 * PAGE_SIZE)
+                .expect("small free below 32 GiB");
+            assert!(small < ARENA_SIZE);
+            let giant = child
+                .find_free(40 << 30)
+                .expect("giant >32 GiB allocation grows bottom-up from ARENA_SIZE");
+            assert_eq!(giant, ARENA_SIZE);
         }
 
-        // 2. Demoting parent restores its 47-bit mmap_top + canonical slots too.
+        // 2. Demoting parent preserves compact <32 GiB mmap_top too, and grows >32 GiB bottom-up.
         {
             let mut parent = parent_rc.borrow_mut();
             parent.demote_direct_arena();
             assert!(
-                parent.mmap_top_for_test() > ARENA_SIZE,
-                "demoted parent mmap_top must be restored above 32 GiB"
+                parent.mmap_top_for_test() <= ARENA_SIZE,
+                "demoted parent must preserve compact <32 GiB mmap_top"
             );
             let canon = parent
                 .find_canonical_free(0x1234_5678, 2 << 20)
                 .expect("canonical library slot after demotion");
-            assert!(canon > ARENA_SIZE);
-            let free = parent.find_free(4 * PAGE_SIZE).expect("free above 32 GiB");
-            assert!(free > ARENA_SIZE);
+            assert!((CANONICAL_LIB_START_DIRECT..CANONICAL_LIB_END_DIRECT).contains(&canon));
+            let small = parent
+                .find_free(4 * PAGE_SIZE)
+                .expect("small free below 32 GiB after demotion");
+            assert!(small < ARENA_SIZE);
+            let giant = parent
+                .find_free(40 << 30)
+                .expect("giant >32 GiB allocation grows bottom-up from ARENA_SIZE");
+            assert_eq!(giant, ARENA_SIZE);
+            // Explicit non-fixed hint above 32 GiB still works after demotion.
+            let hint_addr = parent
+                .mmap(
+                    64 << 30,
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                    None,
+                )
+                .expect("explicit hint above 32 GiB after demotion");
+            assert_eq!(hint_addr, 64 << 30);
         }
     }
 

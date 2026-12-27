@@ -4281,6 +4281,16 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
                 continue;
             break;
         }
+        if (UNLIKELY(r == APPINE_EXIT_FAULT && arena_status == APPINE_ARENA_RECOVER_FAULT)) {
+            /* Clear the exclusive monitor only when soft-MMU confirms an architectural fault
+             * (unmapped or lacking permission). If the page is already validly mapped in c->mmu
+             * (unmirrorable VMA or lazy mirror), preserve excl_size so an arena_step_once
+             * STXR/STLXR replay can complete instead of livelocking. */
+            uint32_t need =
+                c->fault_access == APPINE_ACCESS_WRITE ? APPINE_PROT_WRITE : APPINE_PROT_READ;
+            if (!appine_mmu_translate(c->mmu, c->fault_addr, need))
+                clear_exclusive(c);
+        }
         break;
     }
     /* Keep cpu.c's thread-local host_dit cache synchronized after inline MSR DIT in Tier 1. */

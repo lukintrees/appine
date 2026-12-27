@@ -14078,13 +14078,14 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
     let arena = DirectArenaReservation::reserve();
     let arena_base = arena.base;
 
-    const NUM_PAGES: usize = 7;
+    const NUM_PAGES: usize = 8;
     let memfd = SharedMemfd::new(c"direct-arena-edge", NUM_PAGES);
 
     const LDP_A: u64 = 0x10_0000; // page 0 mapped RW; page 1 unmapped initially then mapped
     const LDP_B: u64 = 0x12_0000; // page 2 unmapped; page 3 mapped RW
     const RO_GVA: u64 = 0x14_0000; // page 4 mapped PROT_READ
     const EXCL_GVA: u64 = 0x16_0000; // page 6 mapped RW (atomics + stack)
+    const UNMIRRORED_EXCL_GVA: u64 = 0x18_0000; // page 7 mapped RW in soft-MMU only (PROT_NONE in arena)
     const HIGH_GVA: u64 = 32u64 << 30; // page 5 mapped ONLY in soft-MMU (upper guard band)
     const UNMAPPED_GVA: u64 = 0x20_0000;
 
@@ -14171,6 +14172,14 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
                 .map(
                     EXCL_GVA,
                     memfd.page_non_null(6),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    UNMIRRORED_EXCL_GVA,
+                    memfd.page_non_null(7),
                     PAGE_SIZE,
                     prot::READ | prot::WRITE,
                 )
@@ -14519,6 +14528,73 @@ fn direct_arena_guard_band_ldp_writeback_exclusives_and_prot_read() {
             unsafe { memfd.page_ptr(6).cast::<u64>().read_volatile() },
             0x5555_6666_7777_8888,
             "{regs:?} failed STXR must not overwrite memory"
+        );
+
+        // 5b. LDAXR/STLXR loop on an unmirrorable VMA (mapped RW in soft-MMU, PROT_NONE in
+        //     Direct Arena): arena SIGSEGV must preserve excl_size so Tier 0 single-step replay
+        //     completes STLXR on the first attempt instead of livelocking forever.
+        unsafe {
+            memfd
+                .page_ptr(7)
+                .cast::<u64>()
+                .write_volatile(0x1234_5678_9abc_def0);
+        }
+        let unmirrored_excl_pc = CODE + 0x480;
+        g.code(
+            unmirrored_excl_pc,
+            &[
+                0xc85f_fc02, // ldaxr x2, [x0]
+                0x9100_0445, // add x5, x2, #1
+                0xc804_fc05, // stlxr w4, x5, [x0]
+                0x35ff_ffa4, // cbnz w4, -12 (retry loop)
+                SVC,
+            ],
+        );
+        {
+            let s = g.cpu.state_mut();
+            s.pc = unmirrored_excl_pc;
+            s.sp = EXCL_GVA + PAGE_SIZE;
+            s.x[0] = UNMIRRORED_EXCL_GVA;
+            s.x[4] = 99;
+            s.x[5] = 0;
+        }
+        let mut replay_steps = 0u32;
+        loop {
+            match dbt.run(&mut g.cpu) {
+                Exit::Svc { .. } => break,
+                Exit::Fault {
+                    addr,
+                    access,
+                    kind: FaultKind::Page,
+                } => {
+                    let need = match access {
+                        Access::Write => prot::WRITE,
+                        Access::Read => prot::READ,
+                        Access::Exec => prot::EXEC,
+                    };
+                    assert!(
+                        g.cpu.translate(addr, need).is_some(),
+                        "{regs:?} unexpected architectural fault at {addr:#x} ({access:?})"
+                    );
+                    replay_steps += 1;
+                    assert!(
+                        replay_steps <= 4,
+                        "{regs:?} LDAXR/STLXR on unmirrored VMA livelocked after {replay_steps} steps"
+                    );
+                    assert_eq!(g.cpu.step(), None);
+                }
+                other => panic!("{regs:?} unexpected exit: {other:?}"),
+            }
+        }
+        assert_eq!(
+            replay_steps, 2,
+            "{regs:?} unmirrored LDAXR+STLXR must succeed on first attempt (2 Tier 0 steps)"
+        );
+        assert_eq!(g.cpu.state().x[2], 0x1234_5678_9abc_def0);
+        assert_eq!(g.cpu.state().x[4], 0);
+        assert_eq!(
+            unsafe { memfd.page_ptr(7).cast::<u64>().read_volatile() },
+            0x1234_5678_9abc_def1
         );
 
         // 6. PROT_READ write fault (SEGV_ACCERR): read succeeds, store faults with Access::Write.
