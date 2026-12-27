@@ -15066,6 +15066,150 @@ fn direct_arena_fast_loop_and_fault_recovery() {
                 kind: FaultKind::Page,
             }
         );
+
+        // 7. Pointer-bounded 64-bit CMP loops (`for (p = s; p != e; p++)` / downward `p > e`)
+        //    keep CMP live and shift the invariant non-stolen bound_reg alongside the shifted
+        //    pointer root: verifies fast_loop matching (CRC32 shape), mid-loop SIGSEGV unshifting
+        //    of both cnt_reg and bound_reg + exact live NZCV, and FL_CMP_DEC downward bounds.
+        let crc_prog = CODE + 0x180;
+        g.code(
+            crc_prog,
+            &[
+                0x3840_1440, // ldrb w0, [x2], #1
+                0x4a01_0000, // eor w0, w0, w1
+                0x9240_1c00, // and x0, x0, #0xff
+                0xb860_7940, // ldr w0, [x10, x0, lsl #2]
+                0x4a41_2001, // eor w1, w0, w1, lsr #8
+                0xeb02_007f, // cmp x3, x2
+                0x54ff_ff41, // b.ne -24 (crc_prog)
+                SVC,
+            ],
+        );
+        // Populate 256-entry CRC32 table at DATA_GVA and test payload at DATA_GVA + PAGE_SIZE..+2*PAGE_SIZE+64.
+        let mut table = [0u32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xedb8_8320u32 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    c.to_le_bytes().as_ptr(),
+                    memfd.page_ptr(0).add(i * 4),
+                    4,
+                );
+            }
+        }
+        let payload_start = DATA_GVA + PAGE_SIZE;
+        let payload_len: usize = PAGE_SIZE as usize + 64;
+        let mut expected_crc = !0u32;
+        for i in 0..payload_len {
+            let b = ((i * 37 + 13) & 0xff) as u8;
+            unsafe {
+                *memfd.page_ptr(1).add(i) = b;
+            }
+            expected_crc = table[((expected_crc ^ b as u32) & 0xff) as usize] ^ (expected_crc >> 8);
+        }
+        // Reset pages 2..3 back to PROT_NONE so iteration PAGE_SIZE faults mid-loop!
+        memfd.mirror_pages(&arena, DATA_GVA, 0, 2, libc::PROT_READ | libc::PROT_WRITE);
+        arena.reset_prot_none(DATA_GVA + 2 * PAGE_SIZE, 2 * PAGE_SIZE as usize);
+        let before_crc_fl = dbt.stats().fast_loops;
+        {
+            let s = g.cpu.state_mut();
+            s.pc = crc_prog;
+            s.x[1] = !0u32 as u64;
+            s.x[2] = payload_start;
+            s.x[3] = payload_start + payload_len as u64;
+            s.x[10] = DATA_GVA;
+            s.nzcv = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: DATA_GVA + 2 * PAGE_SIZE,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert!(
+            dbt.stats().fast_loops > before_crc_fl,
+            "{regs:?} Direct Arena must match pointer-bounded FL_CMP_INC CRC32 loop as fast_loop"
+        );
+        {
+            let s = g.cpu.state();
+            assert_eq!(s.pc, crc_prog);
+            assert_eq!(s.x[2], DATA_GVA + 2 * PAGE_SIZE, "{regs:?} x2 unshifted");
+            assert_eq!(
+                s.x[3],
+                payload_start + payload_len as u64,
+                "{regs:?} bound_reg x3 must be unshifted on mid-loop SIGSEGV"
+            );
+            assert_eq!(s.x[10], DATA_GVA, "{regs:?} LUT x10 unshifted");
+            assert_eq!(
+                s.nzcv, 0x2000_0000,
+                "{regs:?} live CMP x3, x2 must leave exact NZCV (C=1, Z=0, N=0, V=0) on mid-loop SIGSEGV"
+            );
+        }
+        // Mirror page 2 and resume to completion.
+        memfd.mirror_pages(
+            &arena,
+            DATA_GVA + 2 * PAGE_SIZE,
+            2,
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            g.cpu.state().x[1] as u32,
+            expected_crc,
+            "{regs:?} CRC32 result"
+        );
+        assert_eq!(g.cpu.state().x[2], payload_start + payload_len as u64);
+        assert_eq!(g.cpu.state().x[3], payload_start + payload_len as u64);
+        assert_eq!(
+            g.cpu.state().nzcv,
+            0x6000_0000,
+            "{regs:?} final CMP x3==x2 NZCV"
+        );
+
+        // 7b. FL_CMP_DEC downward pointer-bounded loop.
+        let dec_prog = CODE + 0x1c0;
+        g.code(
+            dec_prog,
+            &[
+                0x385f_fc40, // ldrb w0, [x2, #-1]!
+                0x8b00_0021, // add x1, x1, x0
+                0xeb03_005f, // cmp x2, x3
+                0x54ff_ffa8, // b.hi -12 (dec_prog)
+                SVC,
+            ],
+        );
+        let before_dec_fl = dbt.stats().fast_loops;
+        let dec_lo = payload_start + 16;
+        let dec_hi = payload_start + 144;
+        let expected_sum: u64 = (16..144).map(|i| ((i * 37 + 13) & 0xff) as u64).sum();
+        {
+            let s = g.cpu.state_mut();
+            s.pc = dec_prog;
+            s.x[1] = 0;
+            s.x[2] = dec_hi;
+            s.x[3] = dec_lo;
+            s.nzcv = 0;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert!(
+            dbt.stats().fast_loops > before_dec_fl,
+            "{regs:?} Direct Arena must match FL_CMP_DEC pointer-bounded loop as fast_loop"
+        );
+        assert_eq!(g.cpu.state().x[1], expected_sum, "{regs:?} FL_CMP_DEC sum");
+        assert_eq!(g.cpu.state().x[2], dec_lo);
+        assert_eq!(g.cpu.state().x[3], dec_lo);
+        assert_eq!(g.cpu.state().nzcv, 0x6000_0000);
     }
 }
 

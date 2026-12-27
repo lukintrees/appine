@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-21 (full refresh: 16 claims independently verified — 13 confirmed, 2 partial patched, 1 refuted patched)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: full.yml difftest matrix expanded to tier [1, 2] x 10 shards covering Tier 2 Direct Arena)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: added Tier 2 column and `--skip-tier2` to `appine-bench`, plus `--tier2` and engine macro/guard.c fixes in `tests/bench/proot/run.py`)
 
 ## Responsibilities
 
@@ -25,8 +25,8 @@ Outside the module: host CLI (`appine-run`), cargo integration tests, and guest 
 
 ## Public entry points
 
-- `appine-bench [--runs N] [--quick] [--skip-tier0] [--only NAME] [--stats]` and library `appine_bench::{Program, PROGRAMS, CFLAGS, build, programs_dir, host_cpu}` (`tests/bench/`).
-- `scripts/bench-proot [--rebuild] [--quick] [--setup-only] [--only GROUP]... [--output PATH]` (env: `PROOT_BENCH_BASE`, `BENCH_STAMP`) and `tests/bench/proot/run.py` (same CLI flags).
+- `appine-bench [--runs N] [--quick] [--skip-tier0] [--skip-tier2] [--only NAME] [--stats]` and library `appine_bench::{Program, PROGRAMS, CFLAGS, build, programs_dir, host_cpu}` (`tests/bench/`).
+- `scripts/bench-proot [--rebuild] [--quick] [--setup-only] [--tier2] [--only GROUP]... [--output PATH]` (env: `PROOT_BENCH_BASE`, `BENCH_STAMP`) and `tests/bench/proot/run.py` (same CLI flags).
 - `scripts/dev [command...]` (forwards `APPINE_DBT_REGS` when set and Docker daemon proxy variables).
 - `scripts/build-ltp`; `scripts/ltp [-a] [-j jobs] [-t tier] [regex]` (env: `APPINE_RUN`, `LTP_STORE`; internal worker `scripts/ltp --one <tier> <name> <command...>`).
 - `scripts/build-wlcs`; `scripts/wlcs [--all | --list | --filter <expr> | <expr> | -h | --help]` (plus exported `wlcs_server_integration` symbol).
@@ -40,10 +40,10 @@ Outside the module: host CLI (`appine-run`), cargo integration tests, and guest 
 ### Benchmarks
 
 - `appine-bench` (Linux `aarch64` only) locates `appine-run` next to its own executable (exiting `2` if missing), builds selected `PROGRAMS` with `${CC:-cc}`, `CFLAGS`, and freestanding `rt.c` (`_start` -> `rt_start` -> `main` -> `rt_exit`, raw aarch64 `svc #0` syscalls `64` `write` and `94` `exit_group`) into `<exe_dir>/bench-programs`, and prints `host: <host_cpu()>`.
-- Each selected benchmark runs `runs` times (default `5`, taking minimum elapsed time) on native and Tier 1 plus once on Tier 0 (unless `--skip-tier0`), scales rounds via `(rounds / 20).max(1)` under `--quick`, fails on any stdout drift across runs or tiers, optionally runs an unmeasured `--tier 1 --stats` pass (`--stats`), and prints per-program times, ratios, and geometric means across the programs run.
+- Each selected benchmark runs `runs` times (default `5`, taking minimum elapsed time) on native, Tier 1, and (on 4 KiB-page hosts unless `--skip-tier2`) Tier 2, plus once on Tier 0 (unless `--skip-tier0`), scales rounds via `(rounds / 20).max(1)` under `--quick`, fails on any stdout drift across runs or tiers, optionally runs unmeasured `--tier 1 --stats` (and `--tier 2 --stats`) passes (`--stats`), and prints per-program times, ratios, and geometric means across the programs run.
 - `scripts/bench-proot` builds `appine-proot-bench` (`tests/bench/proot/Dockerfile`: Alpine 3.24 `proot.static` 5.4.0 copied into `debian:trixie-slim`, forwarding daemon proxy vars to `docker build` only), exports `PROOT_BENCH_BASE` (`appine-difftest:latest`) to `target/proot-bench/rootfs-base.tar` when `--rebuild` or missing `BENCH_STAMP`, and launches `run.py` in `--privileged --ulimit nice=40:40` ARM64 Docker with `appine-proot-bench:/bench`.
 - `run.py` requires prebuilt `target/linux-arm64/release/appine-run`; on setup or `--rebuild` it wipes `/bench`, compiles `PROGRAMS` with `proot_data_pad.c` (`int _proot_data_pad = 1;`) + `-Wl,-z,max-page-size=4096` and static musl `fsbench`/`sysbench`/`timed`, stages `core/engine/src/c/*` + `engine.h` + a git repo (`core`, `hosts`, `tests`, `docs`, `.agents`) + language inputs + deterministic 16 MiB `blob16m.bin`, unpacks `rootfs-base.tar` into `/bench/rootfs`, precompiles `Hello.java` in `chroot`, packs `rootfs-full.tar.gz` to import into `/bench/appine`, removes both temporary tarballs, smoke-tests all four engines, and writes `BENCH_STAMP` (`/bench/.ready-v2`).
-- Unless `--setup-only`, `run.py` executes selected `ALL_GROUPS` across `native` (`chroot`), `appine` (Tier 1), `proot` (`-0`), and `proot-l` (`-0 -l`): `cold_start` alternates fresh host runs with SHA-256 stdout verification; `compute`, `filesystem` 3b, `syscalls_spawn` 2b, and `developer` run warm via `/benchdata/bin/timed` with FNV-1a stdout verification; `syscalls_spawn` 2a adds `proot-noseccomp` (`PROOT_NO_SECCOMP=1`) on `sysbench`; `filesystem` 3a alternates `fsbench` rounds; `resources` captures `/usr/bin/time -v`; per-engine errors (`{"error": ...}`) are recorded without aborting or entering `compute_summary()` geometric means, JSON is written to `target/proot-bench/results.json`, and `/bench/rootfs/{dev,sys,proc}` are unmounted in `finally`.
+- Unless `--setup-only`, `run.py` executes selected `ALL_GROUPS` across `native` (`chroot`), `appine` (Tier 1), optional `appine-t2` (Tier 2 via `--tier2`), `proot` (`-0`), and `proot-l` (`-0 -l`): `cold_start` alternates fresh host runs with SHA-256 stdout verification; `compute`, `filesystem` 3b, `syscalls_spawn` 2b, and `developer` (`gcc_compile_cmd` passing `-DAPPINE_DBT_BUILD_FP_{LO,HI}=0ULL` and excluding `guard.c`) run warm via `/benchdata/bin/timed` with FNV-1a stdout verification; `syscalls_spawn` 2a adds `proot-noseccomp` (`PROOT_NO_SECCOMP=1`) on `sysbench`; `filesystem` 3a alternates `fsbench` rounds; `resources` captures `/usr/bin/time -v`; per-engine errors (`{"error": ...}`) are recorded without aborting or entering `compute_summary()` geometric means, JSON is written to `target/proot-bench/results.json`, and `/bench/rootfs/{dev,sys,proc}` are unmounted in `finally`.
 
 ### LTP
 

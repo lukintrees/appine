@@ -218,6 +218,7 @@ struct fast_loop {
     uint32_t da_shifted_mask[FAST_LOOP_MAX_INSNS]; /* Direct Arena: shifted regs before insn i */
     uint32_t da_mem_bits[(FAST_LOOP_MAX_INSNS + 31) / 32]; /* Direct Arena: faulting memop insns */
     uint32_t da_borrow_mask; /* Direct Arena: borrowed host regs 0..30 */
+    uint8_t da_shifted_bound; /* Direct Arena: non-stolen CMP bound_reg shifted by ARENA_BASE, or 31 */
     uint8_t da_fixup_idx[FAST_LOOP_MAX_INSNS]; /* Direct Arena: local x->fast_fixups[] index */
     struct fast_ptr ptrs[FAST_LOOP_MAX_PTRS];
     struct fast_stream streams[FAST_LOOP_MAX_STREAMS];
@@ -801,7 +802,7 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
     unsigned ncmps = 0;
     struct fl_cand_se cands[FAST_LOOP_MAX_SIDE_EXITS + 1];
     unsigned ncands = 0, skip_end = 0;
-    *fl = (struct fast_loop){.split_stream = -1};
+    *fl = (struct fast_loop){.split_stream = -1, .da_shifted_bound = 31};
     uint32_t used_as_ptr = 0;
     unsigned flag_writers = 0, last_flag_idx = 0;
     bool nzcv_written = false, nzcv_read_after_last_write = false;
@@ -1647,9 +1648,60 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
 
     /* In Direct Arena mode, never omit CMP: a mid-loop demand-page/CoW/guest SIGSEGV can resume
      * after ctrl_idx and before the closing B.cond (or expose ucontext pstate), which requires
-     * live NZCV at every instruction. */
+     * live NZCV at every instruction. For pointer-bounded 64-bit CMP loops (`for (p = s; p != e;
+     * p++)`), we instead keep CMP live and shift the invariant non-stolen bound_reg alongside the
+     * shifted pointer root: both operands lie in [ARENA_BASE, ARENA_BASE + arena_size + step) <
+     * 2^48, so CMP produces bit-identical N/Z/C/V flags while guard.c unshifts both on fault. */
     if (is_da)
         fl->omit_ctrl = false;
+
+    bool da_shift_bound = false;
+    if (is_da && !fl->omit_ctrl && (fl->kind == FL_CMP_INC || fl->kind == FL_CMP_DEC) &&
+        fl->is_64 && !fl->bound_is_imm && fl->bound_reg < 31 && fl->cnt_reg < 31 &&
+        (used_as_ptr & (1u << fl->cnt_reg)) && !(used_as_ptr & (1u << fl->bound_reg)) &&
+        !(st.written & (1u << fl->bound_reg)) &&
+        !(x->d->r->stolen_mask & (1u << fl->bound_reg))) {
+        unsigned breg = fl->bound_reg;
+        bool used_elsewhere = false;
+        for (unsigned i = 0; i < back_idx && !used_elsewhere; i++) {
+            if (i == fl->ctrl_idx || (fl->header_tested && i == fl->hdr_br_idx))
+                continue;
+            uint32_t insn = x->words[i];
+            if (insn == INSN_NOP || is_bcond(insn))
+                continue;
+            if (is_cbz_cbnz(insn) || is_tbz_tbnz(insn)) {
+                used_elsewhere = (insn & 31) == breg;
+                continue;
+            }
+            unsigned top = FIELD(insn, 28, 25);
+            if ((top & 7) == 7) {
+                struct native_desc nd;
+                appine_simd_dp_decode(insn, &nd);
+                for (unsigned k = 0; k < nd.n; k++)
+                    used_elsewhere |= ((insn >> nd.gpr[k].pos) & 31) == breg;
+            } else if (is_memop_top(top)) {
+                struct memop m;
+                fl_decode_memop(insn, x->pc + 4ull * i, &m);
+                if (m.prefetch)
+                    continue;
+                if (m.mode != M_LITERAL)
+                    used_elsewhere |= m.rn == breg;
+                if (m.mode == M_REG)
+                    used_elsewhere |= m.rm == breg;
+                if (!m.simd)
+                    used_elsewhere |= m.rt == breg || (m.pair && m.rt2 == breg);
+            } else if (is_adr_adrp(insn)) {
+                used_elsewhere = (insn & 31) == breg;
+            } else {
+                struct operands o;
+                dbt_dp_operands(insn, &o);
+                for (unsigned k = 0; k < o.n; k++)
+                    used_elsewhere |= ((insn >> o.pos[k]) & 31) == breg;
+            }
+        }
+        if (!used_elsewhere)
+            da_shift_bound = true;
+    }
 
     /* Decide whether fl->ctrl_idx (CMP) can safely be omitted in the fast loop body without
      * breaking NZCV at any side exit or later NZCV-reading instruction. */
@@ -1672,9 +1724,10 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         }
     }
 
-    /* Any CMP that is NOT omitted executes in the fast body and reads its operands as non-pointers. */
+    /* Any CMP that is NOT omitted (and not comparing a Direct Arena shifted pointer against a
+     * shifted bound_reg) executes in the fast body and reads its operands as non-pointers. */
     for (unsigned k = 0; k < ncmps; k++) {
-        if (fl->omit_ctrl && cmps[k].idx == fl->ctrl_idx)
+        if ((fl->omit_ctrl || da_shift_bound) && cmps[k].idx == fl->ctrl_idx)
             continue;
         if (cmps[k].root0 >= 0)
             st.nonptr |= 1u << (unsigned)cmps[k].root0;
@@ -1778,6 +1831,9 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             .alias_mask = 0,
         };
     }
+
+    if (da_shift_bound && ((shifted_ptrs >> fl->cnt_reg) & 1u))
+        fl->da_shifted_bound = (uint8_t)fl->bound_reg;
 
     if (fl->nptrs + nlits > FAST_LOOP_MAX_PTRS)
         return false;
@@ -2075,6 +2131,8 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
             if ((all_aliases & ~snap_written[si]) != 0)
                 return false;
             uint32_t sm = shifted_ptrs & UINT32_C(0x80000000);
+            if (fl->da_shifted_bound < 31)
+                sm |= 1u << fl->da_shifted_bound;
             for (unsigned r = 0; r < 31; r++) {
                 if (snap_root[si][r] >= 0 && ((shifted_ptrs >> (unsigned)snap_root[si][r]) & 1u))
                     sm |= 1u << r;
@@ -2100,6 +2158,8 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
                          fl->npin * 6 + fl->nborrow * 2 + body_words + se_words + 64;
     if (fl->split_stream >= 0)
         est_words += body_words + 48 + 12 * split_load_count;
+    if (fl->da_shifted_bound < 31)
+        est_words += 8;
     for (unsigned i = 0; i < fl->nptrs; i++)
         est_words += __builtin_popcount(fl->ptrs[i].alias_mask) * (fl->nside_exits ? 6u : 3u);
     if (est_words > FAST_LOOP_MAX_WORDS)
@@ -2385,6 +2445,8 @@ static void emit_fast_epilogue(struct xlate *x, const struct fast_loop *fl, size
         for (uint32_t aliases = nonpin_aliases; aliases; aliases &= aliases - 1)
             emit_adjust_reg(x, (unsigned)__builtin_ctz(aliases), true, add_reg);
     }
+    if (is_da && fl->da_shifted_bound < 31)
+        emit_adjust_reg(x, fl->da_shifted_bound, true, ARENA_BASE);
 }
 
 struct fast_bails {
@@ -3086,6 +3148,15 @@ static void emit_fast_loop(struct xlate *x, struct fast_loop *fl)
 
     /* 3c. Validate or probe 4 KiB read TLB for each single-page M_LITERAL */
     if (is_da) {
+        if (fl->da_shifted_bound < 31) {
+            emit_fast_da_in_bounds(x, fl->da_shifted_bound, &bails);
+            if (fl->kind == FL_CMP_DEC) {
+                /* Ensure cnt_reg never steps below 0 (wrapping unsigned 64-bit) while bound_reg
+                 * and cnt_reg are compared in shifted [ARENA_BASE, ARENA_BASE + arena_size) space. */
+                emit_add_const(x, T1, fl->da_shifted_bound, -(int64_t)fl->step);
+                emit_bail(x, &bails, enc_tbnz(T1, 63));
+            }
+        }
         for (unsigned l = 0; l < fl->nlits; l++) {
             if (fl->lit_addr[l] >= APPINE_DIRECT_ARENA_MIN_SIZE) {
                 emit_mov_const(x, T0, fl->lit_addr[l]);
@@ -3164,6 +3235,8 @@ static void emit_fast_loop(struct xlate *x, struct fast_loop *fl)
             emit(x, enc_ldr_x(T0, CTX, grp_off + 8 * (size_t)i));
         emit_adjust_reg(x, fl->ptrs[i].reg, false, add_reg);
     }
+    if (is_da && fl->da_shifted_bound < 31)
+        emit_adjust_reg(x, fl->da_shifted_bound, false, ARENA_BASE);
     for (unsigned k = 0; k < fl->npin; k++) {
         unsigned gr = fl->pin_reg[k], hr = fl->pin_host[k];
         emit_load_guest(x, hr, gr);

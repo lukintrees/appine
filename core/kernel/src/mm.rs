@@ -1771,8 +1771,9 @@ pub struct Mm {
     /// trampoline by default.
     pub vdso: u64,
     /// The vDSO's clock functions are svc stubs answered by the kernel layer: always for the built
-    /// image, and for the host's once a process using this address space is in a time namespace
-    /// with offsets ([`Mm::vdso_syscalls`]).
+    /// image, for Direct Arena processes (where foreign `[vvar]` cannot be mirrored), and for the
+    /// host's once a process using this address space is in a time namespace with offsets
+    /// ([`Mm::vdso_syscalls`]).
     pub vdso_svc: bool,
     /// The main program's code (Linux's `start_code`, `end_code`: its executable segments, to
     /// the end of their file contents) and data (`start_data`, `end_data`: the start of its last
@@ -2466,6 +2467,7 @@ impl Mm {
         let len = (crate::vdso::image().len() as u64).next_multiple_of(PAGE_SIZE);
         self.invalidate_code(self.vdso, len);
         self.vdso_svc = true;
+        self.exec_changes.full = true;
         Ok(())
     }
 
@@ -2917,7 +2919,6 @@ impl Mm {
         self.direct_arena.as_ref().map_or(0, |a| a.size())
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) fn is_direct_arena_eligible(&self) -> bool {
         self.direct_arena_eligible
@@ -5049,7 +5050,7 @@ impl Mm {
         if self.is_vdso_start(start) && v.backing == Backing::Anonymous {
             // Read through the page table: a forked child's pages are borrowed from the parent and
             // its own host memory is still zero
-            let image = crate::vdso::image();
+            let image = self.vdso_image();
             let mut stack_buf = [0u8; 8192];
             let mut heap_buf;
             let bytes = if image.len() <= stack_buf.len() {
@@ -5062,7 +5063,11 @@ impl Mm {
             return (read.is_ok() && bytes == image).then_some(appine_engine::DbtSource {
                 start,
                 len: v.len,
-                id: CodeGroup::VDSO_ID,
+                id: if self.vdso_svc {
+                    CodeGroup::VDSO_SVC_ID
+                } else {
+                    CodeGroup::VDSO_ID
+                },
             });
         }
         if v.backing != Backing::PrivateFile || v.written.get() {
@@ -12623,6 +12628,16 @@ impl CodeGroup {
     /// Sentinel [`appine_engine::DbtSource::id`] for an unmodified vDSO mapping.
     const VDSO_ID: [u64; 5] = [u64::MAX; 5];
 
+    /// Sentinel [`appine_engine::DbtSource::id`] for an unmodified svc-stubbed vDSO mapping
+    /// (`vdso::svc_image()`), distinct from [`Self::VDSO_ID`] in `id[4]` so `same_file` never
+    /// merges host-vvar and svc-stubbed vDSO translations in one group.
+    const VDSO_SVC_ID: [u64; 5] = [u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX - 1];
+
+    #[inline]
+    fn is_vdso_id(id: [u64; 5]) -> bool {
+        id == Self::VDSO_ID || id == Self::VDSO_SVC_ID
+    }
+
     #[inline]
     fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
         a_start < b_end && b_start < a_end
@@ -13258,13 +13273,13 @@ impl CodeGroup {
     }
 
     /// File-backed registered sources to record on `space` when the last member drops and the
-    /// translation space returns to the pool (excludes [`Self::VDSO_ID`], which
-    /// [`Mm::code_sources`] never emits).
+    /// translation space returns to the pool (excludes [`Self::VDSO_ID`] / [`Self::VDSO_SVC_ID`],
+    /// which [`Mm::code_sources`] never emits).
     fn file_sources(&self) -> Vec<appine_engine::DbtSource> {
         self.ranges
             .borrow()
             .iter()
-            .filter(|r| r.id != Self::VDSO_ID)
+            .filter(|r| !Self::is_vdso_id(r.id))
             .take(appine_engine::DbtSpace::SOURCES)
             .copied()
             .collect()

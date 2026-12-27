@@ -442,8 +442,9 @@ def setup_environments(rebuild=False):
 def engine_cmd(engine, guest_argv):
     if engine == "native":
         return ["chroot", str(BENCH / "rootfs"), "/usr/bin/env", "-i", *BASE_ENV, *guest_argv]
-    if engine == "appine":
-        cmd = [str(APPINE_RUN), "--tier", "1", "--rootfs", str(BENCH / "appine")]
+    if engine in ("appine", "appine-t2"):
+        tier = "2" if engine == "appine-t2" else "1"
+        cmd = [str(APPINE_RUN), "--tier", tier, "--rootfs", str(BENCH / "appine")]
         for kv in BASE_ENV:
             cmd.extend(["--env", kv])
         cmd.extend(guest_argv)
@@ -484,15 +485,17 @@ def tar_cp_rm_cmd(tmp_dir, *, echo_ok=True):
 
 
 def gcc_compile_cmd(jobs, tmp_dir, *, count_objs=True):
+    flags = "-O2 -std=c17 -Iinclude -DAPPINE_DBT_BUILD_FP_LO=0ULL -DAPPINE_DBT_BUILD_FP_HI=0ULL"
+    files = "$(ls src/c/*.c | grep -v guard.c)"
     if jobs == 1:
         body = (
-            f'for f in src/c/*.c; do gcc -O2 -std=c17 -Iinclude -c "$f" '
+            f'for f in {files}; do gcc {flags} -c "$f" '
             f'-o "{tmp_dir}/$(basename "$f").o" || exit 1; done'
         )
     else:
         body = (
-            f'printf "%s\\n" src/c/*.c | xargs -n1 -P{jobs} sh -c '
-            f'\'gcc -O2 -std=c17 -Iinclude -c "$1" -o "{tmp_dir}/$(basename "$1").o"\' _'
+            f'printf "%s\\n" {files} | xargs -n1 -P{jobs} sh -c '
+            f'\'gcc {flags} -c "$1" -o "{tmp_dir}/$(basename "$1").o"\' _'
         )
     count = f" && ls {tmp_dir}/*.o | wc -l" if count_objs else ""
     return [
@@ -847,6 +850,7 @@ def main():
         action="append",
         help="Run only the named benchmark group(s) (may be repeated)",
     )
+    ap.add_argument("--tier2", action="store_true", help="Include Appine Tier 2 (Direct Arena) alongside Tier 1")
     ap.add_argument(
         "--output",
         type=Path,
@@ -863,7 +867,7 @@ def main():
         return
 
     selected = set(args.only) if args.only else set(ALL_GROUPS)
-    engines = ["native", "appine", "proot", "proot-l"]
+    engines = ["native", "appine", "appine-t2", "proot", "proot-l"] if args.tier2 else ["native", "appine", "proot", "proot-l"]
     runs_fast = 2 if args.quick else 5
     runs_med = 2 if args.quick else 3
 

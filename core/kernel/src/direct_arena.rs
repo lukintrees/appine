@@ -6759,4 +6759,112 @@ mod tests {
         drop(active_rc);
         trim_idle_superblocks();
     }
+
+    #[test]
+    fn direct_arena_loader_uses_svc_vdso_and_shares_code_group() {
+        use crate::loader::{self, Args, Executable};
+        use crate::mm::CodeGroups;
+        use crate::uaccess::UserSlice;
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+
+        // Minimal static ET_DYN AArch64 ELF (single RX PT_LOAD with `ret`).
+        let mut elf = vec![0u8; 4096];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // little-endian
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x100u64.to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let ph = &mut elf[64..120];
+        ph[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        ph[4..8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        ph[8..16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        ph[16..24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
+        ph[32..40].copy_from_slice(&4096u64.to_le_bytes()); // p_filesz
+        ph[40..48].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+        ph[48..56].copy_from_slice(&4096u64.to_le_bytes()); // p_align
+        elf[0x100..0x104].copy_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+
+        let exe = Executable::from_bytes(elf);
+        let argv = [b"vdso-t2".to_vec()];
+        let args = Args {
+            argv: &argv,
+            envp: &[],
+            execfn: b"/vdso-t2",
+            ids: [0; 4],
+            secure: false,
+            stack_limit: 8 * 1024 * 1024,
+            arg_limit: 2 * 1024 * 1024,
+        };
+
+        // Tier 1 load: uses host vDSO (`vdso_svc == !vdso::host()`).
+        let mut mm_t1 = Mm::new();
+        loader::load_with_arena(&mut mm_t1, &exe, &args, false, &mut |_| {
+            Err(crate::errno::Errno::ENOENT)
+        })
+        .unwrap();
+        assert_eq!(mm_t1.vdso_svc, !crate::vdso::host());
+
+        // Tier 2 load: maps `vdso::svc_image()` and sets `vdso_svc == true` so clock reads bypass
+        // unmirrorable foreign `[vvar]` (while still mapping `[vvar]` when `vdso::vvar().is_some()`).
+        let load_t2 = || {
+            let mut mm = Mm::new();
+            loader::load_with_arena(&mut mm, &exe, &args, true, &mut |_| {
+                Err(crate::errno::Errno::ENOENT)
+            })
+            .unwrap();
+            assert!(mm.is_direct_arena_eligible());
+            assert!(mm.vdso_svc);
+            let svc_img = crate::vdso::svc_image();
+            let mut got = vec![0u8; svc_img.len()];
+            mm.read(UserSlice::new(mm.vdso, svc_img.len()), &mut got)
+                .unwrap();
+            assert_eq!(got, svc_img);
+            if let Some(v) = crate::vdso::vvar() {
+                assert!(mm.is_mapped(mm.vdso - v.len));
+            }
+            mm
+        };
+
+        let mut mm1 = load_t2();
+        let mm2 = load_t2();
+        assert_eq!(mm1.vdso, mm2.vdso);
+
+        // Fork preserves `vdso_svc == true`.
+        let child = mm1.fork().unwrap();
+        assert!(child.borrow().vdso_svc);
+        drop(child);
+
+        // Both Tier 2 address spaces share one `CodeGroup` including their `VDSO_SVC_ID` vDSO.
+        let groups = CodeGroups::default();
+        let owners = Rc::new(crate::cell::RefCell::new(ArenaOwners::default()));
+        let mm1_rc = mm1.into_shared();
+        let mm2_rc = mm2.into_shared();
+        mm1_rc.borrow_mut().exe = Some(1001);
+        mm2_rc.borrow_mut().exe = Some(1001);
+        let cs1 = mm1_rc
+            .borrow_mut()
+            .code_space_with_arenas(&groups, None, Some(&owners))
+            .unwrap();
+        let cs2 = mm2_rc
+            .borrow_mut()
+            .code_space_with_arenas(&groups, None, Some(&owners))
+            .unwrap();
+        assert!(Arc::ptr_eq(&cs1.space, &cs2.space));
+        drop(cs1);
+        drop(cs2);
+        drop(mm1_rc);
+        drop(mm2_rc);
+        trim_idle_superblocks();
+    }
 }

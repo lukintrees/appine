@@ -1166,8 +1166,17 @@ pub fn load_prepared(
     };
 
     // The vDSO, and below it the host's vvar pages when the vDSO is the host's (the kernel/vdso
-    // map): its code finds its data at the distance it has in the host
-    let vdso = crate::vdso::image();
+    // map): its code finds its data at the distance it has in the host. Direct Arena processes
+    // cannot mirror host `[vvar]` (foreign, no backing fd), so executing host vDSO clock reads in
+    // Tier 2 would trigger a host SIGSEGV + BKL trip on every `[vvar]` load; map `vdso::svc_image`
+    // instead so clock reads take the BKL-free `syscall/fast` path (transparent to ptrace/seccomp
+    // via `vdso::clock_stub_at`) while keeping `[vvar]` mapped for `/proc/<pid>/maps` parity.
+    let use_svc_vdso = !crate::vdso::host() || mm.is_direct_arena_eligible();
+    let vdso = if use_svc_vdso {
+        crate::vdso::svc_image()
+    } else {
+        crate::vdso::image()
+    };
     let vdso_len = (vdso.len() as u64).next_multiple_of(PAGE_SIZE);
     let vvar = crate::vdso::vvar();
     let vvar_len = vvar.map_or(0, |v| v.len);
@@ -1183,7 +1192,7 @@ pub fn load_prepared(
         .and_then(|()| mm.write_kernel(vdso_base, vdso))
         .map_err(LoadError::Memory)?;
     mm.vdso = vdso_base;
-    mm.vdso_svc = !crate::vdso::host();
+    mm.vdso_svc = use_svc_vdso;
     mm.dbt_regs = dbt_regs(exe.go);
     mm.prune_memops(&[]);
 
