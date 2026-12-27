@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/tabbar.md` for the paired decision history (pre-split decisions D4, D18–D24, D27, the drawing half of D39, D51 and D54 stay in `.agents/decisions/android/terminal.md`).
 >
 > Verified: 2026-12-17 (full refresh: 11 claims independently verified — 11 confirmed, 0 partial, 0 refuted)
+>
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: switched display-switcher glyph to `W` and optically centred bar button glyphs on tab-number midline)
 
 ## Responsibilities
 
@@ -13,7 +15,7 @@
 
 ## Key types
 
-- `TabBarView : FrameLayout` — `32 dp` (`BAR_DP`) top bar hosting optional left `⧉` (`listButton`), a `HorizontalScrollView` of numbered `Tab` views (`TabNumber`), and an end-aligned clickable `buttons` overlay (`×`, `+`, `@`/`■`, optional `□`, `⋮`). Exposes `render`, `refreshStatus`, `setImportState`, `setDisplayVisible`, `setListOpen`, and `setListVisible`; manages tab slide/leave/indicator animations and 3 s auto-reveal.
+- `TabBarView : FrameLayout` — `32 dp` (`BAR_DP`) top bar hosting optional left `⧉` (`listButton`), a `HorizontalScrollView` of numbered `Tab` views (`TabNumber`), and an end-aligned clickable `buttons` overlay (`×`, `+`, `@`/`■`, optional `W`, `⋮`). Exposes `render`, `refreshStatus`, `setImportState`, `setDisplayVisible`, `setListOpen`, and `setListVisible`; manages tab slide/leave/indicator animations and 3 s auto-reveal.
 - `TabBarView.Target` — callback interface (`listTabs`, `show`, `closeCurrent`, `newTab`, `importFiles`, `openDisplay`, `menu`).
 - `TabNumber : TextView` — draws its digits individually centered between paddings so unchanged digits never shift sub-pixel when sibling digits roll (`RENUMBER_MS = 300 ms`) with vertical translation, fade, and `BlurMaskFilter`.
 - `TabMarks` — shared progress-bar and status-dot drawer (`draw`) and TalkBack status formatter (`describe`) for background tabs in `TabBarView` and all running rows in `TabListView`.
@@ -33,7 +35,7 @@
 
 - Height is fixed to `32 dp` (`BAR_DP`); buttons and tab numbers use `14 dp` (`BAR_LABEL_DP`, `TAB_NUMBER_DP`) so system font scaling does not resize them.
 - `listButton` (`⧉`) sits at `Gravity.START`; `setListVisible` toggles `VISIBLE`/`GONE` and adjusts `scroll`'s `marginStart` (`32 dp` or `0`), posting `revealCurrentTab()`. When `sessions` is empty, `listButton` is disabled at `0.38` alpha; `setListOpen` updates `isSelected` and `currentColor`/`mutedColor`.
-- End `buttons` (`×`, `+`, `@`/`■`, `□`, `⋮`) are `32 dp` squares. `closeButton` (`×`) uses `INVISIBLE` when `current == null` (preserving space), whereas `displayButton` (`□`) defaults to `GONE` and toggles via `setDisplayVisible`. `scroll` sets end padding to `visibleButtonCount() * dp(BAR_DP)` (`128 dp` without `□`, `160 dp` with `□`) and draws a `32 dp` right fading edge (`FADE_DP`) offset `12 dp` (`FADE_INTO_CLOSE_DP`) into `×`.
+- End `buttons` (`×`, `+`, `@`/`■`, `W`, `⋮`) are `32 dp` squares. `closeButton` (`×`) uses `INVISIBLE` when `current == null` (preserving space), whereas `displayButton` (`W`) defaults to `GONE` and toggles via `setDisplayVisible`. `scroll` sets end padding to `visibleButtonCount() * dp(BAR_DP)` (`128 dp` without `W`, `160 dp` with `W`) and draws a `32 dp` right fading edge (`FADE_DP`) offset `12 dp` (`FADE_INTO_CLOSE_DP`) into `×`.
 - `setImportState(canStart, copying)` enables `importButton` when `canStart || copying` (`1f` / `0.38f` alpha), switches glyph between `"@"` and `"■"`, and updates both `contentDescription` and `tooltipText`.
 - Colors use `terminalControlColor` (selected vs muted) on `terminalBackground()`. Ended tabs fade to `0.38f` alpha. All fixed buttons and tabs attach `touchFeedback()` and request `KEYBOARD_TAP` in their click listeners before invoking `Target` (programmatic/Ctrl+Tab switches do not). Fixed buttons and tabs set native `tooltipText` (`Tab.update` sets program title or `"sh"`, appending `R.string.tab_ended` when stopped).
 - `render(sessions, current)` snapshots pre-layout screen positions into `slideFrom`/`indicatorFrom` on `row.viewTreeObserver` (`OnPreDrawListener`), detaches removed tabs into `row.overlay` to shrink/fade (`LEAVE_MS = 150 ms`, `LEAVE_SCALE = 0.6f`, `ACCELERATE`), adds new tabs at the end, slides remaining tabs (`SLIDE_MS = 200 ms`, `STANDARD`) then rolls changed numbers (`TabNumber`), slides the `16 x line()` indicator `4 dp` below baseline, and posts `revealCurrentTab()`.
@@ -75,7 +77,7 @@
 - `render()` posts `revealCurrentTab()` directly rather than via `returnToCurrentTab`: layout of a shorter row triggers `onScrollChanged` without a touch, which resets the 3 s delayed callback.
 - `TabBarView` assumes sessions are only appended at the end and captures pre-draw bounds at the first `render()` before layout (double renders during current-tab close keep initial positions). `row.overlay` lets closed tabs finish shrinking/fading past the shortened row's bounds.
 - `TabNumber` draws digits manually and manages `BlurMaskFilter` in `ValueAnimator` listeners (clearing `paint.maskFilter` after `onDraw`, skipping blur below `0.5 px`) so `onDraw` never allocates and static digits never shift sub-pixel relative to `TextView` layout rounding.
-- `TabBarView` uses multiplication sign `×` (U+00D7) rather than `✕` (U+2715) so Roboto matches `+` weight/size; `@` and `■` toggle import/cancel, and `□` opens `DisplayActivity`.
+- `TabBarView` uses multiplication sign `×` (U+00D7) rather than `✕` (U+2715) so Roboto matches `+` weight/size; `@` and `■` toggle import/cancel, and `W` opens `DisplayActivity`. Fixed bar buttons draw their glyph centred by `paint.getTextBounds` on the `"0"` digit midline (reusing pre-allocated `Rect`s with no `onDraw` allocations) so descender glyphs like `@` and fallback symbols align optically with `TabNumber` digits.
 - Programmatic `TabListView` must assign `verticalScrollbarThumbDrawable = themeDrawable(android.R.attr.scrollbarThumbVertical)` explicitly; enabling the scrollbar alone leaves the thumb unset.
 - `TabListView.close()` clears `adapter`, `rows`, and `recycledViewPool` before reattaching `rows` so closed `VtSession` references cannot linger in pooled `Row` holders.
 
@@ -85,7 +87,7 @@
 
 ## To verify
 
-- Physical-device ergonomics for `32 dp` touch targets, `□` button layout in narrow windows, and haptic feel under device touch-feedback settings.
+- Physical-device ergonomics for `32 dp` touch targets, `W` button layout in narrow windows, and haptic feel under device touch-feedback settings.
 - `TabNumber` `BlurMaskFilter` rendering on real GPUs and older Android releases, OEM fallback font spacing in the `12 dp` fade into `×`, and control/ended-tab contrast under device wallpaper palettes.
 - Native tooltip wrapping, edge placement, release behavior without clicking, and coexistence with IME, tab list, and privacy transitions on physical devices.
 - Tab-list `DefaultItemAnimator` behavior during rapid closes or bottom-row removal as the viewport shrinks, live progress marks from real programs (`cargo`, `systemd`, coding CLIs), and TalkBack traversal/speech (including covered-banner exclusion and status descriptions).
