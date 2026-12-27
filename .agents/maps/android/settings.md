@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 9 claims independently verified — 9 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: unified `settings_tier` restart confirmation on `restart_message`, removed `tierRestartMessageRes`, and ordered choices descending 3/2/1/0)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: `settings_tier` always lists tiers 3/2/1/0 and disables unsupported Tier 2/3 items with reason labels)
 
 ## Responsibilities
 
@@ -65,7 +65,7 @@ Outside the module: rootfs import, downloads, mirrors, login account resolution,
 - Terminal group rows (enabled whenever bound):
   - Terminal theme (`settings_theme`, `ChoiceDialog`: `THEME_SYSTEM`, `THEME_DARK`, `THEME_LIGHT`), CJK wide-cell fill (`settings_fill_wide`), Cursor shape (`settings_cursor_style`, `ChoiceDialog`: `CURSOR_BLOCK`, `CURSOR_BAR`, `CURSOR_UNDERLINE`), Blinking cursor (`settings_cursor_blink`), Show tab list button (`settings_show_tab_list`), Volume keys switch tabs (`settings_volume_keys`), and Default English keyboard (`settings_english_keyboard`).
 - Debugging group rows (enabled when `running && sw == null` except export):
-  - Execution mode (`settings_tier`): single-choice Tier 3 (shown only when `Settings.isTier3Supported()`) / Tier 2 (shown only when `Settings.isTier2Supported()`, i.e. 4 KiB host pages) / Tier 1 / Tier 0 dialog via `tierOptions(tier2Supported, tier3Supported)` / `tierLabelRes` / `tierSummaryRes`, followed by `restart_message` confirmation calling `s.setTier`.
+  - Execution mode (`settings_tier`): single-choice Tier 3 / Tier 2 / Tier 1 / Tier 0 dialog built from `tierOptions(tier2Supported, tier3Supported)` (`TierOption(tier, enabled, labelRes)`), `tierLabelRes(tier, supported)`, and `tierSummaryRes`; unsupported Tier 3 (`!Settings.isTier3Supported()`) and Tier 2 (`!Settings.isTier2Supported()`, non-4 KiB host pages) stay visible as disabled radio items via a wrapped `ListView` adapter with reason labels (`tier_3_unavailable`, `tier_2_unavailable`), followed by `restart_message` confirmation calling `s.setTier`.
   - Graphical display (`settings_gui`): placed above Vulkan GPU; toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGui`.
   - Vulkan GPU (`settings_gpu`): toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpu`; summary switches to `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`.
   - GPU dma-buf (`settings_gpu_dmabuf`): placed below Vulkan GPU; enabled only when `idle && s.gpu && s.gpuAvailable` via shared `gpuDmabufEnabled`/`gpuDmabufSummary` helpers (showing `gpu_dmabuf_requires_gpu` while `Vulkan GPU` is off and `gpu_unavailable` when `running && s.gpu && !s.gpuAvailable`, preserving the saved toggle state); the change listener enforces the same guard, and toggling either way shows a restart confirmation (`showPrivate()`) calling `s.setGpuDmabuf`.

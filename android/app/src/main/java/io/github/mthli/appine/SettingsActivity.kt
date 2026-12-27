@@ -11,6 +11,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
 import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -912,18 +914,44 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     private fun onTier() {
         val s = service ?: return
-        val tiers = tierOptions(Settings.isTier2Supported(), Settings.isTier3Supported())
-        val labels = Array(tiers.size) { getString(tierLabelRes(tiers[it])) }
-        val checked = tiers.indexOf(s.tier).takeIf { it >= 0 } ?: tiers.indexOf(1)
-        MaterialAlertDialogBuilder(requireContext())
+        val options = tierOptions(Settings.isTier2Supported(), Settings.isTier3Supported())
+        val labels = Array(options.size) { getString(options[it].labelRes) }
+        val checked = options.indexOfFirst { it.tier == s.tier && it.enabled }
+            .takeIf { it >= 0 }
+            ?: options.indexOfFirst { it.tier == 1 }
+        val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.settings_tier)
-            .setSingleChoiceItems(labels, checked) { dialog, i ->
-                dialog.dismiss()
-                if (tiers[i] == s.tier) return@setSingleChoiceItems
-                confirmRestart(getString(R.string.restart_message, tiers[i])) { it.setTier(tiers[i]) }
+            .setSingleChoiceItems(labels, checked) { d, i ->
+                val option = options[i]
+                if (!option.enabled) return@setSingleChoiceItems
+                d.dismiss()
+                if (option.tier == s.tier) return@setSingleChoiceItems
+                confirmRestart(getString(R.string.restart_message, option.tier)) { it.setTier(option.tier) }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
+        if (options.any { !it.enabled }) {
+            val list = dialog.listView
+            val base = list.adapter
+            if (base != null) {
+                list.adapter = object : BaseAdapter() {
+                    override fun getCount(): Int = base.count
+                    override fun getItem(position: Int): Any? = base.getItem(position)
+                    override fun getItemId(position: Int): Long = base.getItemId(position)
+                    override fun hasStableIds(): Boolean = base.hasStableIds()
+                    override fun areAllItemsEnabled(): Boolean = false
+                    override fun isEnabled(position: Int): Boolean = options[position].enabled
+                    override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                        base.getView(position, convertView, parent).apply {
+                            isEnabled = options[position].enabled
+                        }
+                }
+                if (checked >= 0) {
+                    list.setItemChecked(checked, true)
+                    list.setSelection(checked)
+                }
+            }
+        }
     }
 
     private fun onVersion() {
@@ -938,6 +966,12 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             }
         }
     }
+
+    internal data class TierOption(
+        val tier: Int,
+        val enabled: Boolean,
+        val labelRes: Int,
+    )
 
     companion object {
         private val sourceWorker = Executors.newSingleThreadExecutor { Thread(it, "appine-package-source") }
@@ -966,17 +1000,17 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         internal fun tierOptions(
             tier2Supported: Boolean,
             tier3Supported: Boolean = true,
-        ): IntArray = buildList {
-            if (tier3Supported) add(3)
-            if (tier2Supported) add(2)
-            add(1)
-            add(0)
-        }.toIntArray()
+        ): List<TierOption> = listOf(
+            TierOption(3, tier3Supported, tierLabelRes(3, tier3Supported)),
+            TierOption(2, tier2Supported, tierLabelRes(2, tier2Supported)),
+            TierOption(1, true, tierLabelRes(1)),
+            TierOption(0, true, tierLabelRes(0)),
+        )
 
-        internal fun tierLabelRes(tier: Int): Int = when (tier) {
+        internal fun tierLabelRes(tier: Int, supported: Boolean = true): Int = when (tier) {
             0 -> R.string.tier_0
-            2 -> R.string.tier_2
-            3 -> R.string.tier_3
+            2 -> if (supported) R.string.tier_2 else R.string.tier_2_unavailable
+            3 -> if (supported) R.string.tier_3 else R.string.tier_3_unavailable
             else -> R.string.tier_1
         }
 

@@ -1,7 +1,6 @@
 package io.github.mthli.appine
 
 import android.content.SharedPreferences
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -122,15 +121,49 @@ class TierSettingsTest {
 
     @Test
     fun settingsTierOptionsLabelsAndSummaries() {
-        assertArrayEquals(intArrayOf(3, 2, 1, 0), SettingsFragment.tierOptions(tier2Supported = true, tier3Supported = true))
-        assertArrayEquals(intArrayOf(3, 1, 0), SettingsFragment.tierOptions(tier2Supported = false, tier3Supported = true))
-        assertArrayEquals(intArrayOf(2, 1, 0), SettingsFragment.tierOptions(tier2Supported = true, tier3Supported = false))
-        assertArrayEquals(intArrayOf(1, 0), SettingsFragment.tierOptions(tier2Supported = false, tier3Supported = false))
+        assertEquals(
+            listOf(
+                SettingsFragment.TierOption(3, true, R.string.tier_3),
+                SettingsFragment.TierOption(2, true, R.string.tier_2),
+                SettingsFragment.TierOption(1, true, R.string.tier_1),
+                SettingsFragment.TierOption(0, true, R.string.tier_0),
+            ),
+            SettingsFragment.tierOptions(tier2Supported = true, tier3Supported = true),
+        )
+        assertEquals(
+            listOf(
+                SettingsFragment.TierOption(3, true, R.string.tier_3),
+                SettingsFragment.TierOption(2, false, R.string.tier_2_unavailable),
+                SettingsFragment.TierOption(1, true, R.string.tier_1),
+                SettingsFragment.TierOption(0, true, R.string.tier_0),
+            ),
+            SettingsFragment.tierOptions(tier2Supported = false, tier3Supported = true),
+        )
+        assertEquals(
+            listOf(
+                SettingsFragment.TierOption(3, false, R.string.tier_3_unavailable),
+                SettingsFragment.TierOption(2, true, R.string.tier_2),
+                SettingsFragment.TierOption(1, true, R.string.tier_1),
+                SettingsFragment.TierOption(0, true, R.string.tier_0),
+            ),
+            SettingsFragment.tierOptions(tier2Supported = true, tier3Supported = false),
+        )
+        assertEquals(
+            listOf(
+                SettingsFragment.TierOption(3, false, R.string.tier_3_unavailable),
+                SettingsFragment.TierOption(2, false, R.string.tier_2_unavailable),
+                SettingsFragment.TierOption(1, true, R.string.tier_1),
+                SettingsFragment.TierOption(0, true, R.string.tier_0),
+            ),
+            SettingsFragment.tierOptions(tier2Supported = false, tier3Supported = false),
+        )
 
         assertEquals(R.string.tier_0, SettingsFragment.tierLabelRes(0))
         assertEquals(R.string.tier_1, SettingsFragment.tierLabelRes(1))
         assertEquals(R.string.tier_2, SettingsFragment.tierLabelRes(2))
+        assertEquals(R.string.tier_2_unavailable, SettingsFragment.tierLabelRes(2, supported = false))
         assertEquals(R.string.tier_3, SettingsFragment.tierLabelRes(3))
+        assertEquals(R.string.tier_3_unavailable, SettingsFragment.tierLabelRes(3, supported = false))
 
         assertEquals(R.string.tier_0_summary, SettingsFragment.tierSummaryRes(0))
         assertEquals(R.string.tier_1_summary, SettingsFragment.tierSummaryRes(1))

@@ -264,7 +264,9 @@
     <string name="settings_tier">실행 모드</string>
     <string name="tier_1">Tier 1: 변환 실행(기본값)</string>
     <string name="tier_2">Tier 2: 메모리 매핑(더 빠름)</string>
+    <string name="tier_2_unavailable">Tier 2: 메모리 매핑(4 KB 페이지 전용)</string>
     <string name="tier_3">Tier 3: 네이티브 실행(가장 빠름)</string>
+    <string name="tier_3_unavailable">Tier 3: 네이티브 실행(이 기기에서 지원 안 됨)</string>
     <string name="tier_0">Tier 0: 인터프리터 실행(느림, 문제 해결용)</string>
     <string name="tier_1_summary">변환 실행 · Tier 1</string>
     <string name="tier_2_summary">메모리 매핑 · Tier 2</string>

@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 2 external-verification residuals)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `Settings.tier` adds Tier 3 native execution gated by `Settings.isTier3Supported()` via `Native.isNativeSupported()`)
+> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: updated Tier 3 bug note to reflect `SettingsFragment` disabling rather than hiding unsupported Tier 3)
 
 ## Responsibilities
 
@@ -123,7 +123,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 - `TerminalService.notification()` casts `sw.total.toInt()` and `sw.done.toInt()` for `Notification.Builder.setProgress`, which overflows if a future distro archive exceeds `Int.MAX_VALUE`.
 - Single-slot `notice` overwrites any unconsumed prior notice (including `toast = true` backup notices) when multiple notices arrive while no UI is attached.
-- `TerminalService.tierChangeTarget` calls `Settings.normalizeTier(requested, tier2Supported)` using the default `tier3Supported = true`, so a programmatic `setTier(3)` on a Tier 3-unsupported host currently triggers a redundant `restart()` before `Settings.setTier` clamps it back to `1` (`SettingsFragment` hides Tier 3 when `!Settings.isTier3Supported()`).
+- `TerminalService.tierChangeTarget` calls `Settings.normalizeTier(requested, tier2Supported)` using the default `tier3Supported = true`, so a programmatic `setTier(3)` on a Tier 3-unsupported host currently triggers a redundant `restart()` before `Settings.setTier` clamps it back to `1` (`SettingsFragment` disables Tier 3 when `!Settings.isTier3Supported()`).
 
 ## Open questions
 
