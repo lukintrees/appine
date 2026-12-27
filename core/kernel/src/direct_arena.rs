@@ -2654,8 +2654,9 @@ mod tests {
             unsafe { ((base1 + addr_4g) as *mut u64).write_volatile(0x4000_4000_4000_4000) };
         }
 
-        // 1b. mremap in-place growth (`grow_tail`) crossing 8 GiB - 64 KiB grows 8 GiB -> 16 GiB
-        //     without dropping code_space.
+        // 1b. Pure `PROT_NONE` reservations crossing 8 GiB - 64 KiB (via `mmap` or `mremap`
+        //     `grow_tail`) do NOT trigger premature arena growth until made accessible via
+        //     `mprotect`, which then grows 8 GiB -> 16 GiB without dropping `code_space`.
         let grow_base = (8u64 << 30) - GUARD_BYTES - 2 * PAGE_SIZE;
         {
             let mut mm = mm_rc.borrow_mut();
@@ -2670,12 +2671,16 @@ mod tests {
                 .unwrap();
             assert_eq!(a, grow_base);
             assert_eq!(mm.direct_arena_size(), 8 << 30);
-            // Grow the reserved anonymous VMA in place (`may_move = false`) across 8 GiB - 64 KiB
-            // via `Mm::grow_tail`.
             let grown = mm
                 .mremap(a, 2 * PAGE_SIZE, 4 * PAGE_SIZE, false, None)
                 .unwrap();
             assert_eq!(grown, grow_base);
+            // Still `PROT_NONE`: arena remains at 8 GiB with zero wasted growth.
+            assert_eq!(mm.direct_arena_size(), 8 << 30);
+            assert_eq!(gens.arena.load(Ordering::SeqCst), arena_gen0 + 1);
+            // Making the grown slice accessible triggers 8 GiB -> 16 GiB growth in place.
+            mm.mprotect(grow_base, 4 * PAGE_SIZE, prot::READ | prot::WRITE)
+                .unwrap();
             assert_eq!(mm.direct_arena_size(), 16 << 30);
             assert_eq!(gens.space.load(Ordering::SeqCst), space_gen0);
             assert_eq!(gens.arena.load(Ordering::SeqCst), arena_gen0 + 2);
@@ -2745,7 +2750,9 @@ mod tests {
             owners.borrow_mut().remove(brk_mm_rc.borrow().id);
         }
 
-        // 3b. Unhinted bottom-up spillover > 4 GiB from a 4 GiB arena grows elastically (4G -> 16G).
+        // 3b. Unhinted bottom-up spillover > 4 GiB from a 4 GiB arena stays 4 GiB while `PROT_NONE`
+        //     and grows elastically (4G -> 16G) once a sub-range past 8 GiB - 64 KiB becomes
+        //     accessible.
         {
             let (spill_rc, _) = new_arena_mm(&owners);
             let mut mm = spill_rc.borrow_mut();
@@ -2759,7 +2766,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(spill, MIN_ARENA_SIZE);
-            // [4 GiB, 8 GiB) needs 8 GiB + 64 KiB guard -> 16 GiB buddy block!
+            assert_eq!(mm.direct_arena_size(), MIN_ARENA_SIZE);
+            // Making the top page of [4 GiB, 8 GiB) accessible needs 8 GiB + 64 KiB guard -> 16 GiB.
+            mm.mprotect(spill + (4u64 << 30) - PAGE_SIZE, PAGE_SIZE, prot::READ)
+                .unwrap();
             assert_eq!(mm.direct_arena_size(), 16 << 30);
             drop(mm);
             owners.borrow_mut().remove(spill_rc.borrow().id);
@@ -6760,18 +6770,9 @@ mod tests {
         trim_idle_superblocks();
     }
 
-    #[test]
-    fn direct_arena_loader_uses_svc_vdso_and_shares_code_group() {
-        use crate::loader::{self, Args, Executable};
-        use crate::mm::CodeGroups;
-        use crate::uaccess::UserSlice;
-
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if !is_supported() {
-            return;
-        }
-
-        // Minimal static ET_DYN AArch64 ELF (single RX PT_LOAD with `ret`).
+    /// Builds a minimal static `ET_DYN` AArch64 ELF (single RX `PT_LOAD` containing `ret`) for
+    /// loader + Direct Arena vDSO tests.
+    fn minimal_dyn_elf() -> Vec<u8> {
         let mut elf = vec![0u8; 4096];
         elf[0..4].copy_from_slice(b"\x7fELF");
         elf[4] = 2; // 64-bit
@@ -6788,14 +6789,25 @@ mod tests {
         let ph = &mut elf[64..120];
         ph[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
         ph[4..8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
-        ph[8..16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
-        ph[16..24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
         ph[32..40].copy_from_slice(&4096u64.to_le_bytes()); // p_filesz
         ph[40..48].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
         ph[48..56].copy_from_slice(&4096u64.to_le_bytes()); // p_align
         elf[0x100..0x104].copy_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        elf
+    }
 
-        let exe = Executable::from_bytes(elf);
+    #[test]
+    fn direct_arena_loader_uses_svc_vdso_and_shares_code_group() {
+        use crate::loader::{self, Args, Executable};
+        use crate::mm::CodeGroups;
+        use crate::uaccess::UserSlice;
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+
+        let exe = Executable::from_bytes(minimal_dyn_elf());
         let argv = [b"vdso-t2".to_vec()];
         let args = Args {
             argv: &argv,
@@ -6866,5 +6878,233 @@ mod tests {
         drop(mm1_rc);
         drop(mm2_rc);
         trim_idle_superblocks();
+    }
+
+    #[test]
+    fn prot_none_reservations_skip_growth_within_cap_and_demote_past_cap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        let owners = Rc::new(crate::cell::RefCell::new(ArenaOwners::default()));
+        let (mm_rc, _groups) = new_arena_mm_sized(&owners, MIN_ARENA_SIZE);
+        let gens = mm_rc.borrow().generations();
+        let arena_gen0 = gens.arena.load(Ordering::SeqCst);
+
+        // 1. A `PROT_NONE` reservation fitting within `max_arena_size() - GUARD_BYTES` (e.g. a
+        //    PartitionAlloc 16 GiB pool below the cap) does NOT trigger premature arena growth and
+        //    still allows `fork()` to inherit `arena_promotable = true`.
+        let r16 = mm_rc
+            .borrow_mut()
+            .mmap(
+                8u64 << 30,
+                16u64 << 30,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_NORESERVE | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r16, 8u64 << 30);
+        {
+            let mut mm = mm_rc.borrow_mut();
+            assert!(mm.is_direct_arena_eligible());
+            assert_eq!(mm.direct_arena_size(), MIN_ARENA_SIZE);
+            assert_eq!(gens.arena.load(Ordering::SeqCst), arena_gen0);
+            let child = mm.fork().unwrap();
+            assert!(child.borrow().is_fork_promotion_pending());
+        }
+
+        // 2. Committing a sub-range at 8 GiB via `mprotect(RW)` elastically grows 4 GiB -> 16 GiB
+        //    and mirrors it coherently.
+        {
+            let mut mm = mm_rc.borrow_mut();
+            mm.mprotect(r16, PAGE_SIZE, prot::READ | prot::WRITE)
+                .unwrap();
+            assert_eq!(mm.direct_arena_size(), 16 << 30);
+            assert_eq!(gens.arena.load(Ordering::SeqCst), arena_gen0 + 1);
+            assert!(mm.fault_in(r16, prot::WRITE));
+            assert_eq!(
+                mm.ensure_arena_mirrored(r16, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            let base = mm.direct_arena_base();
+            unsafe { ((base + r16) as *mut u64).write_volatile(0x8888_1616_aaaa_bbbb) };
+            let mut got = [0u8; 8];
+            mm.read(UserSlice::new(r16, 8), &mut got).unwrap();
+            assert_eq!(u64::from_le_bytes(got), 0x8888_1616_aaaa_bbbb);
+        }
+
+        // 3. A `PROT_NONE` reservation exceeding `max_arena_size() - GUARD_BYTES` (e.g. V8's 1 TiB
+        //    sandbox) immediately demotes to Tier 1 without wasting further arena growths.
+        let r1t = mm_rc
+            .borrow_mut()
+            .mmap(
+                1u64 << 40,
+                1u64 << 40,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_NORESERVE | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r1t, 1u64 << 40);
+        {
+            let mut mm = mm_rc.borrow_mut();
+            assert!(!mm.is_direct_arena_eligible());
+            assert!(mm.direct_arena_window().is_none());
+            mm.mprotect(r1t, PAGE_SIZE, prot::READ | prot::WRITE)
+                .unwrap();
+            assert!(mm.fault_in(r1t, prot::WRITE));
+            mm.write_kernel(r1t, &0x1111_2222_3333_4444u64.to_le_bytes())
+                .unwrap();
+            let mut got = [0u8; 8];
+            mm.read(UserSlice::new(r1t, 8), &mut got).unwrap();
+            assert_eq!(u64::from_le_bytes(got), 0x1111_2222_3333_4444);
+        }
+        drop(mm_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn demote_restores_host_vdso_unless_timens_or_multithreaded() {
+        use crate::loader::{self, Args, Executable};
+        use crate::task::TaskSync;
+        use crate::uaccess::UserSlice;
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        let exe = Executable::from_bytes(minimal_dyn_elf());
+        let argv = [b"vdso-demote".to_vec()];
+        let args = Args {
+            argv: &argv,
+            envp: &[],
+            execfn: b"/vdso-demote",
+            ids: [0; 4],
+            secure: false,
+            stack_limit: 8 * 1024 * 1024,
+            arg_limit: 2 * 1024 * 1024,
+        };
+        let load_t2 = || {
+            let mut mm = Mm::new();
+            loader::load_with_arena(&mut mm, &exe, &args, true, &mut |_| {
+                Err(crate::errno::Errno::ENOENT)
+            })
+            .unwrap();
+            assert!(mm.vdso_svc);
+            mm
+        };
+
+        // 1. Reversible eviction keeps `vdso_svc == true`.
+        let mut mm = load_t2();
+        mm.evict_direct_arena();
+        assert!(mm.vdso_svc);
+
+        // 2. Permanent demotion while single-threaded restores host `vdso::image()` when
+        //    `vdso::host()` is true.
+        mm.demote_direct_arena();
+        assert_eq!(mm.vdso_svc, !crate::vdso::host());
+        let expected = if crate::vdso::host() {
+            crate::vdso::image()
+        } else {
+            crate::vdso::svc_image()
+        };
+        let mut got = vec![0u8; expected.len()];
+        mm.read(UserSlice::new(mm.vdso, expected.len()), &mut got)
+            .unwrap();
+        assert_eq!(got, expected);
+
+        // 3. Time namespace (`vdso_syscalls`) suppresses host vDSO restoration even on permanent
+        //    demotion, and `vdso_timens` propagates across `Mm::fork`.
+        let mut mm_ns = load_t2();
+        mm_ns.vdso_syscalls().unwrap();
+        let child_ns = mm_ns.fork().unwrap();
+        mm_ns.demote_direct_arena();
+        assert!(mm_ns.vdso_svc);
+        child_ns.borrow_mut().demote_direct_arena();
+        assert!(child_ns.borrow().vdso_svc);
+
+        // 4. Multithreaded permanent demotion (`users.len() > 1`) keeps `vdso_svc == true` so no
+        //    sibling thread parked at `vdso + off + 8` can execute overwritten host bytes.
+        let mut mm_mt = load_t2();
+        // SAFETY: `mm_mt` outlives `cpu1` and `cpu2` in this scope.
+        let cpu1 = unsafe { appine_engine::Cpu::new(mm_mt.mmu()) };
+        let cpu2 = unsafe { appine_engine::Cpu::new(mm_mt.mmu()) };
+        let mk_sync = |cpu: &appine_engine::Cpu| {
+            Arc::new(TaskSync {
+                in_guest: AtomicBool::new(false),
+                kicker: cpu.kicker(),
+                entry: crate::task::KernelEntry::default(),
+                native_host_ids: std::sync::atomic::AtomicU64::new(0),
+            })
+        };
+        let t1 = mk_sync(&cpu1);
+        let t2 = mk_sync(&cpu2);
+        mm_mt.add_user(Arc::clone(&t1));
+        mm_mt.add_user(Arc::clone(&t2));
+        mm_mt.demote_direct_arena();
+        assert!(mm_mt.vdso_svc);
+        mm_mt.remove_user(&t2);
+        mm_mt.remove_user(&t1);
+        drop(cpu2);
+        drop(cpu1);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn compact_layout_hint_fits_shields_canonical_so_window() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mm = Mm::new();
+        mm.enable_direct_arena_layout();
+        mm.set_layout(8 * 1024 * 1024);
+
+        // Advisory non-fixed 256 MiB hint inside `[1 GiB, 3.5 GiB)` (matching V8's `CodeRange`
+        // placement near the main PIE) must be steered outside `[1 GiB, 3.5 GiB)`.
+        let hint = 0xd000_0000u64;
+        let len = 256u64 << 20;
+        let mapped = mm
+            .mmap(
+                hint,
+                len,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_NORESERVE,
+                None,
+            )
+            .unwrap();
+        assert!(
+            mapped + len <= CANONICAL_LIB_START_DIRECT || mapped >= CANONICAL_LIB_END_DIRECT,
+            "advisory hint leaked into compact canonical window: {mapped:#x}..{:#x}",
+            mapped + len
+        );
+        mm.munmap(mapped, len).unwrap();
+
+        // After demotion to Tier 1 (`compact_layout` still true), advisory hints must remain
+        // shielded from `[1 GiB, 3.5 GiB)` while `MAP_FIXED_NOREPLACE` continues to honor exact
+        // dynamic-linker segment overlays inside the window.
+        mm.demote_direct_arena();
+        let mapped2 = mm
+            .mmap(
+                hint,
+                len,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_NORESERVE,
+                None,
+            )
+            .unwrap();
+        assert!(
+            mapped2 + len <= CANONICAL_LIB_START_DIRECT || mapped2 >= CANONICAL_LIB_END_DIRECT,
+            "post-demotion advisory hint leaked into canonical window: {mapped2:#x}..{:#x}",
+            mapped2 + len
+        );
+        let fixed = mm
+            .mmap(
+                CANONICAL_LIB_START_DIRECT,
+                PAGE_SIZE,
+                prot::READ,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED_NOREPLACE,
+                None,
+            )
+            .unwrap();
+        assert_eq!(fixed, CANONICAL_LIB_START_DIRECT);
     }
 }

@@ -1775,6 +1775,9 @@ pub struct Mm {
     /// host's once a process using this address space is in a time namespace with offsets
     /// ([`Mm::vdso_syscalls`]).
     pub vdso_svc: bool,
+    /// `vdso_svc` is required by a time namespace with non-zero offsets ([`Mm::vdso_syscalls`]),
+    /// so permanent demotion off Direct Arena must not restore the host vDSO image.
+    vdso_timens: bool,
     /// The main program's code (Linux's `start_code`, `end_code`: its executable segments, to
     /// the end of their file contents) and data (`start_data`, `end_data`: the start of its last
     /// segment, the end of the file contents of all), as the loader mapped them; shown in
@@ -1928,6 +1931,7 @@ impl Mm {
             relro_prewarm: Vec::new(),
             vdso: 0,
             vdso_svc: false,
+            vdso_timens: false,
             code: (0, 0),
             data: (0, 0),
             args: (0, 0),
@@ -2458,6 +2462,7 @@ impl Mm {
     /// instead). The built image's functions already are stubs. Not undone: the stubs are right in
     /// any time namespace, only slower.
     pub fn vdso_syscalls(&mut self) -> Result<(), Errno> {
+        self.vdso_timens = true;
         if self.vdso_svc || self.vdso == 0 {
             return Ok(());
         }
@@ -2469,6 +2474,68 @@ impl Mm {
         self.vdso_svc = true;
         self.exec_changes.full = true;
         Ok(())
+    }
+
+    /// Returns whether guest memory at `start` matches `image` byte-for-byte (reading through the
+    /// page table so CoW-borrowed forked vDSO pages are verified accurately).
+    fn vdso_matches(&self, start: u64, image: &[u8]) -> bool {
+        let mut stack_buf = [0u8; 8192];
+        let mut heap_buf;
+        let bytes = if image.len() <= stack_buf.len() {
+            &mut stack_buf[..image.len()]
+        } else {
+            heap_buf = vec![0; image.len()];
+            &mut heap_buf[..]
+        };
+        self.read(UserSlice::new(start, image.len()), bytes).is_ok() && bytes == image
+    }
+
+    /// Restores the native host vDSO image when a Direct Arena process permanently demotes to
+    /// Tier 1 soft-MMU (which reads foreign `[vvar]` directly without host SIGSEGV). Only runs
+    /// outside time namespaces (`!vdso_timens`), while single-threaded (`users.len() <= 1`, so no
+    /// sibling thread can be parked at `vdso + off + 8` inside a clock stub), and when both
+    /// `[vvar]` and the unmodified `vdso::svc_image()` VMA are still intact.
+    fn restore_host_vdso(&mut self) -> bool {
+        if !self.vdso_svc || self.vdso_timens || self.vdso == 0 || self.users.len() > 1 {
+            return false;
+        }
+        let Some(vvar) = crate::vdso::vvar() else {
+            return false;
+        };
+        let host_img = crate::vdso::image();
+        let svc_img = crate::vdso::svc_image();
+        let vdso_len = (host_img.len() as u64).next_multiple_of(PAGE_SIZE);
+        let Some(vvar_start) = self.vdso.checked_sub(vvar.len) else {
+            return false;
+        };
+        let vvar_ok = self
+            .vmas
+            .get(&vvar_start)
+            .is_some_and(|v| v.foreign() && v.len == vvar.len);
+        let vdso_ok = self.vmas.get(&self.vdso).is_some_and(|v| {
+            v.backing == Backing::Anonymous
+                && v.len == vdso_len
+                && v.prot == (prot::READ | prot::EXEC)
+        });
+        if !vvar_ok || !vdso_ok || !self.vdso_matches(self.vdso, svc_img) {
+            return false;
+        }
+        for (offset, _) in crate::vdso::clocks() {
+            let off = offset as usize;
+            if self
+                .write_kernel(self.vdso + offset, &host_img[off..off + 12])
+                .is_err()
+            {
+                for (r_off, nr) in crate::vdso::clocks() {
+                    let _ = self.write_kernel(self.vdso + r_off, &crate::vdso::svc_bytes(nr));
+                }
+                return false;
+            }
+        }
+        self.vdso_svc = false;
+        self.invalidate_code(self.vdso, vdso_len);
+        self.exec_changes.full = true;
+        true
     }
 
     /// The image the vDSO's pages come back as after being discarded: the one mapped at execve,
@@ -2731,11 +2798,32 @@ impl Mm {
         }
     }
 
+    /// Highest end address of any VMA (including `PROT_NONE` reservations), used to detect
+    /// address spaces that reserve VA above `max_arena_size() - GUARD_BYTES` (e.g., PartitionAlloc
+    /// GigaCage or V8's 1 TiB sandbox).
     #[inline]
     fn highest_vma_end(&self) -> u64 {
         self.vmas
             .last_key_value()
             .map_or(0, |(&s, v)| s.saturating_add(v.len))
+    }
+
+    /// Buddy arena size needed for this address space, or `None` if any VMA (including a
+    /// `PROT_NONE` reservation) already exceeds `max_arena_size() - GUARD_BYTES`. When all VMAs
+    /// fit under the cap, sizes the lease from accessible (`prot != 0`) VMAs only so `PROT_NONE`
+    /// reservations within the cap do not over-allocate buddy blocks.
+    fn target_arena_size(&self) -> Option<u64> {
+        direct_arena::arena_size_for_end(self.highest_vma_end())?;
+        let accessible_end = self
+            .vmas
+            .iter()
+            .rev()
+            .find(|(_, v)| v.prot != 0)
+            .map_or(0, |(&s, v)| s.saturating_add(v.len));
+        Some(
+            direct_arena::arena_size_for_end(accessible_end)
+                .unwrap_or(direct_arena::MIN_ARENA_SIZE),
+        )
     }
 
     /// Joins or founds a [`CodeGroup`] (or creates an ungrouped `DbtSpace`) for `regs`, publishes
@@ -2864,8 +2952,7 @@ impl Mm {
                 }
             } else if self.direct_arena_eligible {
                 let now_ms = direct_arena::monotonic_ms();
-                let highest_end = self.highest_vma_end();
-                if let Some(target_size) = direct_arena::arena_size_for_end(highest_end) {
+                if let Some(target_size) = self.target_arena_size() {
                     let warm = self.is_warm_for_arena(now_ms);
                     let lease = match arenas {
                         Some(owners) => owners.borrow_mut().acquire_with_policy(
@@ -3023,6 +3110,13 @@ impl Mm {
         if permanent {
             self.direct_arena_eligible = false;
             self.arena_promotable = false;
+            if self.restore_host_vdso() && self.code_space.is_some() {
+                self.space_generation.fetch_add(1, Ordering::SeqCst);
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.quiesce_except(current);
+                self.detach_code_space();
+                self.dirty = true;
+            }
         }
     }
 
@@ -3062,8 +3156,7 @@ impl Mm {
         if !self.needs_arena_promotion_check() {
             return false;
         }
-        let highest_end = self.highest_vma_end();
-        let Some(target_size) = direct_arena::arena_size_for_end(highest_end) else {
+        let Some(target_size) = self.target_arena_size() else {
             self.demote_direct_arena();
             return false;
         };
@@ -3132,6 +3225,19 @@ impl Mm {
         }
         let now_ms = direct_arena::monotonic_ms();
         self.maybe_promote_direct_arena_at(owners, current, now_ms, cpu_ns)
+    }
+
+    /// Handles a `PROT_NONE` reservation reaching `end`: never triggers elastic arena growth
+    /// (preventing wasted `4 -> 16 -> 64 GiB` churn before PartitionAlloc/V8 reserves past
+    /// `max_arena_size()`), while immediately demoting to Tier 1 once `end` exceeds
+    /// `max_arena_size() - GUARD_BYTES` so single-threaded processes restore host vDSO cleanly
+    /// and converge into one Tier 1 `CodeGroup`.
+    fn check_arena_reserved_end(&mut self, end: u64) {
+        if (self.direct_arena.is_some() || self.direct_arena_eligible || self.arena_promotable)
+            && direct_arena::arena_size_for_end(end).is_none()
+        {
+            self.demote_direct_arena();
+        }
     }
 
     /// Ensures the Direct Arena covers guest VAs up to `end` (with its `GUARD_BYTES` high guard).
@@ -5048,27 +5154,17 @@ impl Mm {
     /// version, and an unmodified vDSO (the same in every process).
     fn exec_source(&self, start: u64, v: &Vma) -> Option<appine_engine::DbtSource> {
         if self.is_vdso_start(start) && v.backing == Backing::Anonymous {
-            // Read through the page table: a forked child's pages are borrowed from the parent and
-            // its own host memory is still zero
-            let image = self.vdso_image();
-            let mut stack_buf = [0u8; 8192];
-            let mut heap_buf;
-            let bytes = if image.len() <= stack_buf.len() {
-                &mut stack_buf[..image.len()]
-            } else {
-                heap_buf = vec![0; image.len()];
-                &mut heap_buf[..]
-            };
-            let read = self.read(UserSlice::new(start, image.len()), bytes);
-            return (read.is_ok() && bytes == image).then_some(appine_engine::DbtSource {
-                start,
-                len: v.len,
-                id: if self.vdso_svc {
-                    CodeGroup::VDSO_SVC_ID
-                } else {
-                    CodeGroup::VDSO_ID
+            return self.vdso_matches(start, self.vdso_image()).then_some(
+                appine_engine::DbtSource {
+                    start,
+                    len: v.len,
+                    id: if self.vdso_svc {
+                        CodeGroup::VDSO_SVC_ID
+                    } else {
+                        CodeGroup::VDSO_ID
+                    },
                 },
-            });
+            );
         }
         if v.backing != Backing::PrivateFile || v.written.get() {
             return None;
@@ -7197,13 +7293,21 @@ impl Mm {
         if is_ro || self.overlaps_group_ro(end, grow) {
             self.ro_changed = true;
         }
-        if self.ensure_arena_covers(start.saturating_add(len)) == ArenaCover::Covered {
-            self.arena_evict_retained(end, grow);
-            if self.direct_arena.is_some() && added != 0 && added <= EAGER_MAX {
-                let prefill_p = self.vmas[&start].prefill_prot();
-                if prefill_p != 0 {
-                    self.arena_mirror_vma_range_or_demote(start, end, end + added, prefill_p);
+        let v_prot = self.vmas[&start].prot;
+        if v_prot != 0 {
+            if self.ensure_arena_covers(start.saturating_add(len)) == ArenaCover::Covered {
+                self.arena_evict_retained(end, grow);
+                if self.direct_arena.is_some() && added != 0 && added <= EAGER_MAX {
+                    let prefill_p = self.vmas[&start].prefill_prot();
+                    if prefill_p != 0 {
+                        self.arena_mirror_vma_range_or_demote(start, end, end + added, prefill_p);
+                    }
                 }
+            }
+        } else {
+            self.check_arena_reserved_end(start.saturating_add(len));
+            if self.direct_arena.is_some() {
+                self.arena_evict_retained(end, grow);
             }
         }
         self.join_anon_vmas_at(end + grow);
@@ -7511,7 +7615,20 @@ impl Mm {
             return Err(map_err(e));
         }
         self.arena_unmirror(old, len);
-        self.ensure_arena_covers(dst.saturating_add(len));
+        // Check the full destination span for cap overflow before growing for accessible pieces so
+        // a mixed accessible + >cap `PROT_NONE` move demotes directly without a wasted growth.
+        self.check_arena_reserved_end(dst.saturating_add(len));
+        let moved_accessible_end = starts
+            .iter()
+            .filter_map(|&s| {
+                let v = &self.vmas[&s];
+                (v.prot != 0).then(|| dst + (s - old) + v.len)
+            })
+            .max()
+            .unwrap_or(0);
+        if moved_accessible_end != 0 {
+            self.ensure_arena_covers(moved_accessible_end);
+        }
         let mut moved = Vec::with_capacity(starts.len());
         for s in starts {
             let mut v = self.take_vma(s);
@@ -7759,10 +7876,17 @@ impl Mm {
         let v = self.vmas.get_mut(&s).unwrap();
         v.len += grow;
         v.file_len += grow;
-        if self.ensure_arena_covers(end.saturating_add(grow)) == ArenaCover::Covered {
-            self.arena_evict_retained(end, grow);
-            if grow <= EAGER_MAX && prefill_p != 0 {
-                self.arena_mirror_vma_range_or_demote(s, end, end + grow, prefill_p);
+        if heap != 0 {
+            if self.ensure_arena_covers(end.saturating_add(grow)) == ArenaCover::Covered {
+                self.arena_evict_retained(end, grow);
+                if grow <= EAGER_MAX && prefill_p != 0 {
+                    self.arena_mirror_vma_range_or_demote(s, end, end + grow, prefill_p);
+                }
+            }
+        } else {
+            self.check_arena_reserved_end(end.saturating_add(grow));
+            if self.direct_arena.is_some() {
+                self.arena_evict_retained(end, grow);
             }
         }
         self.join_anon_vmas_at(end + grow);
@@ -7970,8 +8094,11 @@ impl Mm {
                 self.unshare(s)?;
             }
         }
-        // A reservation (HostRegion::reserved) becomes accessible: give this part host memory
+        // A reservation (HostRegion::reserved) becomes accessible: give this part host memory.
+        // If `end` already exceeds `max_arena_size() - GUARD_BYTES`, demote off Direct Arena
+        // before backing so we do not allocate doomed `memfd`s for a Tier 1 process.
         if mmu_prot(prot) != 0 {
+            self.check_arena_reserved_end(end);
             let reserved: Vec<(u64, bool)> = self
                 .vmas
                 .range(addr..end)
@@ -7991,8 +8118,10 @@ impl Mm {
         }
         let vdso = self.vdso_range();
         let grouped = self.code_group.is_some();
-        let track_arena = self.direct_arena.is_some();
+        let track_arena =
+            self.direct_arena.is_some() || self.direct_arena_eligible || self.arena_promotable;
         let mut arena_updates: Vec<(u64, bool)> = Vec::new();
+        let mut max_accessible_end = 0u64;
         let mut loop_err: Option<Errno> = None;
         for (&s, v) in self.vmas.range_mut(addr..end) {
             let (old, new) = (mmu_prot(v.prot), mmu_prot(prot));
@@ -8098,10 +8227,22 @@ impl Mm {
                 self.relro_prewarm.push((dev, ino));
             }
             if track_arena {
-                arena_updates.push((s, old == 0));
+                if prot != 0 {
+                    max_accessible_end = max_accessible_end.max(s.saturating_add(v.len));
+                }
+                if self.direct_arena.is_some() {
+                    arena_updates.push((s, old == 0));
+                }
             }
         }
-        if self.direct_arena.is_some() {
+        let cover = if max_accessible_end != 0 {
+            self.ensure_arena_covers(max_accessible_end)
+        } else if self.direct_arena.is_some() {
+            ArenaCover::Covered
+        } else {
+            ArenaCover::NotArena
+        };
+        if cover == ArenaCover::Covered && self.direct_arena.is_some() {
             let new_p = mmu_prot(prot);
             for (s, was_none) in arena_updates {
                 if self.direct_arena.is_none() {
@@ -9807,6 +9948,7 @@ impl Mm {
         child.brk = self.brk;
         child.vdso = self.vdso;
         child.vdso_svc = self.vdso_svc;
+        child.vdso_timens = self.vdso_timens;
         child.code = self.code;
         child.data = self.data;
         child.args = self.args;
@@ -11100,6 +11242,18 @@ impl Mm {
     /// Whether an mmap hint can be used as it is: free below the top of the mmap area and clear of
     /// the guard gap below any grows-down mapping above it.
     fn hint_fits(&self, hint: u64, len: u64) -> bool {
+        if self.compact_layout {
+            let Some(end) = hint.checked_add(len) else {
+                return false;
+            };
+            // Keep advisory non-fixed hints (e.g., V8's 256 MiB `CodeRange` hint near the main
+            // PIE) out of the compact canonical `.so` window `[1 GiB, 3.5 GiB)` so they cannot
+            // collide with shared libraries across `CodeGroup` members; `MAP_FIXED*` bypasses
+            // `hint_fits` and remains unaffected.
+            if hint < CANONICAL_LIB_END_DIRECT && end > CANONICAL_LIB_START_DIRECT {
+                return false;
+            }
+        }
         let limit = if self.direct_arena_eligible || self.arena_promotable {
             self.mmap_top
         } else {
@@ -11930,6 +12084,7 @@ impl Mm {
             self.ro_changed = true;
         }
         let v_end = start.saturating_add(v.len);
+        let is_accessible = v.prot != 0;
         let prefill_p = v.prefill_prot();
         let eager = v.arena_eager_len(prefill_p);
         let skip_eager_ro_anon = v.backing == Backing::Anonymous
@@ -11937,25 +12092,33 @@ impl Mm {
             && !v.probe_writes.get()
             && v.prot & prot::WRITE != 0;
         self.put_vma(start, v);
-        if self.ensure_arena_covers(v_end) == ArenaCover::Covered && self.direct_arena.is_some() {
-            let status = if eager != 0 && !skip_eager_ro_anon {
-                let v = &self.vmas[&start];
-                self.arena_mirror_vma_range(start, v, start, start + eager, prefill_p)
-            } else {
-                ArenaMirrorStatus::Skipped
-            };
-            match status {
-                ArenaMirrorStatus::OutOfMemory => self.demote_direct_arena_on_enomem(None),
-                ArenaMirrorStatus::Skipped => {
-                    // Ensure a peeked or overlapped retained entry is not left pinned under a live
-                    // VMA when eager mirroring is skipped or unmirrorable (e.g. mergeable
-                    // unwritten neighbor, PROT_NONE, PROT_EXEC, tmpfs, vvar, or GPU mapping).
-                    self.arena_evict_retained(start, v_end - start);
+        if is_accessible {
+            if self.ensure_arena_covers(v_end) == ArenaCover::Covered && self.direct_arena.is_some()
+            {
+                let status = if eager != 0 && !skip_eager_ro_anon {
+                    let v = &self.vmas[&start];
+                    self.arena_mirror_vma_range(start, v, start, start + eager, prefill_p)
+                } else {
+                    ArenaMirrorStatus::Skipped
+                };
+                match status {
+                    ArenaMirrorStatus::OutOfMemory => self.demote_direct_arena_on_enomem(None),
+                    ArenaMirrorStatus::Skipped => {
+                        // Ensure a peeked or overlapped retained entry is not left pinned under a
+                        // live VMA when eager mirroring is skipped or unmirrorable (e.g. mergeable
+                        // unwritten neighbor, PROT_EXEC, tmpfs, vvar, or GPU mapping).
+                        self.arena_evict_retained(start, v_end - start);
+                    }
+                    ArenaMirrorStatus::Mirrored if eager < v_end - start => {
+                        self.arena_evict_retained(start + eager, v_end - (start + eager));
+                    }
+                    ArenaMirrorStatus::Mirrored => {}
                 }
-                ArenaMirrorStatus::Mirrored if eager < v_end - start => {
-                    self.arena_evict_retained(start + eager, v_end - (start + eager));
-                }
-                ArenaMirrorStatus::Mirrored => {}
+            }
+        } else {
+            self.check_arena_reserved_end(v_end);
+            if self.direct_arena.is_some() {
+                self.arena_evict_retained(start, v_end - start);
             }
         }
         Ok(())
@@ -12001,13 +12164,26 @@ impl Mm {
             self.ro_changed = true;
         }
         let end = start + v.len;
+        let is_accessible = v.prot != 0;
         let prefill_p = v.prefill_prot();
         let eager = v.arena_eager_len(prefill_p);
         self.put_vma(start, v);
-        if self.ensure_arena_covers(end) == ArenaCover::Covered {
-            self.arena_evict_retained(start, end - start);
-            if eager != 0 {
-                self.arena_mirror_present_range_or_demote(start, start, start + eager, prefill_p);
+        if is_accessible {
+            if self.ensure_arena_covers(end) == ArenaCover::Covered {
+                self.arena_evict_retained(start, end - start);
+                if eager != 0 {
+                    self.arena_mirror_present_range_or_demote(
+                        start,
+                        start,
+                        start + eager,
+                        prefill_p,
+                    );
+                }
+            }
+        } else {
+            self.check_arena_reserved_end(end);
+            if self.direct_arena.is_some() {
+                self.arena_evict_retained(start, end - start);
             }
         }
         self.join_anon_vmas_at(start);
