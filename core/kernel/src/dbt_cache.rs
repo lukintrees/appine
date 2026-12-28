@@ -5851,13 +5851,16 @@ mod tests {
             let nhost = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
             let nrelocs = u32::from_le_bytes(buf[off + 16..off + 20].try_into().unwrap()) as usize;
             let nlinks = u32::from_le_bytes(buf[off + 20..off + 24].try_into().unwrap()) as usize;
-            let nfaults = u16::from_le_bytes(buf[off + 34..off + 36].try_into().unwrap()) as usize;
             let nfast_fixups =
                 u16::from_le_bytes(buf[off + 36..off + 38].try_into().unwrap()) as usize;
+            let nfault_words =
+                u16::from_le_bytes(buf[off + 38..off + 40].try_into().unwrap()) as usize;
             let flags = u32::from_le_bytes(buf[off + 44..off + 48].try_into().unwrap());
             out.push((pc, flags));
-            off +=
-                48 + 4 * (nguest + nhost + nrelocs) + 16 * nlinks + 8 * nfaults + 24 * nfast_fixups;
+            off += 48
+                + 4 * (nguest + nhost + nrelocs + nfault_words)
+                + 16 * nlinks
+                + 40 * nfast_fixups;
         }
         assert_eq!(off, buf.len());
         out

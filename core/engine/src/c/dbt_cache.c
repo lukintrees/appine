@@ -1959,7 +1959,7 @@ static struct dbt_disk_record record_from_template_entry(const struct template *
         .pc = t->pc, .nguest = t->nguest, .nhost = t->nhost, .nrelocs = t->nrelocs,
         .nlinks = t->nlinks, .copied = t->copied, .remapped = t->remapped,
         .memory = t->memory, .fallback = t->fallback, .grouped = t->grouped,
-        .nfaults = t->nfaults, .nfast_fixups = t->nfast_fixups,
+        .nfaults = t->nfaults, .nfast_fixups = t->nfast_fixups, .nfault_words = t->nfault_words,
         .flags = (t->fast_loops ? RECORD_FLAG_FAST_LOOP : 0) |
                  (t->ro_flags ? RECORD_FLAG_RO_FOLDED : 0) |
                  (t->relro.len ? RECORD_FLAG_RELRO_FOLDED : 0),
@@ -2793,19 +2793,23 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
     const struct appine_dbt_stats *after = x->st;
     unsigned nfaults = dbt_uses_arena(x->d) ? x->nfaults : 0;
     unsigned nfast_fixups = dbt_uses_arena(x->d) ? x->nfast_fixups : 0;
+    unsigned nfault_words = 0;
     for (unsigned i = 0; i < nfaults; i++) {
         int64_t rel = (int64_t)(x->faults[i].guest_pc - pc) >> 2;
         if (rel < INT32_MIN || rel > INT32_MAX || x->faults[i].word_off >= x->n ||
             (x->faults[i].flags & ~ARENA_FAULT_FLAGS_MASK))
             return;
+        nfault_words += dbt_arena_fault_encoded_words(x->faults[i].flags, x->faults[i].borrow_mask,
+                                                      (int32_t)rel);
     }
     uint32_t ro_flags = x->ro_folded ? x->ro_flags : 0;
     struct relro_dep relro =
         (x->ro_folded && x->ro_same_file && x->relro_dep.len) ? x->relro_dep : (struct relro_dep){0};
     uint64_t ro_key = (ro_flags || relro.len) && x->text_source ? dbt_source_id_hash(x->text_source) : 0;
-    size_t bytes = sizeof(struct template) + 4 * ((size_t)nguest + x->n + x->nrelocs + 4 * nlinks) +
-                   sizeof(struct dbt_disk_arena_fault) * nfaults +
-                   sizeof(struct appine_arena_fast_fixup) * nfast_fixups;
+    size_t bytes =
+        sizeof(struct template) +
+        4 * ((size_t)nguest + x->n + x->nrelocs + 4 * nlinks + nfault_words) +
+        sizeof(struct appine_arena_fast_fixup) * nfast_fixups;
     bytes = (bytes + 7) & ~(size_t)7;
     uint64_t h = template_hash(pc);
     unsigned idx = template_index_from_hash(h);
@@ -2838,6 +2842,7 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
             .nfaults = (uint16_t)nfaults,
             .nfast_fixups = (uint8_t)nfast_fixups,
             .fast_loops = (uint8_t)(after->fast_loops - before->fast_loops),
+            .nfault_words = (uint16_t)nfault_words,
         };
         memcpy(t->words, guest, 4 * nguest);
         memcpy(t->words + nguest, x->buf, 4 * x->n);
@@ -2850,15 +2855,10 @@ void dbt_template_store(uint64_t pc, const uint32_t *guest, uint32_t nguest, uin
             l[3] = (uint32_t)(links[i].pc >> 32);
         }
         uint8_t *tail = (uint8_t *)l;
-        for (unsigned i = 0; i < nfaults; i++, tail += sizeof(struct dbt_disk_arena_fault)) {
-            struct dbt_disk_arena_fault f = {
-                .word_off_flags = (uint16_t)(((uint16_t)x->faults[i].flags
-                                              << ARENA_DISK_FAULT_FLAGS_SHIFT) |
-                                             (x->faults[i].word_off & ARENA_DISK_FAULT_OFF_MASK)),
-                .borrow_mask = x->faults[i].borrow_mask,
-                .rel_pc_words = (int32_t)((int64_t)(x->faults[i].guest_pc - pc) >> 2),
-            };
-            memcpy(tail, &f, sizeof(f));
+        for (unsigned i = 0; i < nfaults; i++) {
+            int32_t rel = (int32_t)((int64_t)(x->faults[i].guest_pc - pc) >> 2);
+            tail += dbt_encode_arena_fault(tail, x->faults[i].word_off, x->faults[i].flags,
+                                           x->faults[i].borrow_mask, rel);
         }
         if (nfast_fixups) {
             memcpy(tail, x->fast_fixups, sizeof(struct appine_arena_fast_fixup) * nfast_fixups);

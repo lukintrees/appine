@@ -3994,10 +3994,12 @@ struct template {
     uint8_t fast_loops;
     bool shared; /* a shared block (its link stubs carry LINK_SHARED) */
     bool from_disk; /* true when imported from a persisted `.dbt` image */
+    uint16_t nfault_words; /* encoded u32 word count of Direct Arena faults (nfaults..2*nfaults) */
     struct relro_dep relro; /* content-hashed GNU_RELRO dependency, len == 0 when absent */
     /* Guest instruction words, host instruction words, relocations, links (4 words each, see
-     * struct link), and for Direct Arena profiles: dbt_disk_arena_fault[nfaults] (2 words each)
-     * followed by appine_arena_fast_fixup[nfast_fixups] (6 words each). */
+     * struct link), and for Direct Arena profiles: compact/extended Direct Arena fault stream
+     * (nfault_words u32 words: 1 word compact, 2 words extended) followed by
+     * appine_arena_fast_fixup[nfast_fixups] (10 words each). */
     uint32_t words[];
 };
 _Static_assert(sizeof(struct template) == 96, "compact struct template header");
@@ -4030,42 +4032,167 @@ void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t acc
 
 #define ARENA_DISK_FAULT_OFF_BITS 12u
 #define ARENA_DISK_FAULT_OFF_MASK ((1u << ARENA_DISK_FAULT_OFF_BITS) - 1u)
-#define ARENA_DISK_FAULT_FLAGS_SHIFT ARENA_DISK_FAULT_OFF_BITS
+#define ARENA_DISK_FAULT_FLAGS_SHIFT ARENA_DISK_FAULT_OFF_BITS /* bits [13:12] */
+#define ARENA_DISK_FAULT_EXT_BIT (1u << 14)                    /* bit 14: 0=4 B compact, 1=8 B ext */
+#define ARENA_DISK_FAULT_EXT_RSVD_BIT (1u << 15)               /* bit 15: reserved 0 when EXT=1 */
+#define ARENA_DISK_FAULT_COMPACT_SHIFT 15u
+#define ARENA_DISK_FAULT_COMPACT_REL_BITS 17u /* bits [31:15]: signed 17-bit rel_pc_words (±256 KiB) */
+#define ARENA_DISK_FAULT_COMPACT_REL_MIN (-(INT32_C(1) << (ARENA_DISK_FAULT_COMPACT_REL_BITS - 1)))
+#define ARENA_DISK_FAULT_COMPACT_REL_MAX ((INT32_C(1) << (ARENA_DISK_FAULT_COMPACT_REL_BITS - 1)) - 1)
+#define ARENA_DISK_FAULT_FAST_REL_BITS 10u    /* bits [24:15]: unsigned 10-bit rel_pc_words */
+#define ARENA_DISK_FAULT_FAST_REL_MASK ((1u << ARENA_DISK_FAULT_FAST_REL_BITS) - 1u)
+#define ARENA_DISK_FAULT_FAST_FX_SHIFT 25u    /* bits [30:25]: unsigned 6-bit fast_fixups index */
+#define ARENA_DISK_FAULT_FAST_FX_BITS 6u
+#define ARENA_DISK_FAULT_FAST_FX_MASK ((1u << ARENA_DISK_FAULT_FAST_FX_BITS) - 1u)
+#define ARENA_DISK_FAULT_FAST_RSVD_BIT (UINT32_C(1) << 31) /* bit 31: reserved 0 on compact fast */
+#define ARENA_DISK_FAULT_MAX_WORDS 2u
 #define ARENA_FAULT_FLAGS_MASK (ARENA_FAULT_WRITE | ARENA_FAULT_FAST_LOOP)
 
-/* Compact 8-byte Direct Arena fault-recovery entry serialized in templates and `.dbt` records:
- * - word_off_flags[11:0]  = host word offset from block start (< MAX_BLOCK_WORDS = 4096)
- * - word_off_flags[15:12] = ARENA_FAULT_* flags (bits 0..1; bits 2..3 reserved 0)
- * - borrow_mask           = borrowed host x0..x15 mask, or local fast_fixups index
- * - rel_pc_words          = signed word delta `(guest_pc - block_pc) / 4` (covers both normal
- *                           block insns [0..MAX_BLOCK_INSNS) and same-file inlined leaf BL ±128 MiB) */
-struct dbt_disk_arena_fault {
-    uint16_t word_off_flags;
-    uint16_t borrow_mask;
-    int32_t rel_pc_words;
-};
-_Static_assert(sizeof(struct dbt_disk_arena_fault) == 8, "compact disk arena fault layout");
+/* Variable-width (4-byte compact / 8-byte extended) Direct Arena fault-recovery stream serialized
+ * in templates and `.dbt` records (`nfault_words` u32 words for `nfaults` entries):
+ * - Compact standard (1 word, EXT=0, FAST_LOOP=0):
+ *     [11:0]  word_off (< MAX_BLOCK_WORDS = 4096)
+ *     [13:12] flags (ARENA_FAULT_WRITE, FAST_LOOP=0)
+ *     [14]    0 (compact)
+ *     [31:15] signed 17-bit rel_pc_words in [-65536, +65535] (borrow_mask == 0)
+ * - Compact fast-loop (1 word, EXT=0, FAST_LOOP=1):
+ *     [11:0]  word_off (< MAX_BLOCK_WORDS = 4096)
+ *     [13:12] flags (ARENA_FAULT_WRITE | ARENA_FAULT_FAST_LOOP)
+ *     [14]    0 (compact)
+ *     [24:15] unsigned 10-bit rel_pc_words in [0, 1023]
+ *     [30:25] unsigned 6-bit local fast_fixups index in [0, 63]
+ *     [31]    reserved 0
+ * - Extended (2 words, EXT=1 — canonical only when compact encoding does not fit):
+ *     w0[11:0]  word_off (< MAX_BLOCK_WORDS = 4096)
+ *     w0[13:12] flags (ARENA_FAULT_WRITE | ARENA_FAULT_FAST_LOOP)
+ *     w0[14]    1 (extended)
+ *     w0[15]    reserved 0
+ *     w0[31:16] full 16-bit borrow_mask / local fast_fixups index
+ *     w1[31:0]  full signed 32-bit rel_pc_words (`(guest_pc - block_pc) / 4`) */
 _Static_assert(MAX_BLOCK_WORDS <= (1u << ARENA_DISK_FAULT_OFF_BITS),
-               "block host word offset fits in dbt_disk_arena_fault");
+               "block host word offset fits in arena disk fault");
+_Static_assert(MAX_BLOCK_INSNS <= (1u << ARENA_DISK_FAULT_FAST_REL_BITS),
+               "block guest insn offset fits in compact fast-loop arena fault");
+_Static_assert(MAX_BLOCK_FAST_FIXUPS <= (1u << ARENA_DISK_FAULT_FAST_FX_BITS),
+               "MAX_BLOCK_FAST_FIXUPS fits in compact fast-loop arena fault");
+_Static_assert(MAX_BLOCK_FAULTS * ARENA_DISK_FAULT_MAX_WORDS <= UINT16_MAX,
+               "nfault_words fits in uint16_t");
+_Static_assert(ARENA_DISK_FAULT_COMPACT_SHIFT + ARENA_DISK_FAULT_COMPACT_REL_BITS == 32u &&
+                   ARENA_DISK_FAULT_COMPACT_SHIFT + ARENA_DISK_FAULT_FAST_REL_BITS ==
+                       ARENA_DISK_FAULT_FAST_FX_SHIFT &&
+                   ARENA_DISK_FAULT_FAST_FX_SHIFT + ARENA_DISK_FAULT_FAST_FX_BITS == 31u,
+               "compact arena fault bitfield layout");
 _Static_assert(sizeof(struct appine_arena_fast_fixup) == 40 &&
                    offsetof(struct appine_arena_fast_fixup, shift_slot) == 24,
                "appine_arena_fast_fixup wire layout");
+
+static inline bool dbt_arena_fault_is_compact(uint8_t flags, uint16_t borrow_mask,
+                                              int32_t rel_pc_words)
+{
+    if (flags & ARENA_FAULT_FAST_LOOP) {
+        return borrow_mask <= ARENA_DISK_FAULT_FAST_FX_MASK && rel_pc_words >= 0 &&
+               (uint32_t)rel_pc_words <= ARENA_DISK_FAULT_FAST_REL_MASK;
+    }
+    return borrow_mask == 0 && rel_pc_words >= ARENA_DISK_FAULT_COMPACT_REL_MIN &&
+           rel_pc_words <= ARENA_DISK_FAULT_COMPACT_REL_MAX;
+}
+
+static inline unsigned dbt_arena_fault_encoded_words(uint8_t flags, uint16_t borrow_mask,
+                                                     int32_t rel_pc_words)
+{
+    return dbt_arena_fault_is_compact(flags, borrow_mask, rel_pc_words) ? 1u : 2u;
+}
+
+static inline size_t dbt_encode_arena_fault(uint8_t *dst, uint16_t word_off, uint8_t flags,
+                                            uint16_t borrow_mask, int32_t rel_pc_words)
+{
+    uint32_t base = (word_off & ARENA_DISK_FAULT_OFF_MASK) |
+                    (((uint32_t)flags & ARENA_FAULT_FLAGS_MASK) << ARENA_DISK_FAULT_FLAGS_SHIFT);
+    if (dbt_arena_fault_is_compact(flags, borrow_mask, rel_pc_words)) {
+        uint32_t w0;
+        if (flags & ARENA_FAULT_FAST_LOOP) {
+            w0 = base | ((uint32_t)rel_pc_words << ARENA_DISK_FAULT_COMPACT_SHIFT) |
+                 ((uint32_t)borrow_mask << ARENA_DISK_FAULT_FAST_FX_SHIFT);
+        } else {
+            w0 = base | ((uint32_t)rel_pc_words << ARENA_DISK_FAULT_COMPACT_SHIFT);
+        }
+        memcpy(dst, &w0, sizeof(w0));
+        return sizeof(w0);
+    }
+    uint32_t w0 = base | ARENA_DISK_FAULT_EXT_BIT | ((uint32_t)borrow_mask << 16);
+    uint32_t w1 = (uint32_t)rel_pc_words;
+    memcpy(dst, &w0, sizeof(w0));
+    memcpy(dst + 4, &w1, sizeof(w1));
+    return 8u;
+}
+
+struct dbt_arena_fault_decoded {
+    uint16_t word_off;
+    uint16_t borrow_mask;
+    uint8_t flags;
+    int32_t rel_pc_words;
+};
+
+static inline struct dbt_arena_fault_decoded dbt_decode_arena_fault_compact(uint32_t w0)
+{
+    uint8_t fl = (uint8_t)((w0 >> ARENA_DISK_FAULT_FLAGS_SHIFT) & ARENA_FAULT_FLAGS_MASK);
+    struct dbt_arena_fault_decoded d = {
+        .word_off = (uint16_t)(w0 & ARENA_DISK_FAULT_OFF_MASK),
+        .flags = fl,
+    };
+    if (UNLIKELY(fl & ARENA_FAULT_FAST_LOOP)) {
+        d.rel_pc_words =
+            (int32_t)((w0 >> ARENA_DISK_FAULT_COMPACT_SHIFT) & ARENA_DISK_FAULT_FAST_REL_MASK);
+        d.borrow_mask =
+            (uint16_t)((w0 >> ARENA_DISK_FAULT_FAST_FX_SHIFT) & ARENA_DISK_FAULT_FAST_FX_MASK);
+    } else {
+        d.rel_pc_words = (int32_t)sext(w0 >> ARENA_DISK_FAULT_COMPACT_SHIFT,
+                                       ARENA_DISK_FAULT_COMPACT_REL_BITS);
+    }
+    return d;
+}
+
+static inline struct dbt_arena_fault_decoded dbt_decode_arena_fault_ext(uint32_t w0, uint32_t w1)
+{
+    return (struct dbt_arena_fault_decoded){
+        .word_off = (uint16_t)(w0 & ARENA_DISK_FAULT_OFF_MASK),
+        .borrow_mask = (uint16_t)(w0 >> 16),
+        .flags = (uint8_t)((w0 >> ARENA_DISK_FAULT_FLAGS_SHIFT) & ARENA_FAULT_FLAGS_MASK),
+        .rel_pc_words = (int32_t)w1,
+    };
+}
+
+static inline struct dbt_arena_fault_decoded dbt_decode_arena_fault_next(const uint8_t **fp,
+                                                                         bool all_compact)
+{
+    const uint8_t *p = *fp;
+    uint32_t w0;
+    memcpy(&w0, p, sizeof(w0));
+    if (LIKELY(all_compact || !(w0 & ARENA_DISK_FAULT_EXT_BIT))) {
+        *fp = p + 4;
+        return dbt_decode_arena_fault_compact(w0);
+    }
+    uint32_t w1;
+    memcpy(&w1, p + 4, sizeof(w1));
+    *fp = p + 8;
+    return dbt_decode_arena_fault_ext(w0, w1);
+}
 
 struct dbt_disk_record {
     uint64_t pc;
     uint32_t nguest, nhost, nrelocs, nlinks;
     uint16_t copied, remapped, memory, fallback;
-    uint16_t grouped, nfaults, nfast_fixups, reserved;
+    uint16_t grouped, nfaults, nfast_fixups, nfault_words;
     uint32_t reserved2, flags;
 };
 _Static_assert(sizeof(struct dbt_disk_record) == 48 &&
+                   offsetof(struct dbt_disk_record, nfault_words) == 38 &&
                    offsetof(struct dbt_disk_record, flags) == 44,
                "disk record layout");
 
 static inline size_t dbt_record_words_bytes(const struct dbt_disk_record *e)
 {
-    return 4u * ((size_t)e->nguest + e->nhost + e->nrelocs + 4u * e->nlinks) +
-           sizeof(struct dbt_disk_arena_fault) * e->nfaults +
+    return 4u * ((size_t)e->nguest + e->nhost + e->nrelocs + 4u * e->nlinks + e->nfault_words) +
            sizeof(struct appine_arena_fast_fixup) * e->nfast_fixups;
 }
 
@@ -4096,7 +4223,7 @@ static inline const uint8_t *dbt_record_arena_faults(const struct dbt_disk_recor
 static inline const uint8_t *dbt_record_arena_fast_fixups(const struct dbt_disk_record *e,
                                                           const uint8_t *words)
 {
-    return dbt_record_arena_faults(e, words) + sizeof(struct dbt_disk_arena_fault) * e->nfaults;
+    return dbt_record_arena_faults(e, words) + 4u * (size_t)e->nfault_words;
 }
 
 static inline void dbt_decode_arena_faults(uint64_t block_pc, const struct dbt_disk_record *e,
@@ -4104,13 +4231,13 @@ static inline void dbt_decode_arena_faults(uint64_t block_pc, const struct dbt_d
                                            struct appine_arena_fast_fixup *out_fixups)
 {
     const uint8_t *fp = dbt_record_arena_faults(e, words);
-    for (unsigned i = 0; i < e->nfaults; i++, fp += sizeof(struct dbt_disk_arena_fault)) {
-        struct dbt_disk_arena_fault f;
-        memcpy(&f, fp, sizeof(f));
+    const bool all_compact = e->nfault_words == e->nfaults;
+    for (unsigned i = 0; i < e->nfaults; i++) {
+        struct dbt_arena_fault_decoded f = dbt_decode_arena_fault_next(&fp, all_compact);
         out_faults[i] = (struct xlate_fault){
-            .word_off = (uint16_t)(f.word_off_flags & ARENA_DISK_FAULT_OFF_MASK),
+            .word_off = f.word_off,
             .borrow_mask = f.borrow_mask,
-            .flags = (uint8_t)(f.word_off_flags >> ARENA_DISK_FAULT_FLAGS_SHIFT),
+            .flags = f.flags,
             .guest_pc = (uint64_t)((int64_t)block_pc + (int64_t)f.rel_pc_words * 4),
         };
     }
@@ -4141,21 +4268,19 @@ static inline void dbt_stage_arena_faults_raw(struct appine_dbt *d, uint32_t bas
     if (out + e->nfaults > ARENA_FAULT_MAX)
         appine_guard_fail();
     const uint8_t *fp = dbt_record_arena_faults(e, words);
-    for (unsigned j = 0; j < e->nfaults; j++, fp += sizeof(struct dbt_disk_arena_fault)) {
-        struct dbt_disk_arena_fault f;
-        memcpy(&f, fp, sizeof(f));
-        uint16_t word_off = (uint16_t)(f.word_off_flags & ARENA_DISK_FAULT_OFF_MASK);
-        uint8_t flags = (uint8_t)(f.word_off_flags >> ARENA_DISK_FAULT_FLAGS_SHIFT);
-        uint32_t host_off = base_off + word_off;
+    const bool all_compact = e->nfault_words == e->nfaults;
+    for (unsigned j = 0; j < e->nfaults; j++) {
+        struct dbt_arena_fault_decoded f = dbt_decode_arena_fault_next(&fp, all_compact);
+        uint32_t host_off = base_off + f.word_off;
         if (j == 0 && out > 0 && host_off <= d->arena_faults[out - 1].host_word_off)
             appine_guard_fail();
         uint16_t bm = f.borrow_mask;
-        if (flags & ARENA_FAULT_FAST_LOOP)
+        if (UNLIKELY(f.flags & ARENA_FAULT_FAST_LOOP))
             bm = (uint16_t)(fx_base + bm);
         d->arena_faults[out++] = (struct appine_arena_fault_entry){
             .host_word_off = host_off,
             .borrow_mask = bm,
-            .flags = flags,
+            .flags = f.flags,
             .pad = 0,
             .guest_pc = (uint64_t)((int64_t)e->pc + (int64_t)f.rel_pc_words * 4),
         };

@@ -140,7 +140,7 @@ static void disk_buf_trim_tail(uint8_t *buf, size_t cap, size_t used_len)
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Tier 1 requires little-endian AArch64");
 
-#define DISK_VERSION 3u
+#define DISK_VERSION 4u
 
 struct disk_header {
     char magic[8];
@@ -662,22 +662,37 @@ static bool valid_arena_meta(const struct record *e, const uint8_t *words, unsig
                              const struct appine_dbt_source *s, const struct regs *r)
 {
     if (!regs_uses_arena(r))
-        return e->nfaults == 0 && e->nfast_fixups == 0;
+        return e->nfaults == 0 && e->nfault_words == 0 && e->nfast_fixups == 0;
     if (e->nfast_fixups && (!e->nfaults || !(e->flags & RECORD_FLAG_FAST_LOOP)))
         return false;
     const uint8_t *fp = dbt_record_arena_faults(e, words);
     uint16_t prev_off = 0;
-    for (unsigned k = 0; k < e->nfaults; k++, fp += sizeof(struct dbt_disk_arena_fault)) {
-        struct dbt_disk_arena_fault f;
-        memcpy(&f, fp, sizeof(f));
-        uint16_t word_off = (uint16_t)(f.word_off_flags & ARENA_DISK_FAULT_OFF_MASK);
-        uint8_t flags = (uint8_t)(f.word_off_flags >> ARENA_DISK_FAULT_FLAGS_SHIFT);
-        if ((flags & ~ARENA_FAULT_FLAGS_MASK) || word_off < body_off || word_off >= e->nhost)
+    unsigned wpos = 0;
+    for (unsigned k = 0; k < e->nfaults; k++) {
+        if (wpos >= e->nfault_words)
             return false;
-        if (k > 0 && word_off <= prev_off)
+        uint32_t w0 = read32(fp + 4 * (size_t)wpos);
+        struct dbt_arena_fault_decoded f;
+        if (w0 & ARENA_DISK_FAULT_EXT_BIT) {
+            if ((w0 & ARENA_DISK_FAULT_EXT_RSVD_BIT) || wpos + 1 >= e->nfault_words)
+                return false;
+            f = dbt_decode_arena_fault_ext(w0, read32(fp + 4 * (size_t)(wpos + 1)));
+            wpos += 2;
+            /* Reject non-canonical extended entries that fit in 1-word compact form. */
+            if (dbt_arena_fault_is_compact(f.flags, f.borrow_mask, f.rel_pc_words))
+                return false;
+        } else {
+            f = dbt_decode_arena_fault_compact(w0);
+            if ((f.flags & ARENA_FAULT_FAST_LOOP) && (w0 & ARENA_DISK_FAULT_FAST_RSVD_BIT))
+                return false;
+            wpos += 1;
+        }
+        if (f.word_off < body_off || f.word_off >= e->nhost)
             return false;
-        prev_off = word_off;
-        if (flags & ARENA_FAULT_FAST_LOOP) {
+        if (k > 0 && f.word_off <= prev_off)
+            return false;
+        prev_off = f.word_off;
+        if (f.flags & ARENA_FAULT_FAST_LOOP) {
             if (!(e->flags & RECORD_FLAG_FAST_LOOP) || f.borrow_mask >= e->nfast_fixups)
                 return false;
         }
@@ -693,6 +708,8 @@ static bool valid_arena_meta(const struct record *e, const uint8_t *words, unsig
                 return false;
         }
     }
+    if (wpos != e->nfault_words)
+        return false;
     const uint8_t *fxp = dbt_record_arena_fast_fixups(e, words);
     for (unsigned k = 0; k < e->nfast_fixups; k++, fxp += sizeof(struct appine_arena_fast_fixup)) {
         struct appine_arena_fast_fixup fx;
@@ -726,8 +743,10 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
 {
     if ((e->pc & 3) || !e->nguest || e->nguest > MAX_BLOCK_INSNS || !contains(s, e->pc, e->nguest) ||
         e->nhost < ENTRY_CHECK_WORDS + 1 || e->nhost > MAX_BLOCK_WORDS ||
-        e->nrelocs > MAX_RELOCS || e->nlinks > MAX_LINKS || e->reserved || e->reserved2 ||
+        e->nrelocs > MAX_RELOCS || e->nlinks > MAX_LINKS || e->reserved2 ||
         e->nfaults > MAX_BLOCK_FAULTS || e->nfast_fixups > MAX_BLOCK_FAST_FIXUPS ||
+        e->nfault_words < e->nfaults ||
+        e->nfault_words > ARENA_DISK_FAULT_MAX_WORDS * e->nfaults ||
         words_bytes(e) > available || (e->flags & ~RECORD_FLAGS_MASK) ||
         (e->flags & (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD)) ==
             (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD) ||
@@ -996,6 +1015,7 @@ int appine_dbt_import_templates(const uint8_t *buf, size_t len, const struct app
             .grouped = (uint16_t)e->grouped,
             .nfaults = e->nfaults, .nfast_fixups = (uint8_t)e->nfast_fixups,
             .fast_loops = fl ? 1u : 0u,
+            .nfault_words = e->nfault_words,
         };
         memcpy(t->words, item.words, words_bytes(&item.e));
         dbt_publish_template(t);
@@ -1676,7 +1696,7 @@ bool appine_dbt_source_has_blocks(struct appine_dbt *d, const struct appine_dbt_
 
 #define MAX_RECORD_BYTES                                                                         \
     (sizeof(struct record) + 4u * (MAX_BLOCK_INSNS + MAX_BLOCK_WORDS + MAX_RELOCS + 4u * MAX_LINKS) + \
-     sizeof(struct dbt_disk_arena_fault) * MAX_BLOCK_FAULTS +                                    \
+     4u * ARENA_DISK_FAULT_MAX_WORDS * MAX_BLOCK_FAULTS +                                        \
      sizeof(struct appine_arena_fast_fixup) * MAX_BLOCK_FAST_FIXUPS)
 
 #define DISK_BUF_GROW_STEP ((size_t)16 << 20)
