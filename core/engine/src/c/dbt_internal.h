@@ -3770,6 +3770,9 @@ void dbt_emit_tlb_check_known(struct xlate *x, uint64_t pc, uint64_t addr, unsig
                               unsigned fail);
 void dbt_emit_tlb_check_known_reg(struct xlate *x, uint64_t pc, unsigned addr_reg, uint64_t addr,
                                   unsigned bytes, bool write, unsigned fail);
+void dbt_emit_arena_addr_tlb(struct xlate *x, unsigned addr_reg, uint64_t pc, bool skip_check,
+                             int32_t tlb_off, unsigned tlb_bytes, bool write, bool is_sp_base,
+                             bool dst_t1, uint8_t fail);
 bool dbt_known_address(const struct xlate *x, unsigned rn, int64_t imm, unsigned bytes, uint64_t *addr);
 bool dbt_emit_address_imm_reg(struct xlate *x, unsigned base, int64_t imm, unsigned bytes,
                               bool in_granule, unsigned *addr_reg);

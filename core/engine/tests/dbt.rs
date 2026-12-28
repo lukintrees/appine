@@ -19353,5 +19353,375 @@ fn direct_arena_sp_t1_preserves_heap_base_and_high_va_sp_stub() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_multi_base_grouping_guard_ungroup_and_fault_precision() {
+    use appine_engine::{ARENA_SEG_SHIFT, ArenaSeg, ArenaSegRev, ArenaSegTable};
+
+    let _g = lock_pool();
+    if !Dbt::is_supported() || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as i64 {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const WIN_4G: u64 = 4 << 30;
+    const WIN0_DATA: u64 = 0x2000_0000;
+    const SEG_A_GVA: u64 = 0x08_0000_0000;
+    const SEG_B_GVA: u64 = 0x10_0000_0000;
+    // Unmirrored high-VA pages (not in seg_table) to exercise Layer 1 Soft-TLB in Direct Arena groups.
+    const HIGH_SP_GVA: u64 = 0x40_0000_0000;
+    const HIGH_RO_GVA: u64 = 0x44_0000_0000;
+
+    let win = DirectArenaReservation::reserve_sized(WIN_4G as usize);
+    let seg_a = TestSparseWin::new();
+    let seg_b = TestSparseWin::new();
+    let mut seg_table = Box::new(ArenaSegTable::new());
+    let mut revs = Vec::new();
+    for (gva, sw) in [(SEG_A_GVA, &seg_a), (SEG_B_GVA, &seg_b)] {
+        let tag = gva >> ARENA_SEG_SHIFT;
+        let delta = sw.host_base.wrapping_sub(gva);
+        seg_table.slots[ArenaSegTable::hash_index(tag)] = ArenaSeg { tag, delta };
+        revs.push(ArenaSegRev {
+            host_base: sw.host_base,
+            delta,
+        });
+    }
+    revs.sort_by_key(|r| r.host_base);
+    for (i, r) in revs.iter().enumerate() {
+        seg_table.rev[i] = *r;
+    }
+    seg_table.active = revs.len() as u32;
+
+    let win0_mem = SharedMemfd::new(c"da-grp-w0", 2);
+    let seg_a_mem = SharedMemfd::new(c"da-grp-a", 1);
+    let seg_b_mem = SharedMemfd::new(c"da-grp-b", 1);
+    let high_sp_mem = SharedMemfd::new(c"da-grp-sp", 1);
+    let high_ro_mem = SharedMemfd::new(c"da-grp-ro", 1);
+
+    let rw_host = libc::PROT_READ | libc::PROT_WRITE;
+    win.mirror_fd(WIN0_DATA, (PAGE_SIZE as usize) * 2, win0_mem.fd, 0, rw_host);
+    seg_a.mirror_fd(0, PAGE_SIZE as usize, seg_a_mem.fd, 0, rw_host);
+    seg_b.mirror_fd(0, PAGE_SIZE as usize, seg_b_mem.fd, 0, rw_host);
+
+    let write_u64 = |ptr: *mut u8, off: usize, val: u64| unsafe {
+        ptr.add(off).cast::<u64>().write_volatile(val);
+    };
+    let read_u64 = |ptr: *mut u8, off: usize| unsafe { ptr.add(off).cast::<u64>().read_volatile() };
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let mut g = Guest::new();
+        let rw = prot::READ | prot::WRITE;
+        unsafe {
+            g.mmu
+                .map(WIN0_DATA, win0_mem.page_non_null(0), PAGE_SIZE * 2, rw)
+                .unwrap();
+            g.mmu
+                .map(SEG_A_GVA, seg_a_mem.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(SEG_B_GVA, seg_b_mem.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(HIGH_SP_GVA, high_sp_mem.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(
+                    HIGH_RO_GVA,
+                    high_ro_mem.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ,
+                )
+                .unwrap();
+        }
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert!(unsafe { dbt.set_arena(win.base, WIN_4G) });
+        assert!(unsafe { dbt.set_arena_segs(&*seg_table) });
+
+        // 1. Alternating high-VA Layer 2 bases (Seg A + Seg B) + affine alias + stolen base reg:
+        //    verifies multi-base dbt_groups[] caching, insns_grouped > 0, and 0 Tier 0 exits.
+        write_u64(seg_a_mem.page_ptr(0), 0, 0xaaaa_0001);
+        write_u64(seg_a_mem.page_ptr(0), 8, 0xaaaa_0002);
+        write_u64(seg_a_mem.page_ptr(0), 72, 0xaaaa_0003);
+        write_u64(seg_b_mem.page_ptr(0), 0, 0);
+        write_u64(seg_b_mem.page_ptr(0), 8, 0);
+        write_u64(seg_b_mem.page_ptr(0), 16, 0);
+        write_u64(win0_mem.page_ptr(0), 8, 0xbbbb_0001);
+        write_u64(win0_mem.page_ptr(0), 16, 0xbbbb_0002);
+
+        let stolen_r: u32 = match regs {
+            DbtRegs::DefaultArena => 25, // ARENA_BASE
+            DbtRegs::GoArena => 19,      // ARENA_MASK
+            _ => unreachable!(),
+        };
+        let prog1 = CODE;
+        g.code(
+            prog1,
+            &[
+                0xf940_0003,                   // ldr x3, [x0, #0]    (Seg A group leader)
+                0xf900_0023,                   // str x3, [x1, #0]    (Seg B group leader)
+                0x9101_0002,                   // add x2, x0, #64     (affine alias of x0)
+                0xf940_0404,                   // ldr x4, [x0, #8]    (Seg A group member)
+                0xf940_0409 | (stolen_r << 5), // ldr x9, [xStolen, #8] (stolen base group leader)
+                0xf900_0424,                   // str x4, [x1, #8]    (Seg B group member)
+                0xf940_0445,                   // ldr x5, [x2, #8]    (Seg A affine alias member)
+                0xf940_080a | (stolen_r << 5), // ldr x10, [xStolen, #16] (stolen base group member)
+                0xf900_0825,                   // str x5, [x1, #16]   (Seg B group member)
+                SVC,
+            ],
+        );
+        let grp0 = dbt.stats().insns_grouped;
+        let interps0 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog1;
+            st.sp = WIN0_DATA + PAGE_SIZE;
+            st.x[0] = SEG_A_GVA;
+            st.x[1] = SEG_B_GVA;
+            st.x[stolen_r as usize] = WIN0_DATA;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 0), 0xaaaa_0001);
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 8), 0xaaaa_0002);
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 16), 0xaaaa_0003);
+        assert_eq!(g.cpu.state().x[9], 0xbbbb_0001);
+        assert_eq!(g.cpu.state().x[10], 0xbbbb_0002);
+        assert!(
+            dbt.stats().insns_grouped >= grp0 + 5,
+            "{regs:?} expected >= 5 grouped members across Seg A, Seg B, alias, and stolen base, got {}",
+            dbt.stats().insns_grouped - grp0
+        );
+        assert_eq!(dbt.stats().exits_interp, interps0);
+
+        // 2. Forced guard-band anchoring (> 32 KiB offset via LDR Q at #40960 / #40976):
+        //    x0 points 40960 B *below* SEG_A_GVA (outside Seg A!), so only anchoring at
+        //    T0 = x0 + 40960 lands inside Seg A and succeeds with 0 Tier 0 exits.
+        write_u64(seg_a_mem.page_ptr(0), 0, 0x1111_2222_3333_4444);
+        write_u64(seg_a_mem.page_ptr(0), 8, 0x5555_6666_7777_8888);
+        write_u64(seg_a_mem.page_ptr(0), 16, 0x9999_aaaa_bbbb_cccc);
+        write_u64(seg_a_mem.page_ptr(0), 24, 0xdddd_eeee_ffff_0000);
+        let prog2 = CODE + 0x80;
+        g.code(
+            prog2,
+            &[
+                0x3de8_0000, // ldr q0, [x0, #40960]
+                0x3de8_0401, // ldr q1, [x0, #40976]
+                0x3d80_0020, // str q0, [x1, #0]
+                0x3d80_0421, // str q1, [x1, #16]
+                SVC,
+            ],
+        );
+        let grp1 = dbt.stats().insns_grouped;
+        let interps1 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog2;
+            st.x[0] = SEG_A_GVA - 40960;
+            st.x[1] = SEG_B_GVA;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 0), 0x1111_2222_3333_4444);
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 8), 0x5555_6666_7777_8888);
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 16), 0x9999_aaaa_bbbb_cccc);
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 24), 0xdddd_eeee_ffff_0000);
+        assert!(dbt.stats().insns_grouped >= grp1 + 2);
+        assert_eq!(dbt.stats().exits_interp, interps1);
+
+        // 3. All 8 dbt_groups[] slots live (x0..x7 -> slots 0..7) with an interleaved ungrouped
+        //    high-VA SP access: verifies `!(active_groups & (1 << 7))` prevents dst_t1 from
+        //    clobbering slot 7 in cpu->dbt_groups[7].
+        for i in 0..8usize {
+            write_u64(seg_a_mem.page_ptr(0), i * 16, 0x100 + i as u64);
+            write_u64(seg_a_mem.page_ptr(0), i * 16 + 8, 0x200 + i as u64);
+        }
+        let prog3 = CODE + 0x100;
+        let mut insns3 = Vec::new();
+        for r in 0..8u32 {
+            insns3.push(0xf940_0008 | (r << 5)); // ldr x8, [xR, #0]
+        }
+        insns3.push(0xf900_0be8); // str x8, [sp, #16] (single ungrouped high-VA SP store)
+        for r in 0..8u32 {
+            insns3.push(0xf940_0400 | (r << 5) | (8 + r)); // ldr x(8+R), [xR, #8]
+        }
+        insns3.push(SVC);
+        g.code(prog3, &insns3);
+        let interps2 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog3;
+            st.sp = HIGH_SP_GVA + 0x100;
+            for r in 0..8usize {
+                st.x[r] = SEG_A_GVA + (r as u64) * 16;
+            }
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        for r in 0..8usize {
+            assert_eq!(
+                g.cpu.state().x[8 + r],
+                0x200 + r as u64,
+                "{regs:?} slot {r} corrupted by interleaved ungrouped high-VA SP"
+            );
+        }
+        assert_eq!(read_u64(high_sp_mem.page_ptr(0), 0x110), 0x107);
+        assert_eq!(dbt.stats().exits_interp, interps2);
+
+        // 4. M_REG group on high-VA Seg A (ldr + str sharing [x0, x7, lsl #3]).
+        write_u64(seg_a_mem.page_ptr(0), 64, 0x4242_4242);
+        let prog4 = CODE + 0x200;
+        g.code(
+            prog4,
+            &[
+                0xf867_7806, // ldr x6, [x0, x7, lsl #3]
+                0x9100_04c6, // add x6, x6, #1
+                0xf827_7806, // str x6, [x0, x7, lsl #3]
+                SVC,
+            ],
+        );
+        let grp3 = dbt.stats().insns_grouped;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog4;
+            st.x[0] = SEG_A_GVA;
+            st.x[7] = 8;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(read_u64(seg_a_mem.page_ptr(0), 64), 0x4242_4243);
+        assert!(dbt.stats().insns_grouped > grp3);
+
+        // 5. Layer 1 Soft-TLB two-strike R_UNGROUP recovery on unmirrored RO high-VA page when a
+        //    conditionally-skipped write member makes g->write == true.
+        write_u64(high_ro_mem.page_ptr(0), 0, 0xface_b00c);
+        let prog5 = CODE + 0x280;
+        g.code(
+            prog5,
+            &[
+                0xf940_0003, // ldr x3, [x0, #0]  (read from unmirrored RO page)
+                0xb400_0041, // cbz x1, +8        (skip write when x1 == 0)
+                0xf900_0403, // str x3, [x0, #8]  (makes group g->write == true)
+                SVC,
+            ],
+        );
+        for iter in 0..3 {
+            let before_interp = dbt.stats().exits_interp;
+            {
+                let st = g.cpu.state_mut();
+                st.pc = prog5;
+                st.x[0] = HIGH_RO_GVA;
+                st.x[1] = 0;
+                st.x[3] = 0;
+            }
+            assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+            assert_eq!(g.cpu.state().x[3], 0xface_b00c);
+            if iter < 2 {
+                assert!(
+                    dbt.stats().exits_interp > before_interp,
+                    "{regs:?} iter {iter} should hit R_UNGROUP on RO Layer 1 page"
+                );
+            } else {
+                assert_eq!(
+                    dbt.stats().exits_interp,
+                    before_interp,
+                    "{regs:?} third run after two-strike ungroup must stay in JIT"
+                );
+            }
+        }
+
+        // 6. Exact fault precision and LDP Rt == Rn preservation in a spilled Direct Arena group
+        //    crossing from mapped Seg A page 0 into unmapped Seg A page 1.
+        write_u64(seg_a_mem.page_ptr(0), PAGE_SIZE as usize - 16, 0x7777_8888);
+        write_u64(seg_a_mem.page_ptr(0), PAGE_SIZE as usize - 8, 0x9999_aaaa);
+        write_u64(seg_b_mem.page_ptr(0), 0, 0);
+        let prog6 = CODE + 0x300;
+        g.code(
+            prog6,
+            &[
+                0xf85f_8003, // ldur x3, [x0, #-8]   (Seg A group leader)
+                0xf900_0023, // str x3, [x1, #0]     (interleaved Seg B store -> forces spill)
+                0xa940_1000, // ldp x0, x4, [x0, #0] (crosses into unmapped page; Rt == Rn!)
+                SVC,
+            ],
+        );
+        let cross_base = SEG_A_GVA + PAGE_SIZE - 8;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog6;
+            st.x[0] = cross_base;
+            st.x[1] = SEG_B_GVA;
+            st.x[3] = 0;
+            st.x[4] = 0x5555;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: SEG_A_GVA + PAGE_SIZE,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} grouped LDP crossing into unmapped Seg A page 1 must fault precisely"
+        );
+        assert_eq!(g.cpu.state().pc, prog6 + 8);
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 0), 0x7777_8888);
+        assert_eq!(
+            g.cpu.state().x[0],
+            cross_base,
+            "{regs:?} grouped LDP Rt == Rn must preserve Rn on page-crossing fault"
+        );
+        assert_eq!(g.cpu.state().x[4], 0x5555);
+
+        // 7. Compile-time constant group (`g->known`, < 4 GiB Window 0 unchecked fast path via
+        //    ADRP + ADD) interleaved with a Seg B store: verifies lead->rn reuse and 0 exits.
+        let win0_code_page = WIN0_DATA + PAGE_SIZE;
+        let prog7 = win0_code_page + 0x100;
+        write_u64(win0_mem.page_ptr(1), 0, 0xcafe_0001);
+        write_u64(win0_mem.page_ptr(1), 8, 0xcafe_0002);
+        write_u64(seg_b_mem.page_ptr(0), 0, 0);
+        write_u64(seg_b_mem.page_ptr(0), 8, 0);
+        unsafe {
+            // Re-map WIN0_DATA + PAGE_SIZE as RWX so ADRP x0, #0 points into Window 0 data.
+            g.mmu.unmap(win0_code_page, PAGE_SIZE).unwrap();
+            g.mmu
+                .map(
+                    win0_code_page,
+                    win0_mem.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE | prot::EXEC,
+                )
+                .unwrap();
+        }
+        let prog7_insns: [u32; 6] = [
+            0x9000_0000, // adrp x0, #0          (x0 = win0_code_page < 4 GiB)
+            0xf940_0003, // ldr x3, [x0, #0]     (g->known Window 0 group leader, delta == 0)
+            0xf900_0023, // str x3, [x1, #0]     (interleaved Seg B store -> forces spill)
+            0xf940_0404, // ldr x4, [x0, #8]     (g->known group member)
+            0xf900_0424, // str x4, [x1, #8]
+            SVC,
+        ];
+        for (i, &w) in prog7_insns.iter().enumerate() {
+            unsafe {
+                win0_mem
+                    .page_ptr(1)
+                    .add(0x100 + i * 4)
+                    .cast::<u32>()
+                    .write_volatile(w);
+            }
+        }
+        let grp7 = dbt.stats().insns_grouped;
+        let interps7 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog7;
+            st.x[1] = SEG_B_GVA;
+            st.x[3] = 0;
+            st.x[4] = 0;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 0), 0xcafe_0001);
+        assert_eq!(read_u64(seg_b_mem.page_ptr(0), 8), 0xcafe_0002);
+        assert!(dbt.stats().insns_grouped >= grp7 + 2);
+        assert_eq!(dbt.stats().exits_interp, interps7);
+    }
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

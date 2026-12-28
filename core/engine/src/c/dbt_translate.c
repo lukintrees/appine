@@ -483,9 +483,9 @@ static inline void kill_rd_state(struct xlate *x, unsigned rd, bool writes_sp)
  * (slim Layer 1 when `is_sp_base`, else Layer 2 sparse-segment probe + Layer 1 Soft-TLB) for
  * `[addr_reg + tlb_off, addr_reg + tlb_off + tlb_bytes)`, reconstructing `dst = addend + addr_reg`
  * and rejoining at `here(x) + 2` (the hardware load/store right after `add dst, addr_reg, ARENA_BASE`). */
-static void emit_arena_addr_tlb(struct xlate *x, unsigned addr_reg, uint64_t pc, bool skip_check,
-                                int32_t tlb_off, unsigned tlb_bytes, bool write, bool is_sp_base,
-                                bool dst_t1)
+void dbt_emit_arena_addr_tlb(struct xlate *x, unsigned addr_reg, uint64_t pc, bool skip_check,
+                             int32_t tlb_off, unsigned tlb_bytes, bool write, bool is_sp_base,
+                             bool dst_t1, uint8_t fail)
 {
     unsigned dst = dst_t1 ? T1 : T2;
     if (!dst_t1)
@@ -505,7 +505,7 @@ static void emit_arena_addr_tlb(struct xlate *x, unsigned addr_reg, uint64_t pc,
                                                 .write = write,
                                                 .is_sp = is_sp_base,
                                                 .dst_t1 = dst_t1,
-                                                .fail = R_INTERP,
+                                                .fail = fail,
                                                 .base_reg = (uint8_t)addr_reg};
         if (x->nfixups < MAX_FIXUPS)
             x->fixups[x->nfixups] = (struct fixup){here(x), FIX_IMM19, x->nstubs};
@@ -517,6 +517,14 @@ static void emit_arena_addr_tlb(struct xlate *x, unsigned addr_reg, uint64_t pc,
         dbt_tmp_kill(x, T1);
     }
     emit(x, enc_add_lsl(dst, addr_reg, ARENA_BASE, 0));
+}
+
+static inline void emit_arena_addr_tlb(struct xlate *x, unsigned addr_reg, uint64_t pc,
+                                       bool skip_check, int32_t tlb_off, unsigned tlb_bytes,
+                                       bool write, bool is_sp_base, bool dst_t1)
+{
+    dbt_emit_arena_addr_tlb(x, addr_reg, pc, skip_check, tlb_off, tlb_bytes, write, is_sp_base,
+                            dst_t1, R_INTERP);
 }
 
 /* Emit pre-/post-index base writeback (runs strictly after the access for exact fault precision). */
@@ -632,6 +640,8 @@ static void arena_scan_t2_span(const struct xlate *x, unsigned rn_idx, int32_t i
         scan_end = max_end;
 
     for (unsigned j = x->idx + 1; j < scan_end; j++) {
+        if (is_grouped_idx(x, j))
+            break;
         uint32_t insn;
         if (x->trace) {
             if (x->trace[j].kind != TRACE_STEP_INSN)
@@ -831,15 +841,17 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
             }
         }
 
-        if (!t2_hit && is_sp && x->t2_base_reg >= 0 && x->t2_base_reg != ARENA_T2_SP &&
+        bool live_t2 =
+            (x->t2_base_reg >= 0 && x->t2_base_reg != ARENA_T2_SP) || x->grp_reg[0] >= 0;
+        if (!t2_hit && is_sp && live_t2 && !(x->active_groups & (1u << 7)) &&
             arena_can_use_sp_t1(x, m, &is_unscaled)) {
-            /* Preserve a live non-SP host base in T2 across interleaved [sp, #imm] spills/reloads
-             * by computing host(SP) in T1 instead. */
+            /* Preserve a live non-SP host base (or active group) in T2 across interleaved
+             * [sp, #imm] spills/reloads by computing host(SP) in T1 instead. */
             bool base_ok = ((x->arena_ok_mask >> 31) & 1u) != 0;
             access_imm = m->imm;
             host_base = T1;
-            emit_arena_addr_tlb(x, SP_HOST, pc, base_ok, (int32_t)access_imm, bytes, !m->load,
-                                true, true);
+            emit_arena_addr_tlb(x, SP_HOST, pc, base_ok, (int32_t)access_imm, bytes, !m->load, true,
+                                true);
         } else if (!t2_hit) {
             unsigned base = is_sp ? SP_HOST : rn_idx;
             if (!is_sp && is_stolen(rn_idx)) {
@@ -1228,16 +1240,16 @@ static bool emit_memop(struct xlate *x, const struct memop *m, uint64_t pc, uint
         if (m->pair && m->rt2 < 31)
             x->adrp_elided &= ~(1u << m->rt2);
     }
-    if (dbt_uses_arena(x->d)) {
-        emit_memop_direct_arena(x, m, pc);
-        return false;
-    }
-    unsigned rn = m->rn == 31 ? REG_SP : m->rn;
     int slot = x->idx < x->last_mem_idx ? dbt_plan_group(x, m) : -1;
     if (slot >= 0) {
         dbt_emit_group(x, m, pc, slot);
         return false;
     }
+    if (dbt_uses_arena(x->d)) {
+        emit_memop_direct_arena(x, m, pc);
+        return false;
+    }
+    unsigned rn = m->rn == 31 ? REG_SP : m->rn;
 
     /* 1. guest address → addr_reg (base directly when imm == 0 && non-stolen, else T0) */
     bool in_granule = false, last_ready = false, known = false;

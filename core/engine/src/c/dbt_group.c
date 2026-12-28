@@ -613,15 +613,51 @@ static void maybe_anchor_group(struct xlate *x, struct group *g)
     }
 }
 
-static void finish_group(struct xlate *x, struct group *g, int64_t lo, int64_t hi, bool write)
+static inline void reset_group(struct group *g)
+{
+    g->n = g->next = 0;
+    g->anchor = 0;
+    g->spill = false;
+    g->known = false;
+    g->kval = 0;
+}
+
+/* Direct Arena members rely on Window 0 / Layer 2 sparse-segment ±64 KiB guard bands: keep every
+ * member offset strictly within ±ARENA_INLINE_IMM_MAX (32 KiB) of the validated anchor (forcing a
+ * 16-byte-aligned anchor near g->lo when an unanchored span exceeds ±32 KiB). */
+static bool arena_anchor_group(struct xlate *x, struct group *g)
+{
+    if ((int64_t)g->lo - (int64_t)g->anchor >= -ARENA_INLINE_IMM_MAX &&
+        (int64_t)g->lo + (int64_t)g->bytes - (int64_t)g->anchor <= ARENA_INLINE_IMM_MAX)
+        return true;
+    int32_t anchor = (int32_t)((uint32_t)g->lo & ~15u);
+    int32_t delta = anchor - g->anchor;
+    for (unsigned k = 0; k < g->n; k++) {
+        uint32_t insn = xlate_insn(x, g->idx[k]);
+        uint64_t pc = xlate_pc(x, g->idx[k]);
+        struct memop m;
+        if (!dbt_decode_any_memop(insn, pc, &m) ||
+            !dbt_member_fits(x, &m, (int64_t)g->off[k] - (int64_t)delta))
+            return false;
+    }
+    g->anchor = anchor;
+    for (unsigned k = 0; k < g->n; k++)
+        g->off[k] -= delta;
+    return true;
+}
+
+static bool finish_group(struct xlate *x, struct group *g, int64_t lo, int64_t hi, bool write)
 {
     g->next = g->n; /* starts only after the leader's check is emitted */
     g->lo = (int32_t)lo;
     g->bytes = (unsigned)(hi - lo);
     g->write = write;
     maybe_anchor_group(x, g);
+    if (dbt_uses_arena(x->d) && !arena_anchor_group(x, g))
+        return false;
     for (unsigned k = 1; k < g->n; k++)
         x->grouped_bits[g->idx[k] >> 6] |= UINT64_C(1) << (g->idx[k] & 63);
+    return true;
 }
 
 /* Fast path for integer unsigned-immediate LDR/STR inside dbt_plan_group's affine loop: avoids
@@ -805,12 +841,10 @@ plan_const_group(struct xlate *x, const struct memop *lead, struct group *g, uin
     if (g->n >= 2) {
         g->known = true;
         g->kval = lead_addr;
-        finish_group(x, g, clo, chi, cwrite);
-        return true;
+        if (finish_group(x, g, clo, chi, cwrite))
+            return true;
     }
-    g->n = 0;
-    g->anchor = 0;
-    g->spill = false;
+    reset_group(g);
     return false;
 }
 
@@ -940,11 +974,7 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     int slot = __builtin_ctz(free_slots);
     struct group *g = &x->groups[slot];
     unsigned rn = lead->rn;
-    g->n = g->next = 0;
-    g->anchor = 0;
-    g->spill = false;
-    g->known = false;
-    g->kval = 0;
+    reset_group(g);
 
     uint64_t lead_addr = 0;
     if (UNLIKELY(const_memop_addr(lead, x->konst, x->kval, &lead_addr) &&
@@ -964,11 +994,11 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
     g->n = 1;
 
     if (UNLIKELY(lead->mode == M_REG)) {
-        if (!plan_reg_group(x, lead, g, scan_limit, has_fwd, fast_stream, &lo, &hi, &write)) {
-            g->n = 0;
+        if (!plan_reg_group(x, lead, g, scan_limit, has_fwd, fast_stream, &lo, &hi, &write) ||
+            !finish_group(x, g, lo, hi, write)) {
+            reset_group(g);
             return -1;
         }
-        finish_group(x, g, lo, hi, write);
         return slot;
     }
 
@@ -1069,10 +1099,21 @@ int dbt_plan_group(struct xlate *x, const struct memop *lead)
         }
     }
     if (g->n < 2) {
-        g->n = 0;
+        reset_group(g);
         return -1;
     }
-    finish_group(x, g, lo, hi, write);
+    /* When a non-stolen base is already proven in Window 0 (arena_ok_mask) and fits within ±32 KiB,
+     * two standalone `add T2, rn, ARENA_BASE` instructions beat spilling and reloading dbt_groups. */
+    if (dbt_uses_arena(x->d) && g->spill && g->n == 2 && !is_stolen(rn) &&
+        ((x->arena_ok_mask >> rn) & 1u) != 0 && lo >= -ARENA_INLINE_IMM_MAX &&
+        hi <= ARENA_INLINE_IMM_MAX) {
+        reset_group(g);
+        return -1;
+    }
+    if (!finish_group(x, g, lo, hi, write)) {
+        reset_group(g);
+        return -1;
+    }
     return slot;
 }
 
@@ -1227,21 +1268,97 @@ void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsign
         }
         if (dst == T0)
             emit_store_guest_cached(x, T0, rn);
-        if (rn == REG_SP)
-            dbt_sp_moved(x, m->wb_reg ? 1 : m->imm);
-        else if (m->wb_reg)
+        if (rn == REG_SP) {
+            if (m->wb_reg) {
+                x->sp_aligned = false;
+                dbt_arena_kill_reg(x, ARENA_T2_SP);
+            } else {
+                dbt_sp_moved(x, m->imm);
+            }
+        } else if (m->wb_reg) {
             dbt_arena_kill_reg(x, m->rn);
-        else
+        } else {
             dbt_arena_add_inplace(x, m->rn, m->imm);
+        }
     }
     x->st->insns_memory++;
 }
 
-/* The leader: check the range the whole group covers, T2 = the base's host address (stored in
- * the slot when some member reloads it), then do the leader's own access */
-void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int slot)
+/* Resolve the leader's guest base into a host register (checking SP alignment, loading a stolen
+ * base into T0, and folding M_REG's extended index into T0). Sets *rn_out and *base_in_t0. */
+static unsigned group_load_base(struct xlate *x, const struct memop *lead, uint64_t pc,
+                                unsigned *rn_out, bool *base_in_t0)
 {
-    struct group *g = &x->groups[slot];
+    unsigned rn = lead->rn == 31 ? REG_SP : lead->rn;
+    if (rn == REG_SP)
+        dbt_emit_sp_check(x, pc);
+    bool in_t0 = false;
+    unsigned base = rn == REG_SP ? SP_HOST : rn;
+    if (rn != REG_SP && is_stolen(rn)) {
+        emit_load_guest_cached(x, T0, rn);
+        base = T0;
+        in_t0 = true;
+    }
+    if (lead->mode == M_REG) {
+        unsigned idx = lead->rm;
+        if (idx != 31 && is_stolen(idx)) {
+            emit_load_guest_cached(x, T1, idx);
+            idx = T1;
+        }
+        emit(x, enc_add_ext(T0, base, idx, lead->option, lead->shift));
+        dbt_tmp_kill(x, T0);
+        base = T0;
+        in_t0 = true;
+    }
+    *rn_out = rn;
+    *base_in_t0 = in_t0;
+    return base;
+}
+
+/* Compute host(base + g->anchor) into T2 for a Direct Arena group leader: Window 0 fast path
+ * (`bic + cbnz + add`) with out-of-line Layer 2 sparse-segment + Layer 1 Soft-TLB (`R_UNGROUP` on
+ * unmirrored range failure), or unchecked `add ARENA_BASE` for `< 4 GiB` `g->known` constants. */
+static void emit_group_host_base_arena(struct xlate *x, const struct group *g,
+                                       const struct memop *lead, uint64_t pc)
+{
+    if (g->known) {
+        uint64_t addr = g->kval + (uint64_t)(int64_t)g->anchor;
+        uint64_t lead_page = g->kval >> APPINE_PAGE_SHIFT;
+        if (lead_page < (APPINE_DIRECT_ARENA_MIN_SIZE >> APPINE_PAGE_SHIFT)) {
+            dbt_grp_kill_reg(x, T2);
+            if (lead->mode != M_LITERAL && lead->rn < 31 && !is_stolen(lead->rn) &&
+                dbt_member_start(lead, 0) + (int64_t)g->anchor == 0) {
+                emit(x, enc_add_lsl(T2, lead->rn, ARENA_BASE, 0));
+            } else {
+                emit_mov_const(x, T2, addr);
+                emit(x, enc_add_lsl(T2, T2, ARENA_BASE, 0));
+            }
+        } else {
+            emit_mov_const(x, T0, addr);
+            dbt_emit_arena_addr_tlb(x, T0, pc, false, g->lo - g->anchor, g->bytes, g->write, false,
+                                    false, R_UNGROUP);
+        }
+        return;
+    }
+    unsigned rn;
+    bool base_in_t0;
+    unsigned base = group_load_base(x, lead, pc, &rn, &base_in_t0);
+    (void)base_in_t0;
+    if (g->anchor != 0) {
+        emit_add_const(x, T0, base, g->anchor);
+        base = T0;
+    }
+    bool is_sp_base = rn == REG_SP && lead->mode != M_REG;
+    bool skip_check = g->anchor == 0 && lead->mode != M_REG &&
+                      ((x->arena_ok_mask >> lead->rn) & 1u) != 0;
+    dbt_emit_arena_addr_tlb(x, base, pc, skip_check, g->lo - g->anchor, g->bytes, g->write,
+                            is_sp_base, false, R_UNGROUP);
+}
+
+/* Compute host(base + g->anchor) into T2 for a Tier 1 soft-MMU group leader. */
+static void emit_group_host_base_softmmu(struct xlate *x, const struct group *g,
+                                         const struct memop *lead, uint64_t pc)
+{
     if (g->known) {
         uint64_t addr = g->kval + (uint64_t)(int64_t)g->lo;
         unsigned addr_reg = T0;
@@ -1259,55 +1376,48 @@ void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int 
         dbt_emit_tlb_check_known_reg(x, pc, addr_reg, addr, g->bytes, g->write, R_UNGROUP);
         emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
         emit_add_const(x, T2, T2, (int64_t)g->anchor - (int64_t)g->lo);
-    } else {
-        unsigned rn = lead->rn == 31 ? REG_SP : lead->rn;
-        if (rn == REG_SP)
-            dbt_emit_sp_check(x, pc);
-        bool base_in_t0 = false;
-        unsigned base = rn == REG_SP ? SP_HOST : rn;
-        if (rn != REG_SP && is_stolen(rn)) {
-            emit_load_guest_cached(x, T0, rn);
-            base = T0;
-            base_in_t0 = true;
-        }
-        if (lead->mode == M_REG) {
-            unsigned idx = lead->rm;
-            if (idx != 31 && is_stolen(idx)) {
-                emit_load_guest_cached(x, T1, idx);
-                idx = T1;
-            }
-            emit(x, enc_add_ext(T0, base, idx, lead->option, lead->shift));
-            dbt_tmp_kill(x, T0);
-            base = T0;
-            base_in_t0 = true;
-        }
-        bool in_granule = rn == REG_SP && lead->mode != M_REG && (g->lo & 15) + g->bytes <= 16;
-        uint64_t addr;
-        unsigned addr_reg = T0;
-        if (lead->mode != M_REG && dbt_known_address(x, rn, g->lo, g->bytes, &addr)) {
-            if (g->lo == 0 && !base_in_t0)
-                addr_reg = base;
-            else
-                emit_add_const(x, T0, base, g->lo);
-            dbt_emit_tlb_check_known_reg(x, pc, addr_reg, addr, g->bytes, g->write, R_UNGROUP);
-        } else {
-            bool last_ready =
-                dbt_emit_address_imm_reg(x, base, g->lo, g->bytes, in_granule, &addr_reg);
-            dbt_emit_tlb_check_reg(x, pc, addr_reg, g->bytes, g->write, in_granule, last_ready,
-                                   R_UNGROUP);
-        }
-        if (g->anchor != 0) {
-            /* g->anchor == g->lo != 0, so addr_reg is T0 = base + g->lo (preserved across refill). */
-            emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
-        } else if (base_in_t0) {
-            /* T0 now holds base + g->lo (preserved across refill), so subtract g->lo to recover
-             * host(base) for members. */
-            emit(x, enc_add_lsl(T2, T2, T0, 0));
-            emit_add_const(x, T2, T2, -g->lo);
-        } else {
-            emit(x, enc_add_lsl(T2, T2, base, 0));
-        }
+        return;
     }
+    unsigned rn;
+    bool base_in_t0;
+    unsigned base = group_load_base(x, lead, pc, &rn, &base_in_t0);
+    bool in_granule = rn == REG_SP && lead->mode != M_REG && (g->lo & 15) + g->bytes <= 16;
+    uint64_t addr;
+    unsigned addr_reg = T0;
+    if (lead->mode != M_REG && dbt_known_address(x, rn, g->lo, g->bytes, &addr)) {
+        if (g->lo == 0 && !base_in_t0)
+            addr_reg = base;
+        else
+            emit_add_const(x, T0, base, g->lo);
+        dbt_emit_tlb_check_known_reg(x, pc, addr_reg, addr, g->bytes, g->write, R_UNGROUP);
+    } else {
+        bool last_ready =
+            dbt_emit_address_imm_reg(x, base, g->lo, g->bytes, in_granule, &addr_reg);
+        dbt_emit_tlb_check_reg(x, pc, addr_reg, g->bytes, g->write, in_granule, last_ready,
+                               R_UNGROUP);
+    }
+    if (g->anchor != 0) {
+        /* g->anchor == g->lo != 0, so addr_reg is T0 = base + g->lo (preserved across refill). */
+        emit(x, enc_add_lsl(T2, T2, addr_reg, 0));
+    } else if (base_in_t0) {
+        /* T0 now holds base + g->lo (preserved across refill), so subtract g->lo to recover
+         * host(base) for members. */
+        emit(x, enc_add_lsl(T2, T2, T0, 0));
+        emit_add_const(x, T2, T2, -g->lo);
+    } else {
+        emit(x, enc_add_lsl(T2, T2, base, 0));
+    }
+}
+
+/* The leader: check the range the whole group covers, T2 = the base's host address (stored in
+ * the slot when some member reloads it), then do the leader's own access */
+void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int slot)
+{
+    struct group *g = &x->groups[slot];
+    if (dbt_uses_arena(x->d))
+        emit_group_host_base_arena(x, g, lead, pc);
+    else
+        emit_group_host_base_softmmu(x, g, lead, pc);
     if (g->spill)
         emit(x, enc_str_x(T2, CTX, offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)slot));
     dbt_grp_set(x, 0, slot);
