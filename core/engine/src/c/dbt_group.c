@@ -456,11 +456,17 @@ update_memop_aliases(const struct memop *m, uint32_t *alias_mask, int64_t alias_
     }
 }
 
-/* Whether adding member `m` at `start` keeps the group within GROUP_SPAN and emit_add_const range. */
+static inline int64_t group_span_limit(const struct xlate *x)
+{
+    return dbt_uses_arena(x->d) ? ARENA_GROUP_SPAN : GROUP_SPAN;
+}
+
+/* Whether adding member `m` at `start` keeps the group within GROUP_SPAN (or ARENA_GROUP_SPAN on
+ * Direct Arena) and emit_add_const range. */
 static bool span_fits(const struct xlate *x, const struct memop *m, int64_t start, int64_t nlo,
                       int64_t nhi)
 {
-    return nhi - nlo <= GROUP_SPAN && start > -GROUP_OFF_LIMIT && start < GROUP_OFF_LIMIT &&
+    return nhi - nlo <= group_span_limit(x) && start > -GROUP_OFF_LIMIT && start < GROUP_OFF_LIMIT &&
            nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT && dbt_member_fits(x, m, start);
 }
 
@@ -680,8 +686,8 @@ plan_affine_uimm_step(struct xlate *x, struct group *g, unsigned j, uint32_t ins
         int64_t end = start + (int64_t)(1u << sz);
         nlo = start < *lo ? start : *lo;
         nhi = end > *hi ? end : *hi;
-        can_join = nhi - nlo <= GROUP_SPAN && start > -GROUP_OFF_LIMIT && start < GROUP_OFF_LIMIT &&
-                   nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT;
+        can_join = nhi - nlo <= group_span_limit(x) && start > -GROUP_OFF_LIMIT &&
+                   start < GROUP_OFF_LIMIT && nlo > -GROUP_OFF_LIMIT && nlo < GROUP_OFF_LIMIT;
     }
     if (can_join) {
         *lo = nlo;
@@ -813,8 +819,13 @@ plan_const_group(struct xlate *x, const struct memop *lead, struct group *g, uin
         if (m.prefetch)
             continue;
         uint64_t addr = 0;
-        bool can_join = !is_grouped_idx(x, j) && const_memop_addr(&m, konst, kval, &addr) &&
-                        (addr >> APPINE_PAGE_SHIFT) == lead_page;
+        bool can_join = false;
+        if (!is_grouped_idx(x, j) && const_memop_addr(&m, konst, kval, &addr)) {
+            bool win0_ok = dbt_uses_arena(x->d) &&
+                           lead_addr <= APPINE_DIRECT_ARENA_MIN_SIZE - (uint64_t)memop_bytes(lead) &&
+                           addr <= APPINE_DIRECT_ARENA_MIN_SIZE - (uint64_t)memop_bytes(&m);
+            can_join = win0_ok || (addr >> APPINE_PAGE_SHIFT) == lead_page;
+        }
         int64_t start = 0, nlo = 0, nhi = 0;
         if (can_join) {
             start = (int64_t)(addr - lead_addr);
@@ -1348,9 +1359,10 @@ static void emit_group_host_base_arena(struct xlate *x, const struct group *g,
         emit_add_const(x, T0, base, g->anchor);
         base = T0;
     }
-    bool is_sp_base = rn == REG_SP && lead->mode != M_REG;
-    bool skip_check = g->anchor == 0 && lead->mode != M_REG &&
-                      ((x->arena_ok_mask >> lead->rn) & 1u) != 0;
+    bool is_sp_base = dbt_arena_base_is_slim(lead);
+    bool skip_check = lead->mode != M_REG && ((x->arena_ok_mask >> lead->rn) & 1u) != 0 &&
+                      g->lo >= -ARENA_INLINE_IMM_MAX &&
+                      (int64_t)g->lo + (int64_t)g->bytes <= ARENA_INLINE_IMM_MAX;
     dbt_emit_arena_addr_tlb(x, base, pc, skip_check, g->lo - g->anchor, g->bytes, g->write,
                             is_sp_base, false, R_UNGROUP);
 }

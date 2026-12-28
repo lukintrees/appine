@@ -326,6 +326,12 @@ static inline uint32_t enc_sub_reg(unsigned rd, unsigned rn, unsigned rm)
     return 0xcb000000u | rm << 16 | rn << 5 | rd;
 }
 
+/* SUB Xd, Xn, Xm, LSL #amount */
+static inline uint32_t enc_sub_lsl(unsigned rd, unsigned rn, unsigned rm, unsigned amount)
+{
+    return 0xcb000000u | amount << 10 | rm << 16 | rn << 5 | rd;
+}
+
 static inline uint32_t enc_orr_reg(unsigned rd, unsigned rn, unsigned rm)
 {
     return 0xaa000000u | rm << 16 | rn << 5 | rd;

@@ -309,38 +309,214 @@ static uint32_t *emit_refill(struct xlate *x, bool write)
     return entry;
 }
 
+/* Mode bits carried inside `emit_arena_tlb_slow` (in T2 on entry, x0 on hit path, x7 on refill). */
+#define ARENA_TLB_MODE_WRITE_BIT 0u
+#define ARENA_TLB_MODE_EXT_BIT 1u
+
+/* Decode `base_reg` from `meta0` (`[T1, #0]`) and load the live host register into `T0` via a
+ * 32-entry (64-word) jump table. Leaves `w0 = meta0` and preserves `T0` when `base_reg == T0`. */
+static void emit_arena_tlb_load_base(struct xlate *x, size_t x0)
+{
+    emit(x, enc_ldr_w(0, T1, 0)); /* w0 = meta0 */
+    emit(x, enc_ubfx(2, 0, ARENA_TLB_BASE_SHIFT, ARENA_TLB_BASE_BITS));
+    emit(x, enc_adr(1, 12)); /* reg_table starts 3 words (12 B) ahead */
+    emit(x, enc_add_lsl(1, 1, 2, 3));
+    emit(x, enc_br(1));
+
+    uint32_t *got_base_branches[32] = {0};
+    for (unsigned r = 0; r < 32; r++) {
+        if (r < 3) {
+            emit(x, enc_ldr_x(T0, CTX, x0 + 8u * r));
+            got_base_branches[r] = here(x);
+            emit(x, enc_b(0));
+        } else if (r == T0) {
+            got_base_branches[r] = here(x);
+            emit(x, enc_b(0));
+            emit(x, enc_nop());
+        } else if (r == T1 || r == T2 || r == 31) {
+            emit(x, 0xd4200000u); /* BRK #0 (unreachable) */
+            emit(x, enc_nop());
+        } else {
+            emit(x, enc_mov(T0, r));
+            got_base_branches[r] = here(x);
+            emit(x, enc_b(0));
+        }
+    }
+    uint32_t *got_base = here(x);
+    for (unsigned r = 0; r < 32; r++) {
+        if (got_base_branches[r])
+            patch_branch(x->wdelta, got_base_branches[r], got_base);
+    }
+}
+
+/* Decode the signed stub offset into `x1` and finalize `x0 = mode` (`bit 0 = write`, `bit 1 = ext`)
+ * from `w0 = meta0` and `T2 = initial mode (0/1/2)`. Frees `T2` for the Soft-TLB addend. */
+static void emit_arena_tlb_decode_off(struct xlate *x)
+{
+    emit(x, enc_mov(2, 0));  /* w2 = meta0 */
+    emit(x, enc_mov(0, T2)); /* x0 = mode */
+    uint32_t *is_ext = here(x);
+    emit(x, enc_tbnz(0, ARENA_TLB_MODE_EXT_BIT));
+
+    /* Compact: 12-bit signed offset = meta0[31:30] : meta1[9:0] */
+    emit(x, enc_ldr_w(1, T1, 4));
+    emit(x, enc_and_low(1, 1, ARENA_TLB_OFF_LO_BITS));
+    emit(x, enc_ubfx(2, 2, ARENA_TLB_OFF_HI_SHIFT, 2));
+    emit(x, enc_orr_lsl(1, 1, 2, ARENA_TLB_OFF_LO_BITS));
+    emit(x, enc_sbfx(1, 1, 0, ARENA_TLB_COMPACT_OFF_BITS));
+    uint32_t *have_off_compact = here(x);
+    emit(x, enc_b(0));
+
+    /* Extended: meta0[30] = write, meta0[31] = has_offset, [T1+12] = int32 offset */
+    patch_branch(x->wdelta, is_ext, here(x));
+    emit(x, enc_ubfx(1, 2, ARENA_TLB_EXT_WRITE_BIT, 1));
+    emit(x, enc_orr_reg(0, 0, 1)); /* x0 = 2 | write */
+    emit(x, enc_movz(1, 0, 0));
+    uint32_t *ext_off0 = here(x);
+    emit(x, enc_tbz(2, ARENA_TLB_EXT_HAS_OFF_BIT));
+    emit(x, enc_ldr_w(1, T1, 12));
+    emit(x, enc_sbfx(1, 1, 0, 32));
+
+    uint32_t *have_off = here(x);
+    patch_branch(x->wdelta, have_off_compact, have_off);
+    patch_branch(x->wdelta, ext_off0, have_off);
+}
+
+/* Emit the Soft-TLB miss refill + cross-page probe body for `write` inside `emit_arena_tlb_slow`.
+ * Entry: x0..x7 saved in cpu->x[0..7], T0 = base (untouched), T1 = &meta0 (untouched),
+ *        x6 = addr (base + offset), x7 = mode (bit 0 = write, bit 1 = is_ext).
+ * On success: sets T2 = addend and branches through `done_b[0..1]` (patched to `refill_done`).
+ * On failure: appends failing branches to `f` (patched to `fail`). */
+static void emit_arena_tlb_refill_body(struct xlate *x, bool write, struct refill_fails *f,
+                                       uint32_t *done_b[2])
+{
+    emit(x, enc_ldr_w(0, CTX, offsetof(struct appine_cpu, nwatch)));
+    emit_to_fail(x, f, enc_cbnz_x(0));
+    emit(x, enc_ldr_w(3, T1, 0));
+    emit(x, enc_ubfx(3, 3, 0, ARENA_TLB_BYTES_BITS));
+    emit(x, enc_add_lsl(3, 6, 3, 0)); /* x3 = last = addr + (bytes - 1) */
+    emit(x, enc_orr_reg(0, 6, 3));
+    emit(x, enc_ubfx(0, 0, APPINE_VA_BITS, DATA_TAG_SHIFT - APPINE_VA_BITS));
+    emit_to_fail(x, f, enc_cbnz_x(0));
+    emit(x, enc_eor_lsr(0, 6, 3, 0));
+    emit(x, enc_ubfx(0, 0, APPINE_PAGE_SHIFT, 64 - APPINE_PAGE_SHIFT));
+    uint32_t *cross = here(x);
+    emit(x, enc_cbnz_x(0));
+
+    emit_fill(x, 6, write, f);
+    emit(x, enc_mov(T2, 2));
+    done_b[0] = here(x);
+    emit(x, enc_b(0));
+
+    /* Cross-page: x1, x2 = the two pages' addends */
+    uint32_t *probe = here(x);
+    patch_branch(x->wdelta, cross, probe);
+    uint32_t *miss[2];
+    miss[0] = emit_probe(x, 6, 1, write);
+    miss[1] = emit_probe(x, 3, 2, write);
+    emit(x, enc_sub_reg(0, 2, 1));
+    emit_to_fail(x, f, enc_cbnz_x(0));
+    emit(x, enc_mov(T2, 1));
+    done_b[1] = here(x);
+    emit(x, enc_b(0));
+    for (unsigned i = 0; i < 2; i++) {
+        patch_branch(x->wdelta, miss[i], here(x));
+        emit_fill(x, i ? 3 : 6, write, f);
+        emit(x, enc_b((intptr_t)probe - (intptr_t)here(x)));
+    }
+}
+
+/* Reconstruct faulting guest pc -> T0 and exit reason -> T2, restore x0..x7, and jump to d->exit. */
+static void emit_arena_tlb_fail(struct xlate *x, struct appine_dbt *d, size_t x0,
+                                const struct refill_fails *f_rd, const struct refill_fails *f_wr)
+{
+    uint32_t *fail = here(x);
+    for (unsigned i = 0; i < f_rd->n; i++)
+        patch_branch(x->wdelta, f_rd->site[i], fail);
+    for (unsigned i = 0; i < f_wr->n; i++)
+        patch_branch(x->wdelta, f_wr->site[i], fail);
+
+    uint32_t *fail_ext = here(x);
+    emit(x, enc_tbnz(7, ARENA_TLB_MODE_EXT_BIT));
+    /* Compact pc: *(uint64_t *)(T1 - 4 * pc_pool_back) + 4 * rel_pc_words */
+    emit(x, enc_ldr_w(0, T1, 4));
+    emit(x, enc_ubfx(1, 0, ARENA_TLB_PCPOOL_SHIFT, ARENA_TLB_PCPOOL_BITS));
+    emit(x, enc_sub_lsl(1, T1, 1, 2));
+    emit(x, enc_ldr_x(T0, 1, 0));
+    emit(x, enc_ubfx(0, 0, ARENA_TLB_RELPC_SHIFT, ARENA_TLB_RELPC_BITS));
+    emit(x, enc_add_lsl(T0, T0, 0, 2));
+    uint32_t *fail_got_pc = here(x);
+    emit(x, enc_b(0));
+
+    patch_branch(x->wdelta, fail_ext, here(x));
+    emit(x, enc_ldur_x(T0, T1, 4));
+
+    patch_branch(x->wdelta, fail_got_pc, here(x));
+    emit(x, enc_ldr_w(0, T1, 0));
+    emit(x, enc_movz(T2, R_INTERP, 0));
+    uint32_t *fail_is_interp = here(x);
+    emit(x, enc_tbz(0, ARENA_TLB_FAIL_BIT));
+    emit(x, enc_movz(T2, R_UNGROUP, 0));
+    patch_branch(x->wdelta, fail_is_interp, here(x));
+    emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
+    emit(x, enc_ldp_x(2, 3, CTX, (int)x0 + 16));
+    emit(x, enc_ldp_x(4, 5, CTX, (int)x0 + 32));
+    emit(x, enc_ldp_x(6, 7, CTX, (int)x0 + 48));
+    emit(x, enc_b((intptr_t)d->exit - (intptr_t)here(x)));
+}
+
 /*
- * Shared Layer 1 Soft-TLB + refill slow path for Direct Arena `STUB_ARENA_TLB` (TO_ARENA_TLB).
- * Entered only on a Layer 2 sparse-segment table miss with:
- *   - T0 = guest base register value
- *   - T1 = pointer to stub metadata:
- *       [T1 +  0] (u32): (resume_delta << REFILL_RESUME_SHIFT) | (fail << REFILL_REASON_SHIFT) | (bytes - 1)
- *       [T1 +  4] (u64): guest pc (unaligned 8-byte word, matching emit_refill)
- *       [T1 + 12] (u32): (signed 24-bit offset & 0x00ffffff) | (write << 31)
- * Strictly NZCV-free; borrows cpu->x[0..2] while probing Soft-TLB and restores them before
- * returning `T2 = addend` to `T1 + resume_delta * 4` or tail-calling `d->refill[write]`.
+ * Shared Layer 1 Soft-TLB + refill slow path for Direct Arena `STUB_ARENA_TLB`, exposing three
+ * entry points in the center island (reusing TO_REFILL_READ/WRITE which Direct Arena blocks never
+ * use for soft-MMU refills):
+ *   - d->refill[0]  (TO_REFILL_READ) : compact read  (2 metadata words, shared block_pc pool)
+ *   - d->refill[1]  (TO_REFILL_WRITE): compact write (2 metadata words, shared block_pc pool)
+ *   - d->arena_tlb  (TO_ARENA_TLB)   : extended r/w  (3 words if offset == 0, else 4 words)
+ * Entry: T1 = &meta0 (and T0 = base iff base_reg == T0; all other host GPRs live).
+ * Strictly NZCV-free; loads `base` via a 32-entry register table into T0 (never modifying T0
+ * afterward so `pre_t0_live` M_PRE writebacks remain intact), probes/refills Soft-TLB for
+ * `[base + offset, base + offset + bytes - 1]`, computes `T2 = base + addend`, and returns
+ * directly to `s->resume` (or immediately after metadata when `resume_back == 0` for `dst_t1`).
  */
-static uint32_t *emit_arena_tlb_slow(struct xlate *x, struct appine_dbt *d)
+static void emit_arena_tlb_slow(struct xlate *x, struct appine_dbt *d)
 {
     size_t x0 = offsetof(struct appine_cpu, x);
-    uint32_t *entry = here(x);
+
+    d->refill[0] = here(x); /* compact read: mode = 0 */
+    emit(x, enc_movz(T2, 0, 0));
+    uint32_t *from_rd = here(x);
+    emit(x, enc_b(0));
+
+    d->refill[1] = here(x); /* compact write: mode = 1 */
+    emit(x, enc_movz(T2, 1u << ARENA_TLB_MODE_WRITE_BIT, 0));
+    uint32_t *from_wr = here(x);
+    emit(x, enc_b(0));
+
+    d->arena_tlb = here(x); /* extended: mode = 2 (write bit loaded from meta0[30]) */
+    emit(x, enc_movz(T2, 1u << ARENA_TLB_MODE_EXT_BIT, 0));
+
+    uint32_t *common = here(x);
+    patch_branch(x->wdelta, from_rd, common);
+    patch_branch(x->wdelta, from_wr, common);
 
     emit(x, enc_stp_x(0, 1, CTX, (int)x0));
     emit(x, enc_str_x(2, CTX, x0 + 16));
-    emit(x, enc_ldr_w(0, T1, 12));
-    emit(x, enc_sbfx(1, 0, 0, 24));
-    emit(x, enc_add_lsl(T0, T0, 1, 0)); /* T0 = base + offset */
-    emit(x, enc_ldr_w(1, T1, 0));       /* w1 = meta0 */
-    emit(x, enc_ubfx(2, 1, 0, REFILL_REASON_SHIFT));
-    emit(x, enc_add_lsl(2, T0, 2, 0)); /* last = addr + (bytes - 1) */
+    emit_arena_tlb_load_base(x, x0);
+    emit_arena_tlb_decode_off(x);
+
+    /* Fast 4 KiB Soft-TLB probe over [addr, addr + bytes - 1] */
+    emit(x, enc_add_lsl(1, T0, 1, 0)); /* x1 = addr = base + offset */
+    emit(x, enc_ldr_w(2, T1, 0));
+    emit(x, enc_ubfx(2, 2, 0, ARENA_TLB_BYTES_BITS));
+    emit(x, enc_add_lsl(2, 1, 2, 0)); /* x2 = last = addr + (bytes - 1) */
     emit(x, enc_ubfx(2, 2, APPINE_PAGE_SHIFT, TLB_BITS));
     emit(x, enc_add_lsl(2, CTX, 2, 5));
     uint32_t *is_write = here(x);
-    emit(x, enc_tbnz(0, 31));
+    emit(x, enc_tbnz(0, ARENA_TLB_MODE_WRITE_BIT));
 
     /* Read Soft-TLB probe */
     emit(x, enc_ldp_x(2, T2, 2, (int)TLB_OFF));
-    emit(x, enc_eon_lsr(2, 2, T0, APPINE_PAGE_SHIFT));
+    emit(x, enc_eon_lsr(2, 2, 1, APPINE_PAGE_SHIFT));
     uint32_t *miss_rd = here(x);
     emit(x, enc_cbnz_x(2));
     uint32_t *hit_from_rd = here(x);
@@ -349,30 +525,71 @@ static uint32_t *emit_arena_tlb_slow(struct xlate *x, struct appine_dbt *d)
     /* Write Soft-TLB probe */
     patch_branch(x->wdelta, is_write, here(x));
     emit(x, enc_ldp_x(2, T2, 2, (int)TLB_OFF + 16));
-    emit(x, enc_eon_lsr(2, 2, T0, APPINE_PAGE_SHIFT));
+    emit(x, enc_eon_lsr(2, 2, 1, APPINE_PAGE_SHIFT));
     uint32_t *miss_wr = here(x);
     emit(x, enc_cbnz_x(2));
 
-    /* Soft-TLB hit: T2 = addend, T0 = base + offset; jump to resume_target in stub */
-    patch_branch(x->wdelta, hit_from_rd, here(x));
-    emit(x, enc_sbfx(1, 1, REFILL_RESUME_SHIFT, 32 - REFILL_RESUME_SHIFT));
-    emit(x, enc_add_lsl(T1, T1, 1, 2));
+    /* Hit / refill success: T2 = addend, T0 = base, T1 = &meta0, x0 = mode */
+    uint32_t *hit = here(x);
+    patch_branch(x->wdelta, hit_from_rd, hit);
+    emit(x, enc_add_lsl(T2, T0, T2, 0)); /* T2 = base + addend */
+    emit(x, enc_ldr_w(1, T1, 0));
+    emit(x, enc_ubfx(2, 1, ARENA_TLB_RESUME_SHIFT, ARENA_TLB_RESUME_BITS));
+    uint32_t *resume_after = here(x);
+    emit(x, enc_cbz_x(2));
+    emit(x, enc_sub_lsl(T1, T1, 2, 2)); /* T1 = &meta0 - 4 * resume_back */
+    uint32_t *do_ret = here(x);
+    emit(x, enc_b(0));
+
+    /* resume_back == 0 (dst_t1 SP stub): resume immediately after stub metadata */
+    patch_branch(x->wdelta, resume_after, here(x));
+    emit(x, enc_add_imm(T1, T1, 8, 0)); /* compact: 2 words */
+    uint32_t *after_compact = here(x);
+    emit(x, enc_tbz(0, ARENA_TLB_MODE_EXT_BIT));
+    emit(x, enc_add_imm(T1, T1, 4, 0)); /* extended off==0: 3 words */
+    uint32_t *after_ext0 = here(x);
+    emit(x, enc_tbz(1, ARENA_TLB_EXT_HAS_OFF_BIT));
+    emit(x, enc_add_imm(T1, T1, 4, 0)); /* extended off!=0: 4 words */
+
+    uint32_t *ret_site = here(x);
+    patch_branch(x->wdelta, do_ret, ret_site);
+    patch_branch(x->wdelta, after_compact, ret_site);
+    patch_branch(x->wdelta, after_ext0, ret_site);
     emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
     emit(x, enc_ldr_x(2, CTX, x0 + 16));
     emit(x, enc_br(T1));
 
-    /* Soft-TLB miss: restore x0..x2 and tail-call d->refill[write] */
-    patch_branch(x->wdelta, miss_rd, here(x));
-    emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
-    emit(x, enc_ldr_x(2, CTX, x0 + 16));
-    emit(x, enc_b((intptr_t)d->refill[0] - (intptr_t)here(x)));
+    /* Soft-TLB miss (or cross-page): share x3..x7 save prologue, then dispatch read/write refill */
+    struct refill_fails f_rd = {.n = 0}, f_wr = {.n = 0};
+    uint32_t *done_rd[2] = {0}, *done_wr[2] = {0};
 
-    patch_branch(x->wdelta, miss_wr, here(x));
-    emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
-    emit(x, enc_ldr_x(2, CTX, x0 + 16));
-    emit(x, enc_b((intptr_t)d->refill[1] - (intptr_t)here(x)));
+    uint32_t *miss_common = here(x);
+    patch_branch(x->wdelta, miss_rd, miss_common);
+    patch_branch(x->wdelta, miss_wr, miss_common);
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_str_x(7, CTX, x0 + 56));
+    emit(x, enc_mov(6, 1));
+    emit(x, enc_mov(7, 0));
+    uint32_t *miss_is_write = here(x);
+    emit(x, enc_tbnz(7, ARENA_TLB_MODE_WRITE_BIT));
+    emit_arena_tlb_refill_body(x, false, &f_rd, done_rd);
 
-    return entry;
+    patch_branch(x->wdelta, miss_is_write, here(x));
+    emit_arena_tlb_refill_body(x, true, &f_wr, done_wr);
+
+    uint32_t *refill_done = here(x);
+    patch_branch(x->wdelta, done_rd[0], refill_done);
+    patch_branch(x->wdelta, done_rd[1], refill_done);
+    patch_branch(x->wdelta, done_wr[0], refill_done);
+    patch_branch(x->wdelta, done_wr[1], refill_done);
+    emit(x, enc_mov(0, 7)); /* restore mode into x0 for .hit */
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(7, CTX, x0 + 56));
+    emit(x, enc_b((intptr_t)hit - (intptr_t)here(x)));
+
+    emit_arena_tlb_fail(x, d, x0, &f_rd, &f_wr);
 }
 
 /* Increment the cpu's dbt_lookup_seq (uses up x1 and x2); see table_lookup */
@@ -2057,8 +2274,13 @@ void dbt_emit_routines(struct appine_dbt *d)
     emit(x, enc_ldp_x_post(29, 30, 31, FRAME_BYTES));
     emit(x, enc_ret());
 
-    d->refill[0] = emit_refill(x, false);
-    d->refill[1] = emit_refill(x, true);
+    if (dbt_uses_arena(d)) {
+        emit_arena_tlb_slow(x, d);
+    } else {
+        d->refill[0] = emit_refill(x, false);
+        d->refill[1] = emit_refill(x, true);
+        d->arena_tlb = NULL;
+    }
     d->lookup = emit_lookup(x, d);
 
     /* Landing pad of empty shadow return stack entries: look up by guest x30 through the same
@@ -2072,7 +2294,6 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->arena_ctx.nmemop_ranges = 0;
     d->arena_ctx.memop_min_word = UINT32_MAX;
     d->arena_ctx.memop_max_word = 0;
-    d->arena_tlb = dbt_uses_arena(d) ? emit_arena_tlb_slow(x, d) : NULL;
     if (dbt_uses_arena(d)) {
         d->memop_memset = emit_memop_da_memset(x, d);
         d->memop_memmove = emit_memop_da_memmove(x, d);

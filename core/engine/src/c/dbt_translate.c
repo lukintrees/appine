@@ -853,6 +853,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
             emit_arena_addr_tlb(x, SP_HOST, pc, base_ok, (int32_t)access_imm, bytes, !m->load, true,
                                 true);
         } else if (!t2_hit) {
+            bool is_slim = dbt_arena_base_is_slim(m);
             unsigned base = is_sp ? SP_HOST : rn_idx;
             if (!is_sp && is_stolen(rn_idx)) {
                 emit_load_guest_cached(x, T0, rn_idx);
@@ -865,7 +866,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
                  arena_imm_fits(m, m->imm, &is_unscaled))) {
                 access_imm = m->mode == M_POST ? 0 : m->imm;
                 if (base_ok) {
-                    emit_arena_addr_tlb(x, base, pc, true, 0, bytes, !m->load, is_sp, false);
+                    emit_arena_addr_tlb(x, base, pc, true, 0, bytes, !m->load, is_slim, false);
                     dbt_arena_t2_set_reg(x, rn_idx);
                 } else {
                     int32_t init_drift =
@@ -884,7 +885,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
                                            &tlb_lo, &tlb_hi, &tlb_write);
                     }
                     emit_arena_addr_tlb(x, base, pc, false, tlb_lo, (unsigned)(tlb_hi - tlb_lo),
-                                        tlb_write, is_sp, false);
+                                        tlb_write, is_slim, false);
                     dbt_arena_t2_set_reg_tlb(x, rn_idx, tlb_lo, tlb_hi, tlb_write);
                 }
             } else if (m->mode == M_PRE) {
@@ -905,7 +906,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
                     arena_scan_t2_span(x, rn_idx, 0, tlb_hi, tlb_write, 0, true, &tlb_lo, &tlb_hi,
                                        &tlb_write);
                 }
-                emit_arena_addr_tlb(x, addr_reg, pc, false, 0, (unsigned)tlb_hi, tlb_write, is_sp,
+                emit_arena_addr_tlb(x, addr_reg, pc, false, 0, (unsigned)tlb_hi, tlb_write, is_slim,
                                     false);
                 pre_validated_new = true;
                 pre_tlb_hi = tlb_hi;
@@ -926,7 +927,7 @@ static void emit_memop_direct_arena(struct xlate *x, const struct memop *m, uint
                 } else {
                     emit_add_const(x, T0, base, m->imm);
                 }
-                emit_arena_addr_tlb(x, T0, pc, false, 0, bytes, !m->load, is_sp, false);
+                emit_arena_addr_tlb(x, T0, pc, false, 0, bytes, !m->load, is_slim, false);
             }
         }
     }

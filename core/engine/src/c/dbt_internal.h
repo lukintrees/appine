@@ -162,12 +162,53 @@ enum { R_CODE, R_CHAIN, R_CHAIN_FWD, R_LOOKUP, R_INTERP, R_SVC, R_KICK, R_UNGROU
 #define STUB_ARENA_TLB (STUB_BR_MISS + 1)
 #define TRACE_MAX_STUB_WORDS 9
 /* Worst-case words emitted by emit_arena_tlb_stub():
- * - GPR base: 8 inline sparse seg probe + 2 got_addend + up to 4 T0-offset fixup + 2 adr/b to
- *   TO_ARENA_TLB + 4 metadata words = 20 words.
- * - SP_HOST base: skips inline sparse seg probe (SP is < 4 GiB in compact layout; rare high-VA
- *   stacks go straight to center-island Layer 1 TO_ARENA_TLB): 9 words (T2) or 11 words (T1). */
-#define ARENA_TLB_STUB_MAX_WORDS 20
-#define ARENA_TLB_SP_STUB_MAX_WORDS 11
+ * - GPR base: 8 inline sparse seg probe + 2 got_addend + 2 adr/b to TO_ARENA_TLB + up to 4
+ *   extended metadata words = 16 words (14 words in compact blocks, or 14-15 words for >4 KiB
+ *   wide Direct Arena groups that exit R_UNGROUP on Layer 2 miss).
+ * - SP_HOST / FP (x29) base: skips inline sparse seg probe (stack frames are < 4 GiB in compact
+ *   layout; rare high-VA stacks go straight to center-island Layer 1): 4-6 words (T2) or 8-10
+ *   words (dst_t1). */
+#define ARENA_TLB_STUB_MAX_WORDS 16
+#define ARENA_TLB_SP_STUB_MAX_WORDS 10
+
+/* Compact / extended metadata layout for STUB_ARENA_TLB (read by emit_arena_tlb_slow):
+ * - meta0 (both compact TO_REFILL_READ/WRITE and extended TO_ARENA_TLB):
+ *     [11:0]  bytes - 1 (1..4096)
+ *     [12]    fail_is_ungroup (0 = R_INTERP, 1 = R_UNGROUP)
+ *     [17:13] base_reg (host GPR 0..30)
+ *     [29:18] resume_back (1..4095 words back from &meta0 to s->resume; 0 = right after meta)
+ * - Compact (TO_REFILL_READ / TO_REFILL_WRITE on Direct Arena, 2 metadata words):
+ *     meta0[31:30] = signed 12-bit offset[11:10]
+ *     meta1[9:0]   = signed 12-bit offset[9:0] (range [-2048, +2047])
+ *     meta1[19:10] = rel_pc_words = (s->pc - block_pc) / 4 (0..1023)
+ *     meta1[31:20] = pc_pool_back = (&meta0 - pc_pool) / 4 (1..4095)
+ * - Extended (TO_ARENA_TLB, 3 words when offset == 0 or 4 words when offset != 0):
+ *     meta0[30]    = write (0 = read, 1 = write)
+ *     meta0[31]    = has_offset (1 => 4th word holds signed 32-bit offset)
+ *     [+4..+11]    = 64-bit guest pc
+ *     [+12..+15]   = int32_t offset (only when has_offset == 1) */
+#define ARENA_TLB_BYTES_BITS 12
+#define ARENA_TLB_FAIL_BIT 12
+#define ARENA_TLB_BASE_SHIFT 13
+#define ARENA_TLB_BASE_BITS 5
+#define ARENA_TLB_RESUME_SHIFT 18
+#define ARENA_TLB_RESUME_BITS 12
+#define ARENA_TLB_OFF_HI_SHIFT 30
+#define ARENA_TLB_OFF_LO_BITS 10
+#define ARENA_TLB_COMPACT_OFF_BITS 12
+#define ARENA_TLB_RELPC_SHIFT 10
+#define ARENA_TLB_RELPC_BITS 10
+#define ARENA_TLB_PCPOOL_SHIFT 20
+#define ARENA_TLB_PCPOOL_BITS 12
+#define ARENA_TLB_EXT_WRITE_BIT 30
+#define ARENA_TLB_EXT_HAS_OFF_BIT 31
+#define ARENA_TLB_COMPACT_OFF_MIN (-(1 << (ARENA_TLB_COMPACT_OFF_BITS - 1)))
+#define ARENA_TLB_COMPACT_OFF_MAX ((1 << (ARENA_TLB_COMPACT_OFF_BITS - 1)) - 1)
+_Static_assert(MAX_BLOCK_WORDS <= (1u << ARENA_TLB_RESUME_BITS) &&
+                   MAX_BLOCK_WORDS <= (1u << ARENA_TLB_PCPOOL_BITS),
+               "STUB_ARENA_TLB backward deltas must cover MAX_BLOCK_WORDS");
+_Static_assert(MAX_BLOCK_INSNS <= (1u << ARENA_TLB_RELPC_BITS),
+               "STUB_ARENA_TLB compact rel_pc_words must cover MAX_BLOCK_INSNS");
 
 /* The most words one stub takes: a link stub takes 5 words (6 when the pc does not fit in 48
  * bits), an exit stub 4 (5), a refill stub 5 */
@@ -1384,7 +1425,7 @@ struct stub {
     int32_t offset;
     unsigned bytes;
     bool write;
-    bool is_sp;  /* STUB_ARENA_TLB on SP (incl. M_PRE in T0): skip Layer 2 sparse-segment probe */
+    bool is_sp;  /* STUB_ARENA_TLB on SP/FP (x29): skip Layer 2 sparse-segment probe */
     bool dst_t1; /* STUB_ARENA_TLB on SP_HOST: deliver host(SP) in T1 and preserve live T2 */
     unsigned fail;
     uint8_t base_reg;
@@ -1504,8 +1545,14 @@ _Static_assert(LEAF_INLINE_MAX_CALLER + LEAF_INLINE_MAX_CALLEE <= MAX_BLOCK_INSN
 #define ARENA_T2_CONST 32
 #define ARENA_T2_DRIFT_MAX 16384
 #define ARENA_INLINE_IMM_MAX 32768
+/* Direct Arena hardware MMU is contiguous across Window 0 and 128 MiB sparse segments with
+ * ±64 KiB guard bands: groups may span up to ARENA_INLINE_IMM_MAX - 16 so 16-byte-aligned
+ * anchoring at g->lo & ~15 keeps every member strictly within [0, 32 KiB). */
+#define ARENA_GROUP_SPAN (ARENA_INLINE_IMM_MAX - 16)
 _Static_assert(ARENA_INLINE_IMM_MAX + 64 < APPINE_DIRECT_ARENA_GUARD,
                "Direct Arena inline offset + max access size must stay inside guard bands");
+_Static_assert(ARENA_GROUP_SPAN + 16 <= ARENA_INLINE_IMM_MAX,
+               "Direct Arena anchored group span must stay within ARENA_INLINE_IMM_MAX");
 _Static_assert(ARENA_T2_DRIFT_MAX < ARENA_INLINE_IMM_MAX,
                "Direct Arena T2 drift cap must stay inside inline offset limit");
 
@@ -2953,6 +3000,13 @@ _Static_assert(sizeof(struct memop) <= 32, "compact struct memop");
 static inline unsigned memop_bytes(const struct memop *m)
 {
     return m->structure ? m->bytes : (m->pair ? 2u : 1u) << m->size;
+}
+
+/* Stack/frame-pointer bases (SP / x29, non-M_REG) live < 4 GiB in compact layout and skip the
+ * 10-word inline Layer 2 sparse-segment probe in STUB_ARENA_TLB. */
+static inline bool dbt_arena_base_is_slim(const struct memop *m)
+{
+    return m->mode != M_REG && (m->rn == 31 || m->rn == 29);
 }
 
 /* Whether instruction j is already claimed by an active or hoisted group */

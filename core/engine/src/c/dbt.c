@@ -117,82 +117,142 @@ static void emit_refill_stub(struct xlate *x, const struct stub *s)
  * thread has no Layer 2 sparse high-VA segments so JIT probes never need a NULL check. */
 static const struct appine_arena_seg_table empty_arena_seg_table;
 
-/* Emit the center-island `TO_ARENA_TLB` call + 4 metadata words. When `resume_target` is NULL,
- * execution resumes immediately after the 4 metadata words (`resume = 4`). */
-static void emit_arena_tlb_call(struct xlate *x, const struct stub *s, unsigned base,
-                                const uint32_t *resume_target)
+/* Whether `s` can use the 2-word compact STUB_ARENA_TLB metadata (relative to the block's shared
+ * `.quad x->pc` pool). */
+static inline bool arena_tlb_can_compact(const struct xlate *x, const struct stub *s)
 {
-    if (base != T0)
-        emit(x, enc_mov(T0, base));
+    if (s->bytes == 0 || s->bytes > 4096 || s->offset < ARENA_TLB_COMPACT_OFF_MIN ||
+        s->offset > ARENA_TLB_COMPACT_OFF_MAX)
+        return false;
+    int64_t rel = (int64_t)(s->pc - x->pc);
+    return (rel & 3) == 0 && rel >= 0 && (uint64_t)rel < ((uint64_t)1u << (ARENA_TLB_RELPC_BITS + 2));
+}
+
+/* Encode a positive backward word delta from `meta_addr` to `target` within `MAX_BLOCK_WORDS`. */
+static inline uint32_t arena_tlb_back_delta(const struct xlate *x, const uint32_t *meta_addr,
+                                            const uint32_t *target, unsigned bits)
+{
+    intptr_t diff = meta_addr - target;
+    if (x->n < MAX_BLOCK_WORDS && (diff <= 0 || diff >= MAX_BLOCK_WORDS))
+        appine_guard_fail();
+    return (uint32_t)diff & ((1u << bits) - 1u);
+}
+
+/* Emit the center-island Layer 1 Soft-TLB call + metadata (no `mov T0, base` needed — the
+ * routine decodes `base_reg` from meta0[17:13] and returns `T2 = base + addend` directly to
+ * `s->resume`, or immediately after the metadata when `s->dst_t1` holds). */
+static void emit_arena_tlb_call(struct xlate *x, const struct stub *s, const uint32_t *pc_pool)
+{
+    unsigned base = s->base_reg;
+    if (s->bytes == 0 || s->bytes > 4096 || (s->fail != R_INTERP && s->fail != R_UNGROUP) ||
+        base >= 31 || base == T1 || base == T2)
+        appine_guard_fail();
+    bool compact = pc_pool != NULL && arena_tlb_can_compact(x, s);
     emit(x, enc_adr(T1, 8));
-    emit_to_routine(x, TO_ARENA_TLB);
-    intptr_t resume = resume_target ? (resume_target - here(x)) : 4;
-    emit(x, (uint32_t)resume << REFILL_RESUME_SHIFT | s->fail << REFILL_REASON_SHIFT |
-                (s->bytes - 1));
+    emit_to_routine(x, compact ? (s->write ? TO_REFILL_WRITE : TO_REFILL_READ) : TO_ARENA_TLB);
+
+    const uint32_t *meta_addr = here(x);
+    uint32_t resume_back =
+        s->dst_t1 ? 0u : arena_tlb_back_delta(x, meta_addr, s->resume, ARENA_TLB_RESUME_BITS);
+    uint32_t meta0 = (uint32_t)(s->bytes - 1) |
+                     ((s->fail == R_UNGROUP ? 1u : 0u) << ARENA_TLB_FAIL_BIT) |
+                     (base << ARENA_TLB_BASE_SHIFT) | (resume_back << ARENA_TLB_RESUME_SHIFT);
+    if (compact) {
+        uint32_t pc_pool_back = arena_tlb_back_delta(x, meta_addr, pc_pool, ARENA_TLB_PCPOOL_BITS);
+        uint32_t rel_pc_words = (uint32_t)((s->pc - x->pc) >> 2);
+        uint32_t off12 = (uint32_t)s->offset & ((1u << ARENA_TLB_COMPACT_OFF_BITS) - 1u);
+        meta0 |= (off12 >> ARENA_TLB_OFF_LO_BITS) << ARENA_TLB_OFF_HI_SHIFT;
+        uint32_t meta1 = (off12 & ((1u << ARENA_TLB_OFF_LO_BITS) - 1u)) |
+                         (rel_pc_words << ARENA_TLB_RELPC_SHIFT) |
+                         (pc_pool_back << ARENA_TLB_PCPOOL_SHIFT);
+        emit(x, meta0);
+        emit(x, meta1);
+        return;
+    }
+    bool has_off = s->offset != 0;
+    meta0 |= ((s->write ? 1u : 0u) << ARENA_TLB_EXT_WRITE_BIT) |
+             ((has_off ? 1u : 0u) << ARENA_TLB_EXT_HAS_OFF_BIT);
+    emit(x, meta0);
     emit(x, (uint32_t)s->pc);
     emit(x, (uint32_t)(s->pc >> 32));
-    emit(x, ((uint32_t)s->offset & 0x00ffffffu) | (s->write ? (1u << 31) : 0u));
+    if (has_off)
+        emit(x, (uint32_t)s->offset);
+}
+
+/* Emit the Layer 1 fallback tail of STUB_ARENA_TLB: wide (>4 KiB) Direct Arena groups exit
+ * `R_UNGROUP`, while <=4 KiB accesses call `emit_arena_tlb_slow`. */
+static void emit_arena_tlb_layer1_fallback(struct xlate *x, const struct stub *s,
+                                           const uint32_t *pc_pool)
+{
+    if (s->bytes > 4096) {
+        if (s->fail != R_UNGROUP || s->dst_t1)
+            appine_guard_fail();
+        emit_exit_stub(x, R_UNGROUP, s->pc);
+        return;
+    }
+    emit_arena_tlb_call(x, s, pc_pool);
+}
+
+/* Emit one shared `.quad x->pc` pool entry strictly when compact STUB_ARENA_TLB metadata saves
+ * more than the 2 words spent on the pool entry. */
+static const uint32_t *emit_arena_pc_pool(struct xlate *x)
+{
+    if (!dbt_uses_arena(x->d))
+        return NULL;
+    unsigned compact_saving = 0;
+    for (unsigned i = 0; i < x->nstubs; i++) {
+        const struct stub *s = &x->stubs[i];
+        if (s->reason == STUB_ARENA_TLB && arena_tlb_can_compact(x, s))
+            compact_saving += s->offset == 0 ? 1u : 2u;
+    }
+    if (compact_saving <= 2)
+        return NULL;
+    const uint32_t *pc_pool = here(x);
+    emit(x, (uint32_t)x->pc);
+    emit(x, (uint32_t)(x->pc >> 32));
+    return pc_pool;
 }
 
 /*
  * Out-of-arena Sparse Segment + Soft-TLB fallback stub for Hybrid Tier 2 (STUB_ARENA_TLB):
  * Entered on `bic T1, base_reg, ARENA_MASK; cbnz T1, stub` when a guest VA lies outside
  * `[0, arena_size)` (e.g., high-VA PartitionAlloc, V8 sandbox, `[vvar]`, kernel VA, or TBI0
- * tagged pointer). For non-SP bases, probes the 128 x 128 MiB XOR-hashed sparse segment table in
- * `cpu->dbt_arena_segs` (8 NZCV-free instructions using only T1/T2, preserving `base_reg` and
- * `M_PRE`'s `T0`), rejoining the native hardware-MMU `[T2, #imm]` access immediately on hit
- * (where outer `±64 KiB` segment guards catch any cross-segment `|imm| <= 32 KiB` straddle).
- * On segment miss (or directly for `s->is_sp`), validates `[base_reg + offset, base_reg + offset +
- * bytes)` via the shared center-island `TO_ARENA_TLB` routine (4 KiB Soft-TLB + `d->refill[write]`
- * on miss), computes `T2 = addend + base_reg` (or `T1 = addend + base_reg` while preserving live
- * `T2` via `cpu->dbt_groups[7]` when `s->dst_t1`), and branches back to `s->resume`. Strictly
+ * tagged pointer). For general GPR bases, probes the 128 x 128 MiB XOR-hashed sparse segment
+ * table in `cpu->dbt_arena_segs` (8 NZCV-free instructions using only T1/T2, preserving
+ * `base_reg` and `M_PRE`'s `T0`), rejoining the native hardware-MMU `[T2, #imm]` access
+ * immediately on hit (where outer `±64 KiB` segment guards catch any cross-segment `|imm| <=
+ * 32 KiB` straddle). On segment miss (or directly for `s->is_sp` stack/FP bases), wide Direct
+ * Arena groups (`bytes > 4096`) exit `R_UNGROUP`, while `<= 4096 B` accesses validate
+ * `[base_reg + offset, base_reg + offset + bytes)` via the shared center-island Layer 1 Soft-TLB
+ * + refill routine, computing `T2 = base_reg + addend` directly and returning to `s->resume` (or
+ * copying into `T1` and restoring live `T2` from `cpu->dbt_groups[7]` when `s->dst_t1`). Strictly
  * NZCV-free and preserves all guest registers.
  */
-static void emit_arena_tlb_stub(struct xlate *x, const struct stub *s)
+static void emit_arena_tlb_stub(struct xlate *x, const struct stub *s, const uint32_t *pc_pool)
 {
-    if (s->bytes == 0 || s->bytes > 4096 || s->bytes > (1u << REFILL_REASON_SHIFT) ||
-        s->fail >> (REFILL_RESUME_SHIFT - REFILL_REASON_SHIFT) ||
-        s->offset < -(1 << 23) || s->offset >= (1 << 23))
-        appine_guard_fail();
-    unsigned base = s->base_reg;
     if (s->is_sp) {
-        /* SP is < 4 GiB in compact layout; skip the 10-word inline sparse-segment probe and
-         * route rare high-VA stacks straight to center-island Layer 1 TO_ARENA_TLB (8-9 words for
-         * T2, or 11 words when preserving a live non-SP host base in T2 via dbt_groups[7]). */
+        /* Stack/FP bases are < 4 GiB in compact layout; skip the 10-word inline sparse-segment
+         * probe and route rare high-VA frames straight to center-island Layer 1 (4-6 words for
+         * T2, or 8-10 words when preserving a live non-SP host base in T2 via dbt_groups[7]). */
         size_t save_off = offsetof(struct appine_cpu, dbt_groups) + 7 * 8;
         if (s->dst_t1)
             emit(x, enc_str_x(T2, CTX, save_off));
-        emit_arena_tlb_call(x, s, base, NULL);
+        emit_arena_tlb_layer1_fallback(x, s, pc_pool);
         if (s->dst_t1) {
-            emit(x, enc_add_lsl(T1, base, T2, 0));
+            emit(x, enc_mov(T1, T2));
             emit(x, enc_ldr_x(T2, CTX, save_off));
-        } else if (base == T0 && s->offset != 0) {
-            emit(x, enc_add_lsl(T2, T2, T0, 0));
-            emit_add_const(x, T2, T2, -(int64_t)s->offset);
-        } else {
-            emit(x, enc_add_lsl(T2, base, T2, 0));
+            emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
         }
-        emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
         return;
     }
     /* Layer 2 fast path: inline 128 x 128 MiB sparse segment table probe (10 words, 0 spills). */
+    unsigned base = s->base_reg;
     uint32_t *seg_miss = dbt_emit_arena_seg_probe(x, base, T1, T2);
-    uint32_t *got_addend = here(x);
     emit(x, enc_add_lsl(T2, base, T2, 0));
     emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
 
-    uint32_t *resume_target = got_addend;
-    if (base == T0 && s->offset != 0) {
-        /* TO_ARENA_TLB advances T0 to base + offset; recover host(base) = addend + T0 - offset. */
-        resume_target = here(x);
-        emit(x, enc_add_lsl(T2, T2, T0, 0));
-        emit_add_const(x, T2, T2, -(int64_t)s->offset);
-        emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
-    }
-
-    /* Layer 1 fallback: shared center-island Soft-TLB + d->refill[write] (6-7 words). */
     patch_local(x, seg_miss, here(x));
-    emit_arena_tlb_call(x, s, base, resume_target);
+    emit_arena_tlb_layer1_fallback(x, s, pc_pool);
 }
 
 /* Emit deduplicated immutable .rodata literal pool (largest widths first so 8B/4B literals can
@@ -241,6 +301,7 @@ void dbt_emit_stubs(struct xlate *x)
             s->branch = x->fixups[k].site;
         s->sites++;
     }
+    const uint32_t *pc_pool = emit_arena_pc_pool(x);
     for (unsigned i = 0; i < x->nstubs; i++) {
         struct stub *s = &x->stubs[i];
         s->addr = here(x);
@@ -249,7 +310,7 @@ void dbt_emit_stubs(struct xlate *x)
             continue;
         }
         if (s->reason == STUB_ARENA_TLB) {
-            emit_arena_tlb_stub(x, s);
+            emit_arena_tlb_stub(x, s, pc_pool);
             continue;
         }
         if (s->reason == STUB_LOAD_FP) {
