@@ -112,13 +112,13 @@ struct appine_itlb_entry {
 struct appine_mmu;
 
 /*
- * Direct Arena Layer 2 sparse high-VA segment table (128 x 128 MiB XOR-hashed direct-mapped
+ * Direct Arena Layer 2 sparse high-VA segment table (256 x 128 MiB XOR-hashed direct-mapped
  * table). Shared read-only across all threads of one address space while executing guest code;
  * mutated only while sibling threads are quiesced.
  */
 #define APPINE_ARENA_SEG_SHIFT 27u
 #define APPINE_ARENA_SEG_SIZE (UINT64_C(1) << APPINE_ARENA_SEG_SHIFT)
-#define APPINE_ARENA_SEG_BITS 7u
+#define APPINE_ARENA_SEG_BITS 8u
 #define APPINE_ARENA_SEG_SLOTS (1u << APPINE_ARENA_SEG_BITS)
 #define APPINE_ARENA_SEG_HASH_SHIFT 5u
 
@@ -135,7 +135,7 @@ struct appine_arena_seg_rev {
 };
 
 struct appine_arena_seg_table {
-    /* Offset 0: 128 * 16 = 2048 bytes, indexed directly by JIT as [ptr + idx * 16]. */
+    /* Offset 0: 256 * 16 = 4096 bytes, indexed directly by JIT as [ptr + idx * 16]. */
     _Alignas(16) struct appine_arena_seg slots[APPINE_ARENA_SEG_SLOTS];
     uint32_t active;
     uint32_t reserved;
@@ -156,7 +156,7 @@ struct appine_cpu {
     uint64_t fpcr;
     uint64_t fpsr;
     uint64_t tpidr_el0;
-    /* Tier 2 Direct Arena: pointer to this address space's 128 x 128 MiB sparse segment table
+    /* Tier 2 Direct Arena: pointer to this address space's 256 x 128 MiB sparse segment table
      * (always non-NULL inside Direct Arena runs; points to an empty zeroed table when unused) */
     const struct appine_arena_seg_table *dbt_arena_segs;
     uint64_t fault_addr;

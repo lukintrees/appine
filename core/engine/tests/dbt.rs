@@ -18340,6 +18340,11 @@ fn direct_arena_layer2_sparse_segments_guard_and_memops() {
     const SEG_B_GVA: u64 = 0x0c_0000_0000;
     const SEG_C_GVA: u64 = 0x50_0000_0000;
     const UNMIRRORED_GVA: u64 = 0x60_0000_0000;
+    assert_eq!(appine_engine::ARENA_SEG_SLOTS, 256);
+    assert!(
+        ArenaSegTable::hash_index(SEG_B_GVA >> ARENA_SEG_SHIFT) >= 128,
+        "SEG_B_GVA must exercise upper-half [128..256) ArenaSegTable slots"
+    );
     assert_ne!(
         ArenaSegTable::hash_index(SEG_A_GVA >> ARENA_SEG_SHIFT),
         ArenaSegTable::hash_index(SEG_B_GVA >> ARENA_SEG_SHIFT)

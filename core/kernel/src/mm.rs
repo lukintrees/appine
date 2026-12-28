@@ -605,10 +605,63 @@ pub(crate) enum PopulateStep {
     Fill(Rc<Fill>, u64),
 }
 
+/// Tracks consecutive sequential guest page faults on a `Backing::Shared` tmpfs VMA so bulk
+/// sequential fills (e.g. Wayland SHM framebuffers and `/dev/shm` Mojo buffers) cluster tmpfs
+/// admission, soft-MMU fills, and Direct Arena mirroring after proving a sequential streak, while
+/// keeping isolated, small, private, and tight-quota faults strictly single-page.
+#[derive(Clone, Copy, Default)]
+struct TmpfsFaultSeq {
+    next_offset: u64,
+    streak: u16,
+    last_write: bool,
+}
+
+impl TmpfsFaultSeq {
+    /// Number of consecutive sequential single-page shared tmpfs faults before clustering begins.
+    const STREAK_MIN: u16 = 4;
+    /// Initial cluster size once a sequential shared tmpfs fault streak is established (`16 KiB`).
+    const CLUSTER_BASE: u64 = 16 * 1024;
+    /// Maximum cluster size for sequential shared tmpfs faults (`512 KiB`, within one `2 MiB` leaf).
+    const CLUSTER_MAX: u64 = 512 * 1024;
+    /// Maximum doubling shift from `CLUSTER_BASE` to `CLUSTER_MAX`.
+    const MAX_SHIFT: u32 = (Self::CLUSTER_MAX / Self::CLUSTER_BASE).trailing_zeros();
+    /// Minimum free tmpfs quota pages (`4 MiB`) required before clustering shared holes.
+    const MIN_FREE_PAGES: u64 = 1024;
+
+    /// Returns `(next_streak, effective_demand)` for a single-page shared tmpfs fault at `offset`.
+    fn next_demand(
+        self,
+        tmpfs: &crate::vfs::TmpfsMapping,
+        offset: u64,
+        len: u64,
+        write: bool,
+    ) -> (u16, u64) {
+        let streak = if self.streak > 0 && offset == self.next_offset && write == self.last_write {
+            self.streak.saturating_add(1)
+        } else {
+            1
+        };
+        let demand = if streak > Self::STREAK_MIN
+            && len > PAGE_SIZE
+            && tmpfs.has_cluster_headroom(Self::MIN_FREE_PAGES)
+        {
+            let shift = u32::from(streak - Self::STREAK_MIN - 1).min(Self::MAX_SHIFT);
+            (Self::CLUSTER_BASE << shift)
+                .min(Self::CLUSTER_MAX)
+                .min(len)
+        } else {
+            PAGE_SIZE
+        };
+        (streak, demand)
+    }
+}
+
 struct FilePages {
     tmpfs: Option<Rc<crate::vfs::TmpfsMapping>>,
     /// File offsets with private copies. Split ordinary VMAs share this set across host pages.
     copied: std::cell::RefCell<BTreeSet<u64>>,
+    /// Sequential fault detector for `Backing::Shared` tmpfs clustering.
+    seq: Cell<TmpfsFaultSeq>,
 }
 
 impl FilePages {
@@ -616,6 +669,7 @@ impl FilePages {
         Rc::new(Self {
             tmpfs,
             copied: copied.into(),
+            seq: Cell::new(TmpfsFaultSeq::default()),
         })
     }
 
@@ -659,12 +713,25 @@ impl FilePages {
             return Ok((within_page, true));
         }
         let span = if let Some(tmpfs) = &self.tmpfs {
-            tmpfs.fault_range(
-                offset,
-                if private { PAGE_SIZE } else { demand },
-                len,
-                !private && write,
-            )?
+            if !private && demand == PAGE_SIZE {
+                let (streak, effective_demand) =
+                    self.seq.get().next_demand(tmpfs, offset, len, write);
+                let admitted = tmpfs.fault_range(offset, effective_demand, len, write)?;
+                self.seq.set(TmpfsFaultSeq {
+                    next_offset: offset.saturating_add(admitted),
+                    streak,
+                    last_write: write,
+                });
+                admitted
+            } else {
+                self.seq.set(TmpfsFaultSeq::default());
+                tmpfs.fault_range(
+                    offset,
+                    if private { PAGE_SIZE } else { demand },
+                    len,
+                    !private && write,
+                )?
+            }
         } else {
             within_page
         };
@@ -15035,14 +15102,74 @@ impl Mm {
                 }
             }
         }
+        let has_arena = self.direct_arena.is_some();
+        if !has_arena || runs.runs.len() <= 1 {
+            for (s, g, _, n) in runs.runs {
+                let full = mmu_prot(self.vmas[&s].prot);
+                // If demotion fails, a later write fault retries with the loan gone.
+                // Likewise, an arena permission-upgrade failure is benign (the page stays read-only
+                // and refaults safely via `ensure_arena_mirrored`).
+                if self.mmu.protect_shared(g, n, full).is_ok() && has_arena {
+                    let _ = self.arena_op_with_relief(|a| a.protect(g, n, full));
+                }
+            }
+            return;
+        }
+        let mut pending: Vec<(u64, u64, u64, u32)> = Vec::with_capacity(runs.runs.len());
         for (s, g, _, n) in runs.runs {
             let full = mmu_prot(self.vmas[&s].prot);
-            // If demotion fails, a later write fault retries with the loan gone.
-            // Likewise, an arena permission-upgrade failure is benign (the page stays read-only
-            // and refaults safely via `ensure_arena_mirrored`).
-            if self.mmu.protect_shared(g, n, full).is_ok() && self.direct_arena.is_some() {
-                let _ = self.arena_op_with_relief(|a| a.protect(g, n, full));
+            if self.mmu.protect_shared(g, n, full).is_ok() {
+                pending.push((s, g, g + n, full));
             }
+        }
+        self.repossess_arena_protect(pending);
+    }
+
+    /// Coalesces `pending` `(vma_start, lo, hi, full_prot)` runs in-place across adjacent VMAs and
+    /// small non-CoW gaps inside the same written anonymous VMA, then upgrades Direct Arena mirrors
+    /// after releasing the `self.cow` borrow.
+    fn repossess_arena_protect(&self, mut pending: Vec<(u64, u64, u64, u32)>) {
+        /// Maximum already-owned non-CoW gap inside the same written anonymous VMA bridged into
+        /// a single `arena.protect` call (MirrorMap never touches unmirrored holes).
+        const REPOSSESS_BRIDGE_MAX: u64 = 64 * 1024;
+        if pending.is_empty() {
+            return;
+        }
+        pending.sort_unstable_by_key(|&(_, lo, _, _)| lo);
+        let merged_len = {
+            let cow = self.cow.borrow();
+            let mut out = 0usize;
+            for i in 0..pending.len() {
+                let (s, lo, hi, full) = pending[i];
+                let can_merge = if out > 0 {
+                    let (ps, _, phi, pfull) = pending[out - 1];
+                    pfull == full
+                        && (phi == lo
+                            || (ps == s
+                                && full != 0
+                                && lo > phi
+                                && lo - phi <= REPOSSESS_BRIDGE_MAX
+                                && {
+                                    let v = &self.vmas[&s];
+                                    v.written.get()
+                                        && !v.probe_writes.get()
+                                        && !cow.has_lent_in(phi, lo)
+                                        && !cow.has_borrowed_in(phi, lo)
+                                }))
+                } else {
+                    false
+                };
+                if can_merge {
+                    pending[out - 1].2 = hi;
+                } else {
+                    pending[out] = (s, lo, hi, full);
+                    out += 1;
+                }
+            }
+            out
+        };
+        for &(_, plo, phi, pfull) in &pending[..merged_len] {
+            let _ = self.arena_op_with_relief(|a| a.protect(plo, phi - plo, pfull));
         }
     }
 
@@ -16496,6 +16623,10 @@ impl Mm {
         disk_cache: Option<&Arc<DbtDiskCache>>,
     ) -> Option<Arc<CodeSpace>> {
         self.code_space_with_arenas(groups, disk_cache, None)
+    }
+
+    pub(crate) fn direct_arena_for_test(&self) -> Option<&ArenaLease> {
+        self.direct_arena.as_ref()
     }
 
     pub(crate) fn attach_direct_arena_for_test(

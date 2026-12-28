@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 7 confirmed bugs)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: `Cached::stat_ino`, `Vfs::resolve_tracking_overlay` pure-overlay walk tracking, and `Vfs::accessed -> bool` cache invalidation)
+> Maintained: 2026-12-28 (targeted verification only since the full mapping; latest change: cached FIEMAP reservation support and added tmpfs cluster headroom check on TmpfsMapping)
 
 ## Responsibilities
 
@@ -16,7 +16,7 @@ Path resolution, mount-flag checks, tmpfs instances/accounting, `/dev` setup, `/
 - `Node::{Store, Pseudo, Overlay, Fuse}` pairs `MountId` with store `Ino`, `PseudoNode`, `OvlId`, or `FuseId` (`Node::ino` returns `Some` only for `Store`). `Dentry = (Node, Vec<u8>)`; `WalkDentry` adds `unlinked`.
 - `FsContext` holds `root`, `cwd`, `umask`, `MntNs`. `Vfs` owns `Store`, mounts/namespaces, `Cached`, `ExeCache`, `Overlays`, `Fuses`, per-ns `ns_events`, `removed_dirs`, `memfd_sizes`, `tmpfs_file_ranges`, `anon` attrs, `sweep_bits` (`VFS_*`), and `display_socket_ino`.
 - `Pseudo` supplies lookup, kind, parent/name, readlink, magic jumps/dentries, `protected_symlinks`, `missing`, and `searched` (`View` live, `Offline` boot/host). `Cached` snapshots `store::Meta`, `store_points`, `usable`, `root_readonly`, `root_noexec` (`CachedCred` drives `can_search`/`check_dac`); `Pending` has 64 inline slots; `WalkPending` has 32 stack slots + `overflow`/symlink `bufs`.
-- `Tmpfs` holds ephemeral `root`, `TmpfsParams`, `used`, `changed`, and `unlinked` (`UnlinkedTmpfs`); `TmpfsFileRanges` tracks `allocated`/`data` `PageRuns`; `TmpfsMapping` handles fault/punch; `TmpfsOptions` parses mount/remount options.
+- `Tmpfs` holds ephemeral `root`, `TmpfsParams`, `used`, `changed`, and `unlinked` (`UnlinkedTmpfs`); `TmpfsFileRanges` tracks `allocated`/`data` `PageRuns`; `TmpfsMapping` handles fault/punch (caching `FS_IOC_FIEMAP` `host_reservations` support and exposing `has_cluster_headroom` for sequential shared-fault clustering); `TmpfsOptions` parses mount/remount options.
 - `Attrs::{Store, Overlay, Pts, Anon, Mq, MqDir, Cgroup, Fuse}` routes mutable metadata; `AnonTarget::{Pipe, Socket}` backs `AnonAttrs`; `Device` models `/dev` char/loop devices.
 
 ## Public entry points

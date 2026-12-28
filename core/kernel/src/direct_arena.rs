@@ -1286,34 +1286,89 @@ impl MirrorMap {
     }
 
     fn protect_range(&self, host_base: u64, lo: u64, end: u64, hp: libc::c_int) -> ArenaOpResult {
+        /// Maximum contiguous already-matching mirrored gap bridged into a single `mprotect`
+        /// syscall so sparse CoW upgrades collapse without walking huge unchanged regions or
+        /// ever crossing unmirrored `PROT_NONE` holes.
+        const PROTECT_BRIDGE_MAX: u64 = 64 * 1024;
+        /// Pending contiguous `mprotect` span `[lo, dirty_hi)` plus the contiguous mirrored
+        /// frontier `contig_hi` (which may extend past `dirty_hi` across already-`hp` intervals).
+        #[derive(Clone, Copy)]
+        struct ProtectBatch {
+            lo: u64,
+            dirty_hi: u64,
+            contig_hi: u64,
+        }
         let mut updated = Vec::new();
         let mut err = ArenaOpResult::Ok;
         {
             let map = self.intervals.borrow();
             let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+            let mut batch: Option<ProtectBatch> = None;
+            let mut flush_batch = |batch: &mut Option<ProtectBatch>| -> bool {
+                let Some(b) = batch.take() else {
+                    return true;
+                };
+                // SAFETY: `[host_base + b.lo, host_base + b.dirty_hi)` consists solely of currently
+                // mirrored contiguous sub-intervals inside an active window/segment and `hp`
+                // never grants EXEC.
+                let res = unsafe {
+                    host_mprotect_checked(
+                        (host_base + b.lo) as *mut libc::c_void,
+                        (b.dirty_hi - b.lo) as usize,
+                        hp,
+                    )
+                };
+                if res == ArenaOpResult::Ok {
+                    updated.push((b.lo, b.dirty_hi));
+                    true
+                } else {
+                    err = combine_arena_err(err, res);
+                    res != ArenaOpResult::OutOfMemory
+                }
+            };
             for (&s, &(e, old_hp)) in map.range(first..end) {
                 let sub_lo = lo.max(s);
                 let sub_hi = end.min(e);
-                if sub_lo < sub_hi && old_hp != hp {
-                    // SAFETY: `[host_base + sub_lo, host_base + sub_hi)` is a currently mirrored
-                    // sub-interval inside an active window/segment and `hp` never grants EXEC.
-                    let res = unsafe {
-                        host_mprotect_checked(
-                            (host_base + sub_lo) as *mut libc::c_void,
-                            (sub_hi - sub_lo) as usize,
-                            hp,
-                        )
-                    };
-                    if res == ArenaOpResult::Ok {
-                        updated.push((sub_lo, sub_hi));
-                    } else {
-                        err = combine_arena_err(err, res);
-                        if res == ArenaOpResult::OutOfMemory {
+                if sub_lo >= sub_hi {
+                    continue;
+                }
+                if old_hp == hp {
+                    if let Some(mut b) = batch {
+                        if sub_lo == b.contig_hi && sub_hi - b.dirty_hi <= PROTECT_BRIDGE_MAX {
+                            b.contig_hi = sub_hi;
+                            batch = Some(b);
+                        } else if !flush_batch(&mut batch) {
                             break;
                         }
                     }
+                    continue;
+                }
+                match batch {
+                    Some(mut b) if sub_lo == b.contig_hi => {
+                        b.dirty_hi = sub_hi;
+                        b.contig_hi = sub_hi;
+                        batch = Some(b);
+                    }
+                    Some(_) => {
+                        if !flush_batch(&mut batch) {
+                            break;
+                        }
+                        batch = Some(ProtectBatch {
+                            lo: sub_lo,
+                            dirty_hi: sub_hi,
+                            contig_hi: sub_hi,
+                        });
+                    }
+                    None => {
+                        batch = Some(ProtectBatch {
+                            lo: sub_lo,
+                            dirty_hi: sub_hi,
+                            contig_hi: sub_hi,
+                        });
+                    }
                 }
             }
+            let _ = flush_batch(&mut batch);
         }
         for (sub_lo, sub_hi) in updated {
             self.note(sub_lo, sub_hi, hp);
@@ -1639,7 +1694,7 @@ impl ArenaLease {
         if first_seg > last_seg {
             return false;
         }
-        // When the range is huge (e.g. a 1 TiB reservation), scan active segments (<= 128) instead.
+        // When the range is huge (e.g. a 1 TiB reservation), scan active segments (<= ARENA_SEG_SLOTS) instead.
         if last_seg - first_seg > segs.len() as u64 {
             return segs
                 .values()
@@ -9014,6 +9069,361 @@ mod tests {
         drop(child1);
         drop(parent_rc);
         let _ = std::fs::remove_dir_all(&dir);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn repossess_coalesces_arena_protect_and_preserves_remaining_loans_and_holes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        let owners = new_owners();
+        let (parent_rc, base) = new_arena_mm(&owners);
+
+        // 1. Direct MirrorMap::protect_range test: bridges small contiguous already-RW gaps
+        //    (<= 64 KiB) without touching unmirrored PROT_NONE holes or large (> 64 KiB) gaps.
+        let vma_base: u64 = 0x2000_0000;
+        {
+            let mut mm = parent_rc.borrow_mut();
+            let a = mm
+                .mmap(
+                    vma_base,
+                    4 * PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .expect("map block 1");
+            assert_eq!(a, vma_base);
+            // Leave an unmirrored PROT_NONE hole at vma_base + 4*PAGE_SIZE..5*PAGE_SIZE, then a
+            // > 64 KiB (20-page) block so both hole separation and > PROTECT_BRIDGE_MAX flush are
+            // exercised.
+            let b = mm
+                .mmap(
+                    vma_base + 5 * PAGE_SIZE,
+                    20 * PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .expect("map block 2");
+            assert_eq!(b, vma_base + 5 * PAGE_SIZE);
+            // Touch pages so all mapped pages are mirrored RW.
+            for p in (0u64..4).chain(5..25) {
+                mm.write(
+                    UserSlice::new(vma_base + p * PAGE_SIZE, 8),
+                    &(p + 1).to_le_bytes(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mm.ensure_arena_mirrored(vma_base + p * PAGE_SIZE, prot::WRITE),
+                    ArenaMirrorOutcome::Mirrored
+                );
+            }
+            assert!(!mm.arena_is_mirrored_for_test(vma_base + 4 * PAGE_SIZE, PAGE_SIZE));
+
+            // Downgrade pages 0, 2 (<= 64 KiB RW gap), 5 and 24 (> 64 KiB RW gap) to RO.
+            let lease = mm.direct_arena_for_test().unwrap();
+            for p in [0u64, 2, 5, 24] {
+                assert_eq!(
+                    lease.protect(vma_base + p * PAGE_SIZE, PAGE_SIZE, prot::READ),
+                    ArenaOpResult::Ok
+                );
+            }
+            assert_eq!(
+                lease.protect(vma_base, 25 * PAGE_SIZE, prot::READ | prot::WRITE),
+                ArenaOpResult::Ok
+            );
+            // Every mirrored page is RW again, and the PROT_NONE hole stayed strictly unmirrored.
+            for p in (0u64..4).chain(5..25) {
+                assert!(mm.arena_is_mirrored_with_prot_for_test(
+                    vma_base + p * PAGE_SIZE,
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE
+                ));
+            }
+            assert!(!mm.arena_is_mirrored_for_test(vma_base + 4 * PAGE_SIZE, PAGE_SIZE));
+        }
+
+        // 2. CoW repossess with alternating lent/non-lent pages, adjacent VMAs, and a surviving
+        //    second borrower holding a loan on page 4: repossess must upgrade returned runs back
+        //    to RW while keeping page 4 strictly RO until child B drops!
+        let cow_a: u64 = 0x2200_0000;
+        let cow_b: u64 = cow_a + 8 * PAGE_SIZE;
+        {
+            let mut mm = parent_rc.borrow_mut();
+            mm.mmap(
+                cow_a,
+                8 * PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+            mm.mmap(
+                cow_b,
+                2 * PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .unwrap();
+            // Dirty pages 0, 2, 4, 6 in cow_a (alternating with untouched pages 1, 3, 5, 7) and
+            // pages 8, 9 in adjacent cow_b.
+            for p in [0u64, 2, 4, 6, 8, 9] {
+                mm.write(
+                    UserSlice::new(cow_a + p * PAGE_SIZE, 8),
+                    &(0xaa00 + p).to_le_bytes(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mm.ensure_arena_mirrored(cow_a + p * PAGE_SIZE, prot::WRITE),
+                    ArenaMirrorOutcome::Mirrored
+                );
+            }
+        }
+        let child_a = parent_rc.borrow_mut().fork().expect("fork child A");
+        let child_b = parent_rc.borrow_mut().fork().expect("fork child B");
+        // Child B CoW-breaks pages 0, 2, 6, 8, 9, keeping ONLY page 4 borrowed!
+        {
+            let cb = child_b.borrow();
+            for p in [0u64, 2, 6, 8, 9] {
+                cb.write(
+                    UserSlice::new(cow_a + p * PAGE_SIZE, 8),
+                    &(0xbb00 + p).to_le_bytes(),
+                )
+                .unwrap();
+            }
+        }
+        // Drop child A: parent repossesses 0, 2, 6, 8, 9 (bridging non-CoW gaps and adjacent VMA),
+        // while page 4 is still lent to child B and MUST remain RO!
+        drop(child_a);
+        {
+            let mm = parent_rc.borrow();
+            for p in [0u64, 2, 6, 8, 9] {
+                let addr = cow_a + p * PAGE_SIZE;
+                assert!(
+                    mm.arena_is_mirrored_with_prot_for_test(
+                        addr,
+                        PAGE_SIZE,
+                        prot::READ | prot::WRITE
+                    ),
+                    "repossessed page {p} must be RW in Direct Arena"
+                );
+                assert!(mm.mmu().translate(addr, prot::WRITE).is_some());
+            }
+            let lent_page = cow_a + 4 * PAGE_SIZE;
+            assert!(
+                mm.arena_is_mirrored_with_prot_for_test(lent_page, PAGE_SIZE, prot::READ),
+                "page 4 still lent to child B must remain mirrored RO"
+            );
+            assert!(
+                !mm.arena_is_mirrored_with_prot_for_test(lent_page, PAGE_SIZE, prot::WRITE),
+                "page 4 still lent to child B must NOT be upgraded RW by repossess bridging"
+            );
+            assert!(mm.mmu().translate(lent_page, prot::WRITE).is_none());
+            // Verify direct host write to repossessed pages does not disturb child B's page 4.
+            unsafe { ((base + cow_a) as *mut u64).write_volatile(0xdead_0000) };
+            let mut b4 = [0u8; 8];
+            child_b
+                .borrow()
+                .read(UserSlice::new(lent_page, 8), &mut b4)
+                .unwrap();
+            assert_eq!(u64::from_le_bytes(b4), 0xaa04);
+        }
+        // Dropping child B returns page 4, upgrading it to RW as well.
+        drop(child_b);
+        {
+            let mm = parent_rc.borrow();
+            let lent_page = cow_a + 4 * PAGE_SIZE;
+            assert!(mm.arena_is_mirrored_with_prot_for_test(
+                lent_page,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE
+            ));
+            assert!(mm.mmu().translate(lent_page, prot::WRITE).is_some());
+        }
+
+        owners.borrow_mut().remove(parent_rc.borrow().id);
+        drop(parent_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn shared_tmpfs_clusters_sequential_faults_and_respects_tight_quota() {
+        use crate::mm::FileSource;
+        use crate::vfs::TmpfsMapping;
+        use std::rc::Rc;
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+
+        // 1. Generous-quota tmpfs (>= 4 MiB free): first 4 faults stay strictly single-page,
+        //    fault 5+ ramps 16 KiB -> 32 KiB -> 64 KiB -> ... and mirrors each cluster in one shot.
+        let (vfs, mount, _dir) = crate::vfs::tests::tmpfs_at_root_dev_boundary("arena-tmpfs-cl");
+        let vfs = Rc::new(vfs);
+        let (dev, root) = (mount.dev, mount.root.ino().unwrap());
+        vfs.tmpfs_reconfigure(dev, |params, _, _| {
+            params.blocks = 4096; // 16 MiB
+            Ok(())
+        })
+        .unwrap();
+        let (ino, file) = vfs
+            .store()
+            .create_file(root, b"shm-cluster", 0o600, 0, 0)
+            .unwrap();
+        let file_len = 2 << 20; // 2 MiB
+        file.set_len(file_len).unwrap();
+        let mapping = TmpfsMapping::new(vfs.clone(), dev, ino, file.as_raw_fd()).unwrap();
+
+        let owners = new_owners();
+        let (mm_rc, base) = new_arena_mm(&owners);
+        {
+            let mut mm = mm_rc.borrow_mut();
+            let addr = mm
+                .map(
+                    0,
+                    file_len,
+                    prot::READ | prot::WRITE,
+                    flags::MAP_SHARED,
+                    Some((file.as_raw_fd(), 0, true)),
+                    Some(FileSource::Tmpfs(mapping)),
+                )
+                .unwrap();
+
+            // First 4 sequential faults stay strictly 1 page (4 KiB) each.
+            for p in 0u64..4 {
+                assert!(mm.try_fault_in(addr + p * PAGE_SIZE, prot::WRITE).unwrap());
+                assert_eq!(vfs.tmpfs_usage(dev, false).unwrap().1, p + 1);
+                assert!(mm.arena_is_mirrored_with_prot_for_test(
+                    addr + p * PAGE_SIZE,
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE
+                ));
+                assert!(!mm.arena_is_mirrored_for_test(addr + (p + 1) * PAGE_SIZE, PAGE_SIZE));
+            }
+
+            // Fault 5 (at 16 KiB) clusters 16 KiB (4 pages) -> total 8 pages (32 KiB).
+            assert!(mm.try_fault_in(addr + 4 * PAGE_SIZE, prot::WRITE).unwrap());
+            assert_eq!(vfs.tmpfs_usage(dev, false).unwrap().1, 8);
+            assert!(mm.arena_is_mirrored_with_prot_for_test(
+                addr + 4 * PAGE_SIZE,
+                4 * PAGE_SIZE,
+                prot::READ | prot::WRITE
+            ));
+            assert!(!mm.arena_is_mirrored_for_test(addr + 8 * PAGE_SIZE, PAGE_SIZE));
+
+            // Fault 6 (at 32 KiB) clusters 32 KiB (8 pages) -> total 16 pages (64 KiB).
+            assert!(mm.try_fault_in(addr + 8 * PAGE_SIZE, prot::WRITE).unwrap());
+            assert_eq!(vfs.tmpfs_usage(dev, false).unwrap().1, 16);
+            assert!(mm.arena_is_mirrored_with_prot_for_test(
+                addr + 8 * PAGE_SIZE,
+                8 * PAGE_SIZE,
+                prot::READ | prot::WRITE
+            ));
+            assert!(!mm.arena_is_mirrored_for_test(addr + 16 * PAGE_SIZE, PAGE_SIZE));
+
+            // Fault 7 (at 64 KiB) clusters 64 KiB (16 pages) -> total 32 pages (128 KiB).
+            assert!(mm.try_fault_in(addr + 16 * PAGE_SIZE, prot::WRITE).unwrap());
+            assert_eq!(vfs.tmpfs_usage(dev, false).unwrap().1, 32);
+            assert!(mm.arena_is_mirrored_with_prot_for_test(
+                addr + 16 * PAGE_SIZE,
+                16 * PAGE_SIZE,
+                prot::READ | prot::WRITE
+            ));
+
+            // Non-sequential jump resets the streak back to strictly single-page (4 KiB).
+            let jump = addr + 256 * PAGE_SIZE;
+            assert!(mm.try_fault_in(jump, prot::WRITE).unwrap());
+            assert_eq!(vfs.tmpfs_usage(dev, false).unwrap().1, 33);
+            assert!(mm.arena_is_mirrored_with_prot_for_test(
+                jump,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE
+            ));
+            assert!(!mm.arena_is_mirrored_for_test(jump + PAGE_SIZE, PAGE_SIZE));
+
+            // Direct Arena write to a clustered page is coherent with kernel reads.
+            let sample = addr + 20 * PAGE_SIZE;
+            unsafe { ((base + sample) as *mut u64).write_volatile(0x55aa_1234_cafe_9876) };
+            let mut buf = [0u8; 8];
+            mm.read(UserSlice::new(sample, 8), &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0x55aa_1234_cafe_9876);
+        }
+
+        // 2. Tight-quota tmpfs (< 4 MiB free): never speculatively clusters; every fault stays
+        //    exact 4 KiB and hits ENOSPC cleanly at the quota limit.
+        let (vfs2, mount2, _dir2) = crate::vfs::tests::tmpfs_at_root_dev_boundary("arena-tmpfs-tq");
+        let vfs2 = Rc::new(vfs2);
+        let (dev2, root2) = (mount2.dev, mount2.root.ino().unwrap());
+        vfs2.tmpfs_reconfigure(dev2, |params, _, _| {
+            params.blocks = 8; // 32 KiB tight quota
+            Ok(())
+        })
+        .unwrap();
+        let (ino2, file2) = vfs2
+            .store()
+            .create_file(root2, b"shm-tight", 0o600, 0, 0)
+            .unwrap();
+        file2.set_len(12 * PAGE_SIZE).unwrap();
+        let mapping2 = TmpfsMapping::new(vfs2.clone(), dev2, ino2, file2.as_raw_fd()).unwrap();
+        {
+            let mut mm = mm_rc.borrow_mut();
+            let addr2 = mm
+                .map(
+                    0,
+                    12 * PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                    flags::MAP_SHARED,
+                    Some((file2.as_raw_fd(), 0, true)),
+                    Some(FileSource::Tmpfs(mapping2)),
+                )
+                .unwrap();
+            for p in 0u64..8 {
+                assert!(mm.try_fault_in(addr2 + p * PAGE_SIZE, prot::WRITE).unwrap());
+                assert_eq!(
+                    vfs2.tmpfs_usage(dev2, false).unwrap().1,
+                    p + 1,
+                    "tight-quota tmpfs must admit strictly 1 page on fault {p}"
+                );
+                assert!(!mm.arena_is_mirrored_for_test(addr2 + (p + 1) * PAGE_SIZE, PAGE_SIZE));
+            }
+            assert_eq!(
+                mm.try_fault_in(addr2 + 8 * PAGE_SIZE, prot::WRITE),
+                Err(crate::errno::Errno::ENOSPC)
+            );
+            assert!(!mm.arena_is_mirrored_for_test(addr2 + 8 * PAGE_SIZE, PAGE_SIZE));
+        }
+
+        owners.borrow_mut().remove(mm_rc.borrow().id);
+        drop(mm_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn arena_seg_table_256_slots_separates_mod128_collisions() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        assert_eq!(appine_engine::ARENA_SEG_SLOTS, 256);
+        let seg_lo: u64 = 0x100; // 0x08_0000_0000
+        let seg_hi: u64 = seg_lo ^ 0x80; // 0x0c_0000_0000 (collided with seg_lo mod 128)
+        let idx_lo = ArenaSegTable::hash_index(seg_lo);
+        let idx_hi = ArenaSegTable::hash_index(seg_hi);
+        assert_ne!(idx_lo, idx_hi);
+        assert!(idx_lo < 128 && idx_hi >= 128);
+        let mut lease = ArenaLease::try_acquire(MIN_ARENA_SIZE).expect("acquire lease");
+        assert_eq!(lease.attach_sparse_seg(seg_lo), Some(true));
+        assert_eq!(lease.attach_sparse_seg(seg_hi), Some(false));
+        assert!(lease.has_sparse_seg(seg_lo));
+        assert!(lease.has_sparse_seg(seg_hi));
+        lease.detach_sparse_seg(seg_hi);
+        lease.detach_sparse_seg(seg_lo);
+        drop(lease);
         trim_idle_superblocks();
     }
 }

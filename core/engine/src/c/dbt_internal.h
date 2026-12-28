@@ -2889,7 +2889,7 @@ static inline void emit_to_stub(struct xlate *x, uint32_t insn, enum fixup_kind 
     emit(x, insn);
 }
 
-/* Probe cpu->dbt_arena_segs (128 x 128 MiB XOR-hashed direct-mapped table) for `addr_reg` (must
+/* Probe cpu->dbt_arena_segs (256 x 128 MiB XOR-hashed direct-mapped table) for `addr_reg` (must
  * not alias `tmp1` or `tmp2`). On hit, falls through with `tmp2 = seg.delta` (host_base -
  * guest_base); on miss (empty slot tag == 0, mismatch, TBI0-tagged, or >= 2^48 VA), branches via
  * the returned unpatched `CBNZ X(tmp1)` site. Preserves `addr_reg` and NZCV; emits 8 words. */

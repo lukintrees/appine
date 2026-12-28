@@ -1255,6 +1255,8 @@ pub(crate) struct TmpfsMapping {
     dev: u64,
     pub(crate) ino: Ino,
     file: std::fs::File,
+    /// Cached result of [`tmpfs_host_reservations`] (`FS_IOC_FIEMAP` support on the backing file).
+    host_reservations: std::cell::Cell<Option<bool>>,
 }
 
 impl TmpfsMapping {
@@ -1276,7 +1278,26 @@ impl TmpfsMapping {
             dev,
             ino,
             file,
+            host_reservations: std::cell::Cell::new(None),
         }))
+    }
+
+    fn supports_host_reservations(&self, offset: u64) -> bool {
+        if let Some(supported) = self.host_reservations.get() {
+            return supported;
+        }
+        let supported = tmpfs_host_reservations(&self.file, offset);
+        self.host_reservations.set(Some(supported));
+        supported
+    }
+
+    /// Whether the tmpfs mount has at least `min_pages` of free quota (or is unlimited) so
+    /// sequential fault clustering will not disturb tight-quota mounts.
+    pub(crate) fn has_cluster_headroom(&self, min_pages: u64) -> bool {
+        self.vfs
+            .tmpfs_room(self.dev, 0)
+            .ok()
+            .is_some_and(|room| room.is_none_or(|r| r >= min_pages))
     }
 
     pub(crate) fn punch(&self, offset: u64, len: u64) -> Result<(), Errno> {
@@ -1345,6 +1366,7 @@ impl TmpfsMapping {
                 // FIEMAP detects unwritten reservations and tells the shared-write path
                 // whether to reserve host storage. Reuse SEEK_DATA when FIEMAP is unavailable.
                 let extents = fiemap_holes(&self.file, offset, end, 0);
+                self.host_reservations.set(Some(extents.is_some()));
                 reservations = Some(extents.is_some());
                 let hole = extents.map_or_else(
                     || matches!(data, Ok(_) | Err(libc::ENXIO)),
@@ -1359,8 +1381,7 @@ impl TmpfsMapping {
             }
         };
         if shared_write {
-            if !has_data
-                && reservations.unwrap_or_else(|| tmpfs_host_reservations(&self.file, offset))
+            if !has_data && reservations.unwrap_or_else(|| self.supports_host_reservations(offset))
             {
                 // Reserve storage without overwriting bytes another guest CPU could be writing.
                 match appine_hal::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, offset, end - offset) {

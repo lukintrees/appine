@@ -79,11 +79,11 @@ struct WatchSlot {
 pub const ARENA_SEG_SHIFT: u32 = 27;
 /// Size in bytes of one Direct Arena Layer 2 sparse high-VA segment (`128 MiB`).
 pub const ARENA_SEG_SIZE: u64 = 1u64 << ARENA_SEG_SHIFT;
-/// Log2 slot count of the Direct Arena Layer 2 sparse segment table (`128` entries).
-pub const ARENA_SEG_BITS: u32 = 7;
-/// Number of direct-mapped slots in [`ArenaSegTable`] (`128`).
+/// Log2 slot count of the Direct Arena Layer 2 sparse segment table (`256` entries).
+pub const ARENA_SEG_BITS: u32 = 8;
+/// Number of direct-mapped slots in [`ArenaSegTable`] (`256`).
 pub const ARENA_SEG_SLOTS: usize = 1usize << ARENA_SEG_BITS;
-/// XOR fold shift for [`ArenaSegTable::hash_index`] (`(seg ^ (seg >> 5)) & 127`).
+/// XOR fold shift for [`ArenaSegTable::hash_index`] (`(seg ^ (seg >> 5)) & 255`).
 pub const ARENA_SEG_HASH_SHIFT: u32 = 5;
 
 /// C's `struct appine_arena_seg`.
@@ -106,7 +106,7 @@ pub struct ArenaSegRev {
     pub delta: u64,
 }
 
-/// C's `struct appine_arena_seg_table`: 128 x 128 MiB XOR-hashed sparse high-VA segment table
+/// C's `struct appine_arena_seg_table`: 256 x 128 MiB XOR-hashed sparse high-VA segment table
 /// plus a sorted reverse table for async-signal-safe `guard.c` recovery.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
