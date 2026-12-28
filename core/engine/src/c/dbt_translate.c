@@ -213,8 +213,9 @@ static bool adrp_is_dead_rodata(struct xlate *x, unsigned rd, uint64_t page_val)
     for (unsigned j = x->idx + 1; j < scan_end; j++) {
         if (x->has_fwd && is_join_idx(x, j))
             return false;
-        if (x->n + x->ro_lit_words + RO_LIT_MAX_WORDS + lit_words +
-                (size_t)(x->nstubs + pend + INSN_MAX_STUBS) * MAX_STUB_WORDS +
+        size_t per_insn_stub = dbt_uses_arena(x->d) ? ARENA_TLB_STUB_MAX_WORDS : MAX_STUB_WORDS;
+        if (x->n + x->ro_lit_words + RO_LIT_MAX_WORDS + lit_words + x->stub_words +
+                (size_t)pend * MAX_STUB_WORDS + (size_t)INSN_MAX_STUBS * per_insn_stub +
                 (size_t)(j - x->idx + 1) * INSN_MAX_WORDS >
             MAX_BLOCK_WORDS)
             return false;

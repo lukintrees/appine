@@ -119,6 +119,7 @@ void appine_cpu_init(struct appine_cpu *cpu, struct appine_mmu *mmu)
     memset(cpu->v, 0, sizeof(cpu->v));
     cpu->nbrk = cpu->nwatch = 0;
     cpu->dit = 0;
+    cpu->orig_x0 = 0;
     cpu->mmu = mmu;
     appine_cpu_tlb_flush(cpu);
 }
@@ -366,15 +367,24 @@ void appine_cpu_kick(struct appine_cpu *cpu)
 }
 
 int appine_cpu_layout_check(size_t size, size_t off_x, size_t off_pc, size_t off_tpidr,
-                            size_t off_pending, size_t off_mmu, size_t off_jump_cache,
-                            size_t off_tlb, size_t off_v, size_t off_stlb)
+                            size_t off_arena_segs, size_t off_pending, size_t off_mmu,
+                            size_t off_jump_cache, size_t off_tlb, size_t off_v,
+                            size_t off_orig_x0, size_t off_stlb, size_t seg_table_size)
 {
+    _Static_assert(sizeof(struct appine_arena_seg) == 16 &&
+                       offsetof(struct appine_arena_seg_table, slots) == 0 &&
+                       offsetof(struct appine_arena_seg, tag) == 0 &&
+                       offsetof(struct appine_arena_seg, delta) == 8,
+                   "JIT indexes arena segment entries at [ptr + idx * 16]");
     return size == sizeof(struct appine_cpu) && off_tlb == offsetof(struct appine_cpu, tlb) &&
            off_v == offsetof(struct appine_cpu, v) &&
+           off_orig_x0 == offsetof(struct appine_cpu, orig_x0) &&
            off_stlb == offsetof(struct appine_cpu, stlb) &&
            off_x == offsetof(struct appine_cpu, x) && off_pc == offsetof(struct appine_cpu, pc) &&
            off_tpidr == offsetof(struct appine_cpu, tpidr_el0) &&
+           off_arena_segs == offsetof(struct appine_cpu, dbt_arena_segs) &&
            off_pending == offsetof(struct appine_cpu, pending) &&
            off_mmu == offsetof(struct appine_cpu, mmu) &&
-           off_jump_cache == offsetof(struct appine_cpu, dbt_jump_cache);
+           off_jump_cache == offsetof(struct appine_cpu, dbt_jump_cache) &&
+           seg_table_size == sizeof(struct appine_arena_seg_table);
 }

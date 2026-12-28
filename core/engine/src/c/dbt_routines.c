@@ -309,6 +309,72 @@ static uint32_t *emit_refill(struct xlate *x, bool write)
     return entry;
 }
 
+/*
+ * Shared Layer 1 Soft-TLB + refill slow path for Direct Arena `STUB_ARENA_TLB` (TO_ARENA_TLB).
+ * Entered only on a Layer 2 sparse-segment table miss with:
+ *   - T0 = guest base register value
+ *   - T1 = pointer to stub metadata:
+ *       [T1 +  0] (u32): (resume_delta << REFILL_RESUME_SHIFT) | (fail << REFILL_REASON_SHIFT) | (bytes - 1)
+ *       [T1 +  4] (u64): guest pc (unaligned 8-byte word, matching emit_refill)
+ *       [T1 + 12] (u32): (signed 24-bit offset & 0x00ffffff) | (write << 31)
+ * Strictly NZCV-free; borrows cpu->x[0..2] while probing Soft-TLB and restores them before
+ * returning `T2 = addend` to `T1 + resume_delta * 4` or tail-calling `d->refill[write]`.
+ */
+static uint32_t *emit_arena_tlb_slow(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+
+    emit(x, enc_stp_x(0, 1, CTX, (int)x0));
+    emit(x, enc_str_x(2, CTX, x0 + 16));
+    emit(x, enc_ldr_w(0, T1, 12));
+    emit(x, enc_sbfx(1, 0, 0, 24));
+    emit(x, enc_add_lsl(T0, T0, 1, 0)); /* T0 = base + offset */
+    emit(x, enc_ldr_w(1, T1, 0));       /* w1 = meta0 */
+    emit(x, enc_ubfx(2, 1, 0, REFILL_REASON_SHIFT));
+    emit(x, enc_add_lsl(2, T0, 2, 0)); /* last = addr + (bytes - 1) */
+    emit(x, enc_ubfx(2, 2, APPINE_PAGE_SHIFT, TLB_BITS));
+    emit(x, enc_add_lsl(2, CTX, 2, 5));
+    uint32_t *is_write = here(x);
+    emit(x, enc_tbnz(0, 31));
+
+    /* Read Soft-TLB probe */
+    emit(x, enc_ldp_x(2, T2, 2, (int)TLB_OFF));
+    emit(x, enc_eon_lsr(2, 2, T0, APPINE_PAGE_SHIFT));
+    uint32_t *miss_rd = here(x);
+    emit(x, enc_cbnz_x(2));
+    uint32_t *hit_from_rd = here(x);
+    emit(x, enc_b(0));
+
+    /* Write Soft-TLB probe */
+    patch_branch(x->wdelta, is_write, here(x));
+    emit(x, enc_ldp_x(2, T2, 2, (int)TLB_OFF + 16));
+    emit(x, enc_eon_lsr(2, 2, T0, APPINE_PAGE_SHIFT));
+    uint32_t *miss_wr = here(x);
+    emit(x, enc_cbnz_x(2));
+
+    /* Soft-TLB hit: T2 = addend, T0 = base + offset; jump to resume_target in stub */
+    patch_branch(x->wdelta, hit_from_rd, here(x));
+    emit(x, enc_sbfx(1, 1, REFILL_RESUME_SHIFT, 32 - REFILL_RESUME_SHIFT));
+    emit(x, enc_add_lsl(T1, T1, 1, 2));
+    emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
+    emit(x, enc_ldr_x(2, CTX, x0 + 16));
+    emit(x, enc_br(T1));
+
+    /* Soft-TLB miss: restore x0..x2 and tail-call d->refill[write] */
+    patch_branch(x->wdelta, miss_rd, here(x));
+    emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
+    emit(x, enc_ldr_x(2, CTX, x0 + 16));
+    emit(x, enc_b((intptr_t)d->refill[0] - (intptr_t)here(x)));
+
+    patch_branch(x->wdelta, miss_wr, here(x));
+    emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
+    emit(x, enc_ldr_x(2, CTX, x0 + 16));
+    emit(x, enc_b((intptr_t)d->refill[1] - (intptr_t)here(x)));
+
+    return entry;
+}
+
 /* Increment the cpu's dbt_lookup_seq (uses up x1 and x2); see table_lookup */
 static void emit_seq_step(struct xlate *x)
 {
@@ -1434,30 +1500,31 @@ static void record_da_memop_range(struct appine_dbt *d, const uint32_t *start, c
         a->memop_max_word = ew;
 }
 
-/* Check [addr, addr + len_m1] stays strictly inside [0, arena_size) with no wraparound or TBI0 tag
- * (caller guarantees len_m1 < MEMOP_SUPER_MAX). Clobbers T2; preserves addr, len_m1, T0, T1, NZCV. */
-static uint32_t *emit_da_memop_span_check(struct xlate *x, unsigned addr, unsigned len_m1)
+/* Resolve `[addr, addr + len_m1]` (caller guarantees `len_m1 < 64 KiB`) to host pointer `dst`:
+ * tries Window 0 `[0, arena_size)` first, then probes `cpu->dbt_arena_segs` for a single mirrored
+ * 128 MiB sparse segment covering both endpoints without 64-bit wraparound. Branches to `*fail0`
+ * or `*fail1` on miss. Preserves `addr`, `len_m1`, `T0`, and NZCV; clobbers `tmp1`, `tmp2`, and
+ * `dst` (which may alias `len_m1` since `dst` is written only on success). */
+static void emit_da_memop_resolve(struct xlate *x, unsigned addr, unsigned len_m1, unsigned dst,
+                                  unsigned tmp1, unsigned tmp2, uint32_t **fail0, uint32_t **fail1)
 {
-    emit(x, enc_add_lsl(T2, addr, len_m1, 0));
-    emit(x, enc_orr_reg(T2, T2, addr));
-    emit(x, enc_bic_reg(T2, T2, ARENA_MASK));
-    uint32_t *fail = here(x);
-    emit(x, enc_cbnz_x(T2));
-    return fail;
-}
+    emit(x, enc_add_lsl(tmp1, addr, len_m1, 0));
+    emit(x, enc_orr_reg(tmp2, tmp1, addr));
+    emit(x, enc_bic_reg(tmp2, tmp2, ARENA_MASK));
+    uint32_t *try_seg = here(x);
+    emit(x, enc_cbnz_x(tmp2));
+    emit(x, enc_add_lsl(dst, addr, ARENA_BASE, 0));
+    uint32_t *done = here(x);
+    emit(x, enc_b(0));
 
-/* Check [addr, addr + MEMOP_SUPER_MAX) stays strictly inside [0, arena_size) with no wraparound or
- * TBI0 tag. Clobbers T2; preserves addr, T0, T1, NZCV. */
-static uint32_t *emit_da_memop_point_check(struct xlate *x, unsigned addr)
-{
-    _Static_assert(MEMOP_SUPER_MAX - 1 <= 0xffffu, "MEMOP_SUPER_MAX - 1 fits in movz imm16");
-    emit(x, enc_movz(T2, (uint32_t)(MEMOP_SUPER_MAX - 1), 0));
-    emit(x, enc_add_lsl(T2, addr, T2, 0));
-    emit(x, enc_orr_reg(T2, T2, addr));
-    emit(x, enc_bic_reg(T2, T2, ARENA_MASK));
-    uint32_t *fail = here(x);
-    emit(x, enc_cbnz_x(T2));
-    return fail;
+    patch_branch(x->wdelta, try_seg, here(x));
+    emit(x, enc_eor_lsr(tmp2, addr, tmp1, 0));
+    emit(x, enc_ubfx(tmp2, tmp2, APPINE_ARENA_SEG_SHIFT, 64 - APPINE_ARENA_SEG_SHIFT));
+    *fail0 = here(x);
+    emit(x, enc_cbnz_x(tmp2));
+    *fail1 = dbt_emit_arena_seg_probe(x, addr, tmp1, tmp2);
+    emit(x, enc_add_lsl(dst, addr, tmp2, 0));
+    patch_branch(x->wdelta, done, here(x));
 }
 
 static uint32_t *emit_memop_da_memset(struct xlate *x, struct appine_dbt *d)
@@ -1468,11 +1535,11 @@ static uint32_t *emit_memop_da_memset(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_ubfx(T2, T1, MEMOP_COPY_SUPER_MAX_SHIFT, 64 - MEMOP_COPY_SUPER_MAX_SHIFT));
     uint32_t *fail0 = here(x);
     emit(x, enc_cbnz_x(T2));
-    uint32_t *fail1 = emit_da_memop_span_check(x, 0, T1);
 
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_add_lsl(T1, 0, ARENA_BASE, 0));
+    uint32_t *fail1, *fail2;
+    emit_da_memop_resolve(x, 0, T1, T1, 3, 4, &fail1, &fail2);
     emit(x, enc_add_lsl(T2, T1, 2, 0)); /* host_end */
 
     uint32_t *fault_start = here(x);
@@ -1488,9 +1555,12 @@ static uint32_t *emit_memop_da_memset(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
 
-    uint32_t *fail = here(x);
-    patch_branch(x->wdelta, fail0, fail);
-    patch_branch(x->wdelta, fail1, fail);
+    uint32_t *fail_restore = here(x);
+    patch_branch(x->wdelta, fail1, fail_restore);
+    patch_branch(x->wdelta, fail2, fail_restore);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    patch_branch(x->wdelta, fail0, here(x));
     emit(x, enc_br(T0));
     record_da_memop_range(d, fault_start, fault_end, (uint16_t)((1u << 3) | (1u << 4)));
     return entry;
@@ -1504,14 +1574,13 @@ static uint32_t *emit_memop_da_memmove(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_ubfx(T2, T1, MEMOP_COPY_SUPER_MAX_SHIFT, 64 - MEMOP_COPY_SUPER_MAX_SHIFT));
     uint32_t *fail0 = here(x);
     emit(x, enc_cbnz_x(T2));
-    uint32_t *fail1 = emit_da_memop_span_check(x, 0, T1);
-    uint32_t *fail2 = emit_da_memop_span_check(x, 1, T1);
 
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_add_lsl(3, 0, ARENA_BASE, 0));
-    emit(x, enc_add_lsl(4, 1, ARENA_BASE, 0));
+    uint32_t *fail1, *fail2, *fail3, *fail4;
+    emit_da_memop_resolve(x, 0, T1, 3, 5, 6, &fail1, &fail2);
+    emit_da_memop_resolve(x, 1, T1, 4, 5, 6, &fail3, &fail4);
 
     uint32_t *fault_start = here(x);
     /* Probe src read endpoints and dst no-op write endpoints before mutating any byte so
@@ -1531,10 +1600,15 @@ static uint32_t *emit_memop_da_memmove(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
 
-    uint32_t *fail = here(x);
-    patch_branch(x->wdelta, fail0, fail);
-    patch_branch(x->wdelta, fail1, fail);
-    patch_branch(x->wdelta, fail2, fail);
+    uint32_t *fail_restore = here(x);
+    patch_branch(x->wdelta, fail1, fail_restore);
+    patch_branch(x->wdelta, fail2, fail_restore);
+    patch_branch(x->wdelta, fail3, fail_restore);
+    patch_branch(x->wdelta, fail4, fail_restore);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    patch_branch(x->wdelta, fail0, here(x));
     emit(x, enc_br(T0));
     record_da_memop_range(d, fault_start, fault_end,
                           (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6)));
@@ -1549,14 +1623,13 @@ static uint32_t *emit_memop_da_memcmp(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_ubfx(T2, T1, MEMOP_SUPER_MAX_SHIFT, 64 - MEMOP_SUPER_MAX_SHIFT));
     uint32_t *fail0 = here(x);
     emit(x, enc_cbnz_x(T2));
-    uint32_t *fail1 = emit_da_memop_span_check(x, 0, T1);
-    uint32_t *fail2 = emit_da_memop_span_check(x, 1, T1);
 
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_add_lsl(3, 0, ARENA_BASE, 0));
-    emit(x, enc_add_lsl(4, 1, ARENA_BASE, 0));
+    uint32_t *fail1, *fail2, *fail3, *fail4;
+    emit_da_memop_resolve(x, 0, T1, 3, 5, 6, &fail1, &fail2);
+    emit_da_memop_resolve(x, 1, T1, 4, 5, 6, &fail3, &fail4);
 
     uint32_t *fault_start = here(x);
     uint32_t *diff0, *diff1, *eq_tail;
@@ -1577,10 +1650,15 @@ static uint32_t *emit_memop_da_memcmp(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
 
-    uint32_t *fail = here(x);
-    patch_branch(x->wdelta, fail0, fail);
-    patch_branch(x->wdelta, fail1, fail);
-    patch_branch(x->wdelta, fail2, fail);
+    uint32_t *fail_restore = here(x);
+    patch_branch(x->wdelta, fail1, fail_restore);
+    patch_branch(x->wdelta, fail2, fail_restore);
+    patch_branch(x->wdelta, fail3, fail_restore);
+    patch_branch(x->wdelta, fail4, fail_restore);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    patch_branch(x->wdelta, fail0, here(x));
     emit(x, enc_br(T0));
     record_da_memop_range(d, fault_start, fault_end,
                           (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6)));
@@ -1591,13 +1669,14 @@ static uint32_t *emit_memop_da_memchr(struct xlate *x, struct appine_dbt *d)
 {
     size_t x0 = offsetof(struct appine_cpu, x);
     uint32_t *entry = here(x);
-    uint32_t *fail0 = emit_da_memop_point_check(x, 0);
-
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_str_x(7, CTX, x0 + 56));
-    emit(x, enc_add_lsl(5, 0, ARENA_BASE, 0));
+    _Static_assert(MEMOP_SUPER_MAX - 1 <= 0xffffu, "MEMOP_SUPER_MAX - 1 fits in movz imm16");
+    emit(x, enc_movz(T1, (uint32_t)(MEMOP_SUPER_MAX - 1), 0));
+    uint32_t *fail0, *fail1;
+    emit_da_memop_resolve(x, 0, T1, 5, 3, 4, &fail0, &fail1);
     emit(x, enc_mov(T0, 5));
     emit(x, enc_movz(T1, 1, 1)); /* MEMOP_SUPER_MAX = 65536 */
     emit_clamp_to_x2(x, T1);
@@ -1674,12 +1753,14 @@ static uint32_t *emit_memop_da_memchr(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_ldr_x(7, CTX, x0 + 56));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
 
-    patch_branch(x->wdelta, more, here(x));
+    uint32_t *fail_memchr = here(x);
+    patch_branch(x->wdelta, more, fail_memchr);
+    patch_branch(x->wdelta, fail0, fail_memchr);
+    patch_branch(x->wdelta, fail1, fail_memchr);
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_ldr_x(7, CTX, x0 + 56));
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
-    patch_branch(x->wdelta, fail0, here(x));
     emit(x, enc_br(T0));
 
     patch_branch(x->wdelta, hit_word, here(x));
@@ -1708,12 +1789,12 @@ static uint32_t *emit_memop_da_strlen(struct xlate *x, struct appine_dbt *d)
 {
     size_t x0 = offsetof(struct appine_cpu, x);
     uint32_t *entry = here(x);
-    uint32_t *fail0 = emit_da_memop_point_check(x, 0);
-
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_str_x(5, CTX, x0 + 40));
-    emit(x, enc_add_lsl(3, 0, ARENA_BASE, 0));
+    emit(x, enc_movz(T1, (uint32_t)(MEMOP_SUPER_MAX - 1), 0));
+    uint32_t *fail0, *fail1;
+    emit_da_memop_resolve(x, 0, T1, 3, 4, 5, &fail0, &fail1);
     emit(x, enc_and_clear_low(T0, 3, 3)); /* 8-byte aligned down (guaranteed same 4 KiB page) */
     emit_mov_const(x, 4, UINT64_C(0x0101010101010101));
 
@@ -1745,10 +1826,12 @@ static uint32_t *emit_memop_da_strlen(struct xlate *x, struct appine_dbt *d)
     patch_branch(x->wdelta, back8, loop8);
     uint32_t *fault_end = here(x);
 
+    uint32_t *fail_strlen = here(x);
+    patch_branch(x->wdelta, fail0, fail_strlen);
+    patch_branch(x->wdelta, fail1, fail_strlen);
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_ldr_x(5, CTX, x0 + 40));
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
-    patch_branch(x->wdelta, fail0, here(x));
     emit(x, enc_br(T0));
 
     uint32_t *hit_word = here(x);
@@ -1772,15 +1855,14 @@ static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt 
 {
     size_t x0 = offsetof(struct appine_cpu, x);
     uint32_t *entry = here(x);
-    uint32_t *fail0 = emit_da_memop_point_check(x, 0);
-    uint32_t *fail1 = emit_da_memop_point_check(x, 1);
-
     emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
     emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_stp_x(7, 8, CTX, (int)x0 + 56));
-    emit(x, enc_add_lsl(3, 0, ARENA_BASE, 0));
-    emit(x, enc_add_lsl(4, 1, ARENA_BASE, 0));
+    emit(x, enc_movz(T1, (uint32_t)(MEMOP_SUPER_MAX - 1), 0));
+    uint32_t *fail0, *fail1, *fail2, *fail3;
+    emit_da_memop_resolve(x, 0, T1, 3, 5, 6, &fail0, &fail1);
+    emit_da_memop_resolve(x, 1, T1, 4, 5, 6, &fail2, &fail3);
     emit(x, enc_movz(8, 1, 1)); /* total_rem = MEMOP_SUPER_MAX (65536) */
     if (bounded)
         emit_clamp_to_x2(x, 8);
@@ -1821,13 +1903,15 @@ static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt 
         done_n = here(x);
         emit(x, enc_cbz_x(T1));
     }
+    uint32_t *fail = here(x);
+    patch_branch(x->wdelta, fail0, fail);
+    patch_branch(x->wdelta, fail1, fail);
+    patch_branch(x->wdelta, fail2, fail);
+    patch_branch(x->wdelta, fail3, fail);
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_ldp_x(7, 8, CTX, (int)x0 + 56));
     emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
-    uint32_t *fail = here(x);
-    patch_branch(x->wdelta, fail0, fail);
-    patch_branch(x->wdelta, fail1, fail);
     emit(x, enc_br(T0));
 
     uint32_t *ret_zero = here(x);
@@ -1988,6 +2072,7 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->arena_ctx.nmemop_ranges = 0;
     d->arena_ctx.memop_min_word = UINT32_MAX;
     d->arena_ctx.memop_max_word = 0;
+    d->arena_tlb = dbt_uses_arena(d) ? emit_arena_tlb_slow(x, d) : NULL;
     if (dbt_uses_arena(d)) {
         d->memop_memset = emit_memop_da_memset(x, d);
         d->memop_memmove = emit_memop_da_memmove(x, d);
@@ -2022,6 +2107,7 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->routines[TO_MEMOP_STRCMP] = d->memop_strcmp;
     d->routines[TO_MEMOP_STRNCMP] = d->memop_strncmp;
     d->routines[TO_EXIT_COLD] = d->exit_cold;
+    d->routines[TO_ARENA_TLB] = d->arena_tlb;
 
     if (x->n >= ROUTINE_MAX_WORDS)
         appine_guard_fail();

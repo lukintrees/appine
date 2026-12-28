@@ -112,6 +112,37 @@ struct appine_itlb_entry {
 struct appine_mmu;
 
 /*
+ * Direct Arena Layer 2 sparse high-VA segment table (128 x 128 MiB XOR-hashed direct-mapped
+ * table). Shared read-only across all threads of one address space while executing guest code;
+ * mutated only while sibling threads are quiesced.
+ */
+#define APPINE_ARENA_SEG_SHIFT 27u
+#define APPINE_ARENA_SEG_SIZE (UINT64_C(1) << APPINE_ARENA_SEG_SHIFT)
+#define APPINE_ARENA_SEG_BITS 7u
+#define APPINE_ARENA_SEG_SLOTS (1u << APPINE_ARENA_SEG_BITS)
+#define APPINE_ARENA_SEG_HASH_SHIFT 5u
+
+struct appine_arena_seg {
+    uint64_t tag;   /* expected guest_va >> 27 (0 = empty; Window 0 covers seg < 32) */
+    uint64_t delta; /* host_seg_base - guest_seg_base (host_va = guest_va + delta) */
+};
+
+/* Active segment descriptor sorted ascending by host_base for async-signal-safe binary search in
+ * guard.c (disjoint [host_base - 64 KiB, host_base + 128 MiB + 64 KiB) intervals). */
+struct appine_arena_seg_rev {
+    uint64_t host_base;
+    uint64_t delta;
+};
+
+struct appine_arena_seg_table {
+    /* Offset 0: 128 * 16 = 2048 bytes, indexed directly by JIT as [ptr + idx * 16]. */
+    _Alignas(16) struct appine_arena_seg slots[APPINE_ARENA_SEG_SLOTS];
+    uint32_t active;
+    uint32_t reserved;
+    struct appine_arena_seg_rev rev[APPINE_ARENA_SEG_SLOTS];
+};
+
+/*
  * Guest CPU state. The Rust side mirrors the layout field by field (core/engine/src/lib.rs);
  * changes must be made in both, and are checked by appine_cpu_layout_check().
  */
@@ -125,9 +156,9 @@ struct appine_cpu {
     uint64_t fpcr;
     uint64_t fpsr;
     uint64_t tpidr_el0;
-    /* x0 restored when a syscall restarts (the kernel/signal map), maintained by the kernel
-     * layer */
-    uint64_t orig_x0;
+    /* Tier 2 Direct Arena: pointer to this address space's 128 x 128 MiB sparse segment table
+     * (always non-NULL inside Direct Arena runs; points to an empty zeroed table when unused) */
+    const struct appine_arena_seg_table *dbt_arena_segs;
     uint64_t fault_addr;
     uint32_t fault_access; /* enum appine_access */
     uint32_t fault_kind;   /* enum appine_fault_kind */
@@ -184,6 +215,9 @@ struct appine_cpu {
     /* itlb entries that were filled; flushing only handles these (fits in existing alignment
      * padding before stlb without changing stlb's offset or sizeof(struct appine_cpu)) */
     uint64_t itlb_used[APPINE_ITLB_ENTRIES / 64];
+    /* x0 restored when a syscall restarts (the kernel/signal map), maintained by the kernel
+     * layer (kept in alignment padding before stlb so dbt_arena_segs fits before tlb) */
+    uint64_t orig_x0;
     _Alignas(4096) struct appine_tlb_entry stlb[APPINE_STLB_ENTRIES];
 };
 
@@ -333,8 +367,9 @@ void appine_host_fault_last(struct appine_host_fault *out);
 
 /* Checks the struct layout mirrored on the Rust side; returns 1 when it matches */
 int appine_cpu_layout_check(size_t size, size_t off_x, size_t off_pc, size_t off_tpidr,
-                            size_t off_pending, size_t off_mmu, size_t off_jump_cache,
-                            size_t off_tlb, size_t off_v, size_t off_stlb);
+                            size_t off_arena_segs, size_t off_pending, size_t off_mmu,
+                            size_t off_jump_cache, size_t off_tlb, size_t off_v,
+                            size_t off_orig_x0, size_t off_stlb, size_t seg_table_size);
 
 /* ---- Tier 1: a same-ISA pass-through DBT (the engine/dbt and engine/dbt-cache maps) ---- */
 
@@ -610,6 +645,14 @@ void appine_dbt_detach(struct appine_dbt_thread *t);
  * space is not a Direct Arena profile or the window is invalid.
  */
 bool appine_dbt_set_arena(struct appine_dbt_thread *t, uint64_t arena_base, uint64_t arena_size);
+/*
+ * Binds or clears this thread's Direct Arena sparse high-VA segment table pointer without
+ * detaching or invalidating translated code. Passing NULL disables sparse segment lookups (the
+ * thread uses an internal read-only empty table). When non-NULL, `segs` must be 16-byte aligned
+ * and remain valid and unmutated while any thread executes guest code against it.
+ */
+bool appine_dbt_set_arena_segs(struct appine_dbt_thread *t,
+                               const struct appine_arena_seg_table *segs);
 
 /* Discards all translations: this has to wait until every thread has left translated code, so it
  * is only a request, completed by the next thread to enter appine_dbt_run() */

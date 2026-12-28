@@ -449,6 +449,7 @@ enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct ap
                                         void *ctx, struct appine_cpu *cpu,
                                         const struct appine_arena_guard_ctx *arena,
                                         uint64_t arena_base, uint64_t arena_size,
+                                        const struct appine_arena_seg_table *arena_segs,
                                         enum appine_arena_recover *out_arena_status);
 /* Clears any cached Direct Arena guard binding for `arena` on the calling thread. */
 void appine_guard_unbind_arena(const struct appine_arena_guard_ctx *arena);

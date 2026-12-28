@@ -113,57 +113,57 @@ static void emit_refill_stub(struct xlate *x, const struct stub *s)
     emit(x, (uint32_t)(s->pc >> 32));
 }
 
+/* Shared read-only empty segment table bound to cpu->dbt_arena_segs whenever a Direct Arena
+ * thread has no Layer 2 sparse high-VA segments so JIT probes never need a NULL check. */
+static const struct appine_arena_seg_table empty_arena_seg_table;
+
 /*
- * Out-of-arena Soft-TLB fallback stub for Hybrid Tier 2 (STUB_ARENA_TLB):
+ * Out-of-arena Sparse Segment + Soft-TLB fallback stub for Hybrid Tier 2 (STUB_ARENA_TLB):
  * Entered on `bic T1, base_reg, ARENA_MASK; cbnz T1, stub` when a guest VA lies outside
- * `[0, arena_size)` (e.g., high-VA `[vvar]`, PartitionAlloc, V8 sandbox, kernel VA, or TBI0
- * tagged pointer). Validates `[base_reg + offset, base_reg + offset + bytes)` via the inline
- * 4 KiB TLB (and `d->refill[write]` on miss, which handles 2 MiB STLB, radix walk, cross-page
- * contiguity, watchpoints, and R_INTERP fallback), computes `T2 = addend + base_reg` so every
- * `[T2, #imm]` inside `[offset, offset + bytes)` hits `host(base_reg + imm)`, and branches back
- * to `s->resume`. Strictly NZCV-free and preserves all guest registers (only T0/T1/T2 scratch).
+ * `[0, arena_size)` (e.g., high-VA PartitionAlloc, V8 sandbox, `[vvar]`, kernel VA, or TBI0
+ * tagged pointer). First probes the 128 x 128 MiB XOR-hashed sparse segment table in
+ * `cpu->dbt_arena_segs` (8 NZCV-free instructions using only T1/T2, preserving `base_reg` and
+ * `M_PRE`'s `T0`), rejoining the native hardware-MMU `[T2, #imm]` access immediately on hit
+ * (where outer `±64 KiB` segment guards catch any cross-segment `|imm| <= 32 KiB` straddle).
+ * On segment miss, validates `[base_reg + offset, base_reg + offset + bytes)` via the shared
+ * center-island `TO_ARENA_TLB` routine (4 KiB Soft-TLB + `d->refill[write]` on miss), computes
+ * `T2 = addend + base_reg`, and branches back to `s->resume`. Strictly NZCV-free and preserves
+ * all guest registers.
  */
 static void emit_arena_tlb_stub(struct xlate *x, const struct stub *s)
 {
     if (s->bytes == 0 || s->bytes > 4096 || s->bytes > (1u << REFILL_REASON_SHIFT) ||
-        s->fail >> (REFILL_RESUME_SHIFT - REFILL_REASON_SHIFT))
+        s->fail >> (REFILL_RESUME_SHIFT - REFILL_REASON_SHIFT) ||
+        s->offset < -(1 << 23) || s->offset >= (1 << 23))
         appine_guard_fail();
     unsigned base = s->base_reg;
-    unsigned addr_reg = base;
-    if (s->offset != 0) {
-        emit_add_const(x, T0, base, (int64_t)s->offset);
-        addr_reg = T0;
-    }
-    unsigned last = addr_reg;
-    if (s->bytes > 1) {
-        emit(x, enc_add_imm(T1, addr_reg, (uint32_t)(s->bytes - 1), 0));
-        last = T1;
-    }
-    emit(x, enc_ubfx(T1, last, APPINE_PAGE_SHIFT, TLB_BITS));
-    emit(x, enc_add_lsl(T1, CTX, T1, 5));
-    emit(x, enc_ldp_x(T1, T2, T1, (int)TLB_OFF + (s->write ? 16 : 0)));
-    emit(x, enc_eon_lsr(T1, T1, addr_reg, APPINE_PAGE_SHIFT));
-    uint32_t *miss = here(x);
-    emit(x, enc_cbnz_x(T1));
+    /* Layer 2 fast path: inline 128 x 128 MiB sparse segment table probe (10 words, 0 spills). */
+    uint32_t *seg_miss = dbt_emit_arena_seg_probe(x, base, T1, T2);
     uint32_t *got_addend = here(x);
+    emit(x, enc_add_lsl(T2, base, T2, 0));
+    emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
+
+    uint32_t *resume_target = got_addend;
     if (base == T0 && s->offset != 0) {
-        /* T0 was overwritten with base + offset; recover host(base) = addend + T0 - offset. */
+        /* TO_ARENA_TLB advances T0 to base + offset; recover host(base) = addend + T0 - offset. */
+        resume_target = here(x);
         emit(x, enc_add_lsl(T2, T2, T0, 0));
         emit_add_const(x, T2, T2, -(int64_t)s->offset);
-    } else {
-        emit(x, enc_add_lsl(T2, T2, base, 0));
+        emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
     }
-    emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
-    patch_local(x, miss, here(x));
-    if (addr_reg != T0)
-        emit(x, enc_mov(T0, addr_reg));
+
+    /* Layer 1 fallback: shared center-island Soft-TLB + d->refill[write] (6-7 words). */
+    patch_local(x, seg_miss, here(x));
+    if (base != T0)
+        emit(x, enc_mov(T0, base));
     emit(x, enc_adr(T1, 8));
-    emit_to_routine(x, s->write ? TO_REFILL_WRITE : TO_REFILL_READ);
-    intptr_t resume = got_addend - here(x);
+    emit_to_routine(x, TO_ARENA_TLB);
+    intptr_t resume = resume_target - here(x);
     emit(x, (uint32_t)resume << REFILL_RESUME_SHIFT | s->fail << REFILL_REASON_SHIFT |
                 (s->bytes - 1));
     emit(x, (uint32_t)s->pc);
     emit(x, (uint32_t)(s->pc >> 32));
+    emit(x, ((uint32_t)s->offset & 0x00ffffffu) | (s->write ? (1u << 31) : 0u));
 }
 
 /* Emit deduplicated immutable .rodata literal pool (largest widths first so 8B/4B literals can
@@ -2011,6 +2011,7 @@ static struct appine_dbt_thread *attach_impl(struct appine_dbt *d, unsigned tag,
     t->private_only = private_only;
     t->arena_base = 0;
     t->arena_size = 0;
+    t->arena_segs = NULL;
     t->cpu = NULL;
     t->parked = false;
     t->leaf_reject_d = NULL;
@@ -2130,6 +2131,17 @@ bool appine_dbt_set_arena(struct appine_dbt_thread *t, uint64_t arena_base, uint
         return false;
     t->arena_base = arena_base;
     t->arena_size = arena_size;
+    if (!arena_base)
+        t->arena_segs = NULL;
+    return true;
+}
+
+bool appine_dbt_set_arena_segs(struct appine_dbt_thread *t,
+                               const struct appine_arena_seg_table *segs)
+{
+    if (!t || !dbt_uses_arena(t->d) || ((uintptr_t)segs & 15u))
+        return false;
+    t->arena_segs = segs;
     return true;
 }
 
@@ -4352,10 +4364,14 @@ enum appine_exit appine_dbt_run(struct appine_dbt_thread *t, struct appine_cpu *
     const struct appine_arena_guard_ctx *arena_ptr = uses_arena ? &d->arena_ctx : NULL;
     uint64_t arena_base = uses_arena ? t->arena_base : 0;
     uint64_t arena_size = uses_arena ? t->arena_size : 0;
+    const struct appine_arena_seg_table *arena_segs = uses_arena ? t->arena_segs : NULL;
+    if (uses_arena)
+        c->dbt_arena_segs = arena_segs ? arena_segs : &empty_arena_seg_table;
     enum appine_exit r;
     for (;;) {
         enum appine_arena_recover arena_status = APPINE_ARENA_RECOVER_NONE;
-        r = appine_guard_run_arena(dbt_run, t, c, arena_ptr, arena_base, arena_size, &arena_status);
+        r = appine_guard_run_arena(dbt_run, t, c, arena_ptr, arena_base, arena_size, arena_segs,
+                                   &arena_status);
         if (UNLIKELY(r == APPINE_EXIT_FAULT && arena_status == APPINE_ARENA_RECOVER_STEP_TIER0)) {
             /* Direct Arena guard-band underflow/overflow or SIGBUS recovery: step one
              * instruction via Tier 0 inside the host fault guard to produce the exact 64-bit
@@ -4616,6 +4632,14 @@ bool appine_dbt_set_arena(struct appine_dbt_thread *t, uint64_t arena_base, uint
     (void)t;
     (void)arena_base;
     (void)arena_size;
+    return false;
+}
+
+bool appine_dbt_set_arena_segs(struct appine_dbt_thread *t,
+                               const struct appine_arena_seg_table *segs)
+{
+    (void)t;
+    (void)segs;
     return false;
 }
 

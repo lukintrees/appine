@@ -795,7 +795,7 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
     struct SpaceAttachment {
         space: Option<Arc<CodeSpace>>,
         pending: Option<DiskLoads>,
-        arena_window: Option<(u64, u64)>,
+        arena_window: Option<(u64, u64, *const crate::direct_arena::ArenaSegTable)>,
     }
     let space_of = |k: &Kernel| match tier {
         Tier::Interpreter => SpaceAttachment {
@@ -811,7 +811,10 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
             let arena_window = space
                 .as_ref()
                 .filter(|s| s.space.uses_arena())
-                .and_then(|_| mm.direct_arena_window());
+                .and_then(|_| {
+                    mm.direct_arena_window()
+                        .map(|(b, sz)| (b, sz, mm.direct_arena_seg_table_ptr()))
+                });
             SpaceAttachment {
                 space,
                 pending: mm.take_disk_loads(),
@@ -830,12 +833,12 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 Dbt::attach(&s.space, s.tag)
             }?;
             if s.space.uses_arena() {
-                let (base, size) = att.arena_window?;
+                let (base, size, segs_ptr) = att.arena_window?;
                 // SAFETY: `ArenaLease` reserves `[base - 64 KiB, base + size + 64 KiB)` with
-                // `±64 KiB` `PROT_NONE` guard bands, and both `ensure_arena_covers` and
-                // `demote_direct_arena` bump generations and `quiesce_except` before releasing
-                // any lease.
-                if !unsafe { d.set_arena(base, size) } {
+                // `±64 KiB` `PROT_NONE` guard bands, pins `segs_ptr` for the lease's lifetime
+                // (mutating it only while sibling threads are quiesced), and bumps generations +
+                // `quiesce_except` before releasing any lease.
+                if !unsafe { d.set_arena(base, size) } || !unsafe { d.set_arena_segs(segs_ptr) } {
                     return None;
                 }
             }
@@ -922,8 +925,9 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 }
                 continue;
             }
-            // The Direct Arena window grew or relocated in place: reload `(ARENA_BASE, ARENA_MASK)`
-            // without detaching `Dbt` or discarding `CodeSpace` / jump cache / return stack.
+            // The Direct Arena window grew, relocated, or attached its first sparse segment table:
+            // reload `(ARENA_BASE, ARENA_MASK, dbt_arena_segs)` without detaching `Dbt` or
+            // discarding `CodeSpace` / jump cache / return stack.
             if now.3 != seen.3 {
                 sync.in_guest.store(false, Ordering::Release);
                 in_guest = false;
@@ -932,7 +936,8 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                     let state = task.state.borrow();
                     let mm = state.mm.borrow();
                     (
-                        mm.direct_arena_window(),
+                        mm.direct_arena_window()
+                            .map(|(b, sz)| (b, sz, mm.direct_arena_seg_table_ptr())),
                         generations.space.load(Ordering::Relaxed),
                         generations.arena.load(Ordering::Relaxed),
                     )
@@ -942,14 +947,15 @@ fn run(shared: &Arc<Shared>, tid: Tid, cpu: &mut Cpu, reused: bool) {
                 }
                 if let Some((d, space)) = &mut dbt
                     && space.space.uses_arena()
-                    && let Some((base, size)) = window
+                    && let Some((base, size, segs_ptr)) = window
                 {
                     // SAFETY: `ArenaLease` keeps `[base - 64 KiB, base + size + 64 KiB)` reserved
-                    // until the next quiesced relocation or demotion.
-                    let ok = unsafe { d.set_arena(base, size) };
+                    // and `segs_ptr` pinned until the next quiesced relocation or demotion.
+                    let ok =
+                        unsafe { d.set_arena(base, size) } && unsafe { d.set_arena_segs(segs_ptr) };
                     debug_assert!(
                         ok,
-                        "set_arena failed for valid lease ({base:#x}, {size:#x})"
+                        "set_arena/set_arena_segs failed for valid lease ({base:#x}, {size:#x})"
                     );
                 }
                 seen.3 = new_arena;

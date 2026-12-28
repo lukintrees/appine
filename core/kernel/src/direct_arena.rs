@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use appine_engine::{PAGE_SIZE, prot};
+pub(crate) use appine_engine::{ARENA_SEG_SHIFT, ARENA_SEG_SIZE, ArenaSegTable};
+use appine_engine::{ArenaSeg, ArenaSegRev, PAGE_SIZE, prot};
 
 use crate::mm::Mm;
 
@@ -39,11 +40,26 @@ const NUM_ORDERS: usize = 5;
 const MAX_ORDER_39BIT: usize = 3;
 const MAX_ORDER_48BIT: usize = 4;
 
-/// Guard band kept `PROT_NONE` at both ends of every superblock and every buddy block
-/// (`[0, 64 KiB)` and `[size - 64 KiB, size)`). Strictly greater than `ARENA_INLINE_IMM_MAX`
-/// (`32 KiB`) so any out-of-bounds inline immediate offset or unaligned access traps cleanly inside
-/// the faulting thread's own guard band without crossing into an adjacent buddy block or host VMA.
+/// Guard band kept `PROT_NONE` at both ends of every superblock, every Window 0 buddy block
+/// (`[0, 64 KiB)` and `[size - 64 KiB, size)`), and outside every Layer 2 `128 MiB` sparse
+/// segment slot (`[host_base - 64 KiB, host_base)` and `[host_base + 128 MiB, host_base +
+/// 128 MiB + 64 KiB)`). Strictly greater than `ARENA_INLINE_IMM_MAX` (`32 KiB`) so any
+/// out-of-bounds inline immediate offset or unaligned access traps cleanly inside the faulting
+/// thread's own guard band without crossing into an adjacent buddy block, segment slot, or host
+/// VMA.
 pub(crate) const GUARD_BYTES: u64 = 64 << 10;
+
+/// Stride of each `128 MiB` sparse segment slot inside one `4 GiB` order-0 [`SegChunk`]:
+/// `128 MiB` hole-free mirrorable interior plus `2 * 64 KiB` exclusive outer `PROT_NONE` guards
+/// so adjacent slots have zero overlapping guard bands (`128 KiB` `PROT_NONE` separation).
+const SEG_STRIDE: u64 = ARENA_SEG_SIZE + 2 * GUARD_BYTES;
+/// Number of guarded `128 MiB` sparse segment slots carved from one `4 GiB` [`SegChunk`].
+const SLOTS_PER_SEG_CHUNK: usize = 31;
+const SEG_CHUNK_ALL_FREE: u32 = (1u32 << SLOTS_PER_SEG_CHUNK) - 1;
+const _: () = assert!(
+    (SLOTS_PER_SEG_CHUNK as u64) * SEG_STRIDE <= MIN_ARENA_SIZE - GUARD_BYTES,
+    "31 guarded 128 MiB segment slots must fit inside one 4 GiB order-0 buddy block"
+);
 
 /// Top of the guest user address space for Direct Arena eligible processes (`4 GiB - 64 KiB`),
 /// fitting the initial stack cleanly inside the `4 GiB` baseline arena's usable interior.
@@ -51,8 +67,9 @@ pub(crate) const STACK_TOP_DIRECT: u64 = MIN_ARENA_SIZE - GUARD_BYTES;
 
 /// High canonical ceiling for host `[vvar]` + `[vdso]` in Direct Arena layout (`128 TiB - 16 MiB`,
 /// strictly `< STACK_TOP = 1 << 47` and `>> MAX_ARENA_SIZE = 64 GiB`). Keeping `[vvar]` above
-/// `arena_size` routes host vDSO clock reads directly through Hybrid Tier 2's inline Soft-TLB
-/// (`STUB_ARENA_TLB`) with zero host `SIGSEGV`s and zero `exits_svc`.
+/// `arena_size` routes host vDSO clock reads directly through Hybrid Tier 2's out-of-arena
+/// Soft-TLB fallback (`STUB_ARENA_TLB` -> `TO_ARENA_TLB`) with zero host `SIGSEGV`s and zero
+/// `exits_svc`.
 pub(crate) const VDSO_TOP_DIRECT: u64 = (1 << 47) - (16 << 20);
 
 /// Default load base for `ET_DYN` (PIE) executables in Direct Arena layout (`256 MiB`), leaving
@@ -323,8 +340,40 @@ const SLAB_CHUNK_BYTES: usize = 16 << 20;
 /// Maximum single allocation served from [`MEMFD_SLAB_POOL`] (`2 MiB`); larger VMAs use a
 /// dedicated `memfd` so huge mappings never fragment slab chunks.
 const SLAB_MAX_ALLOC: usize = 2 << 20;
-/// Maximum number of slab chunks kept in the pool (`16 * 16 MiB = 256 MiB` VA cap).
-const SLAB_MAX_CHUNKS: usize = 16;
+/// Maximum number of slab chunks kept in the pool (`64 * 16 MiB = 1 GiB` lazy VA cap on 39-bit
+/// hosts — `< 0.2%` of 512 GiB VA, shrinking to `SLAB_MAX_IDLE_CHUNKS = 2` when idle — and
+/// `128 * 16 MiB = 2 GiB` on 48-bit hosts) so Layer 2 sparse high-VA segments back multi-process
+/// Chromium/Electron heaps in pooled `memfd`s instead of thousands of dedicated fds.
+const SLAB_MAX_CHUNKS_39BIT: usize = 64;
+const SLAB_MAX_CHUNKS_48BIT: usize = 128;
+
+#[inline]
+fn slab_max_chunks() -> usize {
+    if host_is_39bit() {
+        SLAB_MAX_CHUNKS_39BIT
+    } else {
+        SLAB_MAX_CHUNKS_48BIT
+    }
+}
+
+/// Lightweight telemetry counters logged under `APPINE_LOG=1` on `trim_memory`.
+static LAYER2_SEG_ATTACHES: AtomicU64 = AtomicU64::new(0);
+static LAYER2_SEG_DETACHES: AtomicU64 = AtomicU64::new(0);
+static LAYER2_UNMIRRORABLE_DETACHES: AtomicU64 = AtomicU64::new(0);
+static LAYER2_DEDICATED_MEMFDS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_layer2_seg_attach() {
+    LAYER2_SEG_ATTACHES.fetch_add(1, Ordering::Relaxed);
+}
+#[inline]
+pub(crate) fn note_layer2_seg_detach() {
+    LAYER2_SEG_DETACHES.fetch_add(1, Ordering::Relaxed);
+}
+#[inline]
+pub(crate) fn note_layer2_unmirrorable_detach() {
+    LAYER2_UNMIRRORABLE_DETACHES.fetch_add(1, Ordering::Relaxed);
+}
 /// Maximum completely idle slab chunks retained (`2 * 16 MiB = 32 MiB` VA, `0 B` RSS since free
 /// extents are hole-punched on release).
 const SLAB_MAX_IDLE_CHUNKS: usize = 2;
@@ -956,6 +1005,145 @@ pub(crate) fn trim_idle_superblocks() -> usize {
     count
 }
 
+struct SegChunk {
+    id: usize,
+    sb_id: usize,
+    base: u64,
+    free_mask: u32,
+    poisoned_mask: u32,
+}
+
+impl SegChunk {
+    fn new(id: usize, sb_id: usize, base: u64) -> Self {
+        Self {
+            id,
+            sb_id,
+            base,
+            free_mask: SEG_CHUNK_ALL_FREE,
+            poisoned_mask: 0,
+        }
+    }
+
+    #[inline]
+    fn slot_host_base(&self, slot: u8) -> u64 {
+        self.base + GUARD_BYTES + (slot as u64) * SEG_STRIDE
+    }
+
+    fn alloc_slot(&mut self) -> Option<(u8, u64)> {
+        if self.free_mask == 0 {
+            return None;
+        }
+        let slot = self.free_mask.trailing_zeros() as u8;
+        self.free_mask &= !(1u32 << slot);
+        Some((slot, self.slot_host_base(slot)))
+    }
+
+    fn release_slot(&mut self, slot: u8, poisoned: bool) -> bool {
+        let bit = 1u32 << slot;
+        debug_assert!(self.free_mask & bit == 0 && self.poisoned_mask & bit == 0);
+        if poisoned {
+            self.poisoned_mask |= bit;
+        } else {
+            self.free_mask |= bit;
+        }
+        self.free_mask == SEG_CHUNK_ALL_FREE && self.poisoned_mask == 0
+    }
+}
+
+struct SegPool {
+    next_id: usize,
+    chunks: Vec<SegChunk>,
+}
+
+impl SegPool {
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        Self {
+            next_id: 1,
+            chunks: Vec::new(),
+        }
+    }
+
+    fn alloc_existing(&mut self) -> Option<(usize, u8, u64)> {
+        for chunk in &mut self.chunks {
+            if let Some((slot, host_base)) = chunk.alloc_slot() {
+                return Some((chunk.id, slot, host_base));
+            }
+        }
+        None
+    }
+
+    fn insert_and_alloc(&mut self, sb_id: usize, base: u64) -> (usize, u8, u64) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut chunk = SegChunk::new(id, sb_id, base);
+        let (slot, host_base) = chunk
+            .alloc_slot()
+            .expect("fresh SegChunk has 31 free slots");
+        self.chunks.push(chunk);
+        (id, slot, host_base)
+    }
+
+    fn release_slot(&mut self, chunk_id: usize, slot: u8, poisoned: bool) -> Option<(usize, u64)> {
+        let idx = self.chunks.iter().position(|c| c.id == chunk_id)?;
+        if self.chunks[idx].release_slot(slot, poisoned) {
+            let chunk = self.chunks.swap_remove(idx);
+            Some((chunk.sb_id, chunk.base))
+        } else {
+            None
+        }
+    }
+}
+
+static SEG_POOL: Mutex<SegPool> = Mutex::new(SegPool {
+    next_id: 1,
+    chunks: Vec::new(),
+});
+
+/// Acquires one `128 MiB` guarded host segment slot from [`SEG_POOL`], lazily carving an order-0
+/// `4 GiB` [`SegChunk`] from [`POOL`] when all existing chunks are full. Never holds [`POOL`]
+/// while locking [`SEG_POOL`].
+fn seg_pool_acquire() -> Option<(usize, u8, u64)> {
+    {
+        let mut sp = SEG_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = sp.alloc_existing() {
+            return Some(slot);
+        }
+    }
+    let (sb_id, chunk_base) = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let (sb_id, base, _order) = pool.try_acquire(MIN_ARENA_SIZE)?;
+        (sb_id, base)
+    };
+    let mut sp = SEG_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    Some(sp.insert_and_alloc(sb_id, chunk_base))
+}
+
+/// Releases one `128 MiB` sparse segment slot back to [`SEG_POOL`], returning completely idle
+/// non-poisoned `4 GiB` [`SegChunk`]s back to [`POOL`] for buddy coalescing and `trim_memory`
+/// superblock reclamation.
+fn seg_pool_release(chunk_id: usize, slot: u8, poisoned: bool) {
+    let empty_chunk = {
+        let mut sp = SEG_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        sp.release_slot(chunk_id, slot, poisoned)
+    };
+    if let Some((sb_id, chunk_base)) = empty_chunk {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.release(sb_id, chunk_base, 0);
+    }
+}
+
+#[cfg(test)]
+fn seg_pool_stats_for_test() -> (usize, usize) {
+    let sp = SEG_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let in_use: usize = sp
+        .chunks
+        .iter()
+        .map(|c| SLOTS_PER_SEG_CHUNK - (c.free_mask.count_ones() as usize))
+        .sum();
+    (sp.chunks.len(), in_use)
+}
+
 /// Whether the buddy pool currently has enough free VA budget (`>= 25%` of `soft_cap` after
 /// `size`, and `size < NEWBORN_MAX_IMMEDIATE_SIZE`) to admit a newborn process immediately.
 pub(crate) fn has_newborn_headroom(size: u64) -> bool {
@@ -1006,27 +1194,271 @@ struct RetainedArenaSlab {
     owner: Arc<dyn Any + Send + Sync>,
 }
 
-/// Exclusive ownership of one power-of-two buddy-allocated Direct Arena window (`[base, base +
-/// size)` with usable mirror interior `[GUARD_BYTES, size - GUARD_BYTES)`).
+/// Shared interval tracker for non-`PROT_NONE` mirrored sub-ranges inside either Window 0
+/// (`[GUARD_BYTES, size - GUARD_BYTES)`) or a `128 MiB` [`SparseSegLease`] (`[0, 128 MiB)`).
+#[derive(Default)]
+struct MirrorMap {
+    intervals: RefCell<BTreeMap<u64, (u64, libc::c_int)>>,
+}
+
+impl MirrorMap {
+    #[inline]
+    fn len(&self) -> usize {
+        self.intervals.borrow().len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.intervals.borrow().is_empty()
+    }
+
+    #[inline]
+    fn clear(&self) {
+        self.intervals.borrow_mut().clear();
+    }
+
+    fn note(&self, mut lo: u64, mut hi: u64, hp: libc::c_int) {
+        let mut map = self.intervals.borrow_mut();
+        let first = map.range(..lo).next_back().map_or(lo, |(&s, _)| s);
+        let overlaps: Vec<(u64, u64, libc::c_int)> = map
+            .range(first..=hi)
+            .filter(|&(&s, &(e, _))| e >= lo && s <= hi)
+            .map(|(&s, &(e, old_hp))| (s, e, old_hp))
+            .collect();
+        for (s, e, old_hp) in overlaps {
+            if (e == lo || s == hi) && old_hp != hp {
+                continue;
+            }
+            map.remove(&s);
+            if old_hp == hp {
+                lo = lo.min(s);
+                hi = hi.max(e);
+            } else {
+                if s < lo {
+                    map.insert(s, (lo, old_hp));
+                }
+                if hi < e {
+                    map.insert(hi, (e, old_hp));
+                }
+            }
+        }
+        map.insert(lo, (hi, hp));
+    }
+
+    fn remove(&self, lo: u64, hi: u64) {
+        let mut map = self.intervals.borrow_mut();
+        let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+        let overlaps: Vec<(u64, u64, libc::c_int)> = map
+            .range(first..hi)
+            .filter(|&(&s, &(e, _))| e > lo && s < hi)
+            .map(|(&s, &(e, hp))| (s, e, hp))
+            .collect();
+        for (s, e, hp) in overlaps {
+            map.remove(&s);
+            let cut_lo = lo.max(s);
+            let cut_hi = hi.min(e);
+            if s < cut_lo {
+                map.insert(s, (cut_lo, hp));
+            }
+            if cut_hi < e {
+                map.insert(cut_hi, (e, hp));
+            }
+        }
+    }
+
+    fn is_covered(&self, lo: u64, end: u64, need_hp: libc::c_int) -> bool {
+        let map = self.intervals.borrow();
+        let mut cur = lo;
+        let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+        for (&s, &(e, hp)) in map.range(first..end) {
+            if e <= cur {
+                continue;
+            }
+            if s > cur || (hp & need_hp) != need_hp {
+                return false;
+            }
+            cur = e;
+            if cur >= end {
+                return true;
+            }
+        }
+        cur >= end
+    }
+
+    fn protect_range(&self, host_base: u64, lo: u64, end: u64, hp: libc::c_int) -> ArenaOpResult {
+        let mut updated = Vec::new();
+        let mut err = ArenaOpResult::Ok;
+        {
+            let map = self.intervals.borrow();
+            let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+            for (&s, &(e, old_hp)) in map.range(first..end) {
+                let sub_lo = lo.max(s);
+                let sub_hi = end.min(e);
+                if sub_lo < sub_hi && old_hp != hp {
+                    // SAFETY: `[host_base + sub_lo, host_base + sub_hi)` is a currently mirrored
+                    // sub-interval inside an active window/segment and `hp` never grants EXEC.
+                    let res = unsafe {
+                        host_mprotect_checked(
+                            (host_base + sub_lo) as *mut libc::c_void,
+                            (sub_hi - sub_lo) as usize,
+                            hp,
+                        )
+                    };
+                    if res == ArenaOpResult::Ok {
+                        updated.push((sub_lo, sub_hi));
+                    } else {
+                        err = combine_arena_err(err, res);
+                        if res == ArenaOpResult::OutOfMemory {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (sub_lo, sub_hi) in updated {
+            self.note(sub_lo, sub_hi, hp);
+        }
+        err
+    }
+
+    fn unmirror_range(&self, host_base: u64, lo_bound: u64, end: u64) -> ArenaOpResult {
+        let mut err = ArenaOpResult::Ok;
+        let mut map = self.intervals.borrow_mut();
+        let first = map
+            .range(..=lo_bound)
+            .next_back()
+            .map_or(lo_bound, |(&s, _)| s);
+        let overlaps: Vec<(u64, u64, libc::c_int)> = map
+            .range(first..end)
+            .filter(|&(&s, &(e, _))| e > lo_bound && s < end)
+            .map(|(&s, &(e, hp))| (s, e, hp))
+            .collect();
+        for (s, e, hp) in overlaps {
+            let lo = lo_bound.max(s);
+            let hi = end.min(e);
+            if lo < hi {
+                let res = reset_prot_none_checked(host_base + lo, hi - lo);
+                if res != ArenaOpResult::Ok {
+                    err = combine_arena_err(err, res);
+                    if res == ArenaOpResult::OutOfMemory {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            map.remove(&s);
+            if s < lo {
+                map.insert(s, (lo, hp));
+            }
+            if hi < e {
+                map.insert(hi, (e, hp));
+            }
+        }
+        err
+    }
+}
+
+/// One leased `128 MiB` host segment slot (flanked by exclusive `±64 KiB` `PROT_NONE` guards
+/// inside a `4 GiB` [`SegChunk`]) mirroring `[guest_seg << 27, (guest_seg + 1) << 27)`.
+struct SparseSegLease {
+    chunk_id: usize,
+    slot_idx: u8,
+    guest_seg: u64,
+    host_base: u64,
+    /// Relative `[0, ARENA_SEG_SIZE)` mirrored sub-intervals.
+    mirrored: MirrorMap,
+}
+
+impl SparseSegLease {
+    fn unmirror_all(&self) -> bool {
+        if self.mirrored.is_empty() {
+            return true;
+        }
+        if !reset_prot_none_raw(self.host_base, ARENA_SEG_SIZE) {
+            return false;
+        }
+        self.mirrored.clear();
+        true
+    }
+
+    fn mirror_fd_rel(
+        &self,
+        rel_lo: u64,
+        len: u64,
+        fd: i32,
+        fd_offset: u64,
+        hp: libc::c_int,
+        shared: bool,
+    ) -> ArenaOpResult {
+        if take_injected_enomem() {
+            return ArenaOpResult::OutOfMemory;
+        }
+        let target = (self.host_base + rel_lo) as *mut libc::c_void;
+        let flags = if shared {
+            libc::MAP_SHARED | libc::MAP_FIXED
+        } else {
+            libc::MAP_PRIVATE | libc::MAP_FIXED
+        };
+        // SAFETY: `[self.host_base + rel_lo, self.host_base + rel_lo + len)` lies inside this
+        // `128 MiB` segment slot, `fd` is valid, and `hp` never grants EXEC.
+        let ptr = unsafe {
+            libc::mmap(
+                target,
+                len as usize,
+                hp,
+                flags,
+                fd,
+                fd_offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return arena_err_from_os();
+        }
+        self.mirrored.note(rel_lo, rel_lo + len, hp);
+        ArenaOpResult::Ok
+    }
+}
+
+impl Drop for SparseSegLease {
+    fn drop(&mut self) {
+        let ok = self.unmirror_all();
+        if !ok {
+            crate::debug::log(format_args!(
+                "direct_arena: sparse seg unmirror_all failed for chunk #{} slot {} ({:#x}); poisoning slot",
+                self.chunk_id, self.slot_idx, self.host_base
+            ));
+        }
+        seg_pool_release(self.chunk_id, self.slot_idx, !ok);
+    }
+}
+
+/// Exclusive ownership of one power-of-two buddy-allocated Direct Arena Window 0 (`[base, base +
+/// size)` with usable mirror interior `[GUARD_BYTES, size - GUARD_BYTES)`) plus optional Layer 2
+/// `128 MiB` sparse high-VA segments backed by [`SEG_POOL`].
 ///
 /// Tracks mirrored `[start, end)` guest VA intervals so teardown (`Drop`) and `unmirror` only
 /// remap intervals that were actually mirrored back to `PROT_NONE`, never `munmap`ping the
 /// reserved superblock. Also holds a small bounded cache of recently unmapped slab-backed
-/// `PROT_NONE` mappings so hot `mmap`/`munmap` churn reuses the existing host VMA via `mprotect(2)`
-/// instead of `mmap(MAP_FIXED)` + `fallocate(FALLOC_FL_PUNCH_HOLE)`.
+/// `PROT_NONE` mappings in Window 0 so hot `mmap`/`munmap` churn reuses the existing host VMA via
+/// `mprotect(2)` instead of `mmap(MAP_FIXED)` + `fallocate(FALLOC_FL_PUNCH_HOLE)`.
 pub(crate) struct ArenaLease {
     sb_id: usize,
     base: u64,
     size: u64,
     order: usize,
-    /// Disjoint sorted `[start, end)` guest VA intervals currently mapped non-`PROT_NONE`,
-    /// paired with their active host `PROT_*` bits.
-    mirrored: RefCell<BTreeMap<u64, (u64, libc::c_int)>>,
+    /// Window 0 disjoint sorted `[start, end)` guest VA intervals currently mapped non-`PROT_NONE`.
+    mirrored: MirrorMap,
     /// Disjoint from `mirrored`: recently unmapped slab-backed `MAP_SHARED` `PROT_NONE` mappings
-    /// (already zeroed) ready for O(1) `mprotect` reuse at the same guest VA.
+    /// (already zeroed) ready for O(1) `mprotect` reuse at the same guest VA in Window 0.
     retained: RefCell<BTreeMap<u64, RetainedArenaSlab>>,
     retained_bytes: RefCell<u64>,
     retained_seq: RefCell<u64>,
+    /// Active Layer 2 sparse `128 MiB` high-VA segments keyed by hash slot `0..ARENA_SEG_SLOTS`.
+    sparse_segs: RefCell<HashMap<usize, SparseSegLease>>,
+    /// Pinned heap-allocated C-ABI sparse segment table exposed to JIT threads and `guard.c`.
+    /// Lazily allocated on the first sparse segment and mutated only while sibling threads are
+    /// quiesced.
+    seg_table: Option<Box<ArenaSegTable>>,
 }
 
 impl ArenaLease {
@@ -1045,10 +1477,12 @@ impl ArenaLease {
             base,
             size,
             order,
-            mirrored: RefCell::new(BTreeMap::new()),
+            mirrored: MirrorMap::default(),
             retained: RefCell::new(BTreeMap::new()),
             retained_bytes: RefCell::new(0),
             retained_seq: RefCell::new(0),
+            sparse_segs: RefCell::new(HashMap::new()),
+            seg_table: None,
         })
     }
 
@@ -1062,7 +1496,173 @@ impl ArenaLease {
         self.size
     }
 
-    /// Exclusive upper bound of the mirrorable guest VA interior (`size - GUARD_BYTES`).
+    /// Raw pointer to this lease's pinned [`ArenaSegTable`], or null when no sparse segments have
+    /// been allocated yet.
+    #[inline]
+    pub(crate) fn seg_table_ptr(&self) -> *const ArenaSegTable {
+        self.seg_table
+            .as_deref()
+            .map_or(std::ptr::null(), |t| t as *const ArenaSegTable)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn sparse_seg_count(&self) -> usize {
+        self.sparse_segs.borrow().len()
+    }
+
+    /// Returns the guest segment tag currently occupying hash slot `idx`, if any.
+    #[inline]
+    pub(crate) fn sparse_seg_at_slot(&self, idx: usize) -> Option<u64> {
+        self.sparse_segs.borrow().get(&idx).map(|s| s.guest_seg)
+    }
+
+    /// Whether high-VA `128 MiB` guest segment `guest_seg` (`gva >> 27`) is currently leased.
+    #[inline]
+    pub(crate) fn has_sparse_seg(&self, guest_seg: u64) -> bool {
+        let idx = ArenaSegTable::hash_index(guest_seg);
+        self.sparse_segs
+            .borrow()
+            .get(&idx)
+            .is_some_and(|s| s.guest_seg == guest_seg)
+    }
+
+    /// Fast check for whether `[lo, hi)` overlaps any currently leased sparse high-VA segment.
+    pub(crate) fn has_any_sparse_seg_in(&self, lo: u64, hi: u64) -> bool {
+        let segs = self.sparse_segs.borrow();
+        if segs.is_empty() || lo >= hi {
+            return false;
+        }
+        let first_seg = lo.max(self.size) >> ARENA_SEG_SHIFT;
+        let last_seg = (hi - 1) >> ARENA_SEG_SHIFT;
+        if first_seg > last_seg {
+            return false;
+        }
+        // When the range is huge (e.g. a 1 TiB reservation), scan active segments (<= 128) instead.
+        if last_seg - first_seg > segs.len() as u64 {
+            return segs
+                .values()
+                .any(|s| s.guest_seg >= first_seg && s.guest_seg <= last_seg);
+        }
+        (first_seg..=last_seg).any(|seg| {
+            let idx = ArenaSegTable::hash_index(seg);
+            segs.get(&idx).is_some_and(|s| s.guest_seg == seg)
+        })
+    }
+
+    fn rebuild_seg_table(&mut self) {
+        let Some(table) = self.seg_table.as_deref_mut() else {
+            return;
+        };
+        let segs = self.sparse_segs.borrow();
+        let mut rev: Vec<ArenaSegRev> = Vec::with_capacity(segs.len());
+        for s in segs.values() {
+            let guest_base = s.guest_seg << ARENA_SEG_SHIFT;
+            let delta = s.host_base.wrapping_sub(guest_base);
+            rev.push(ArenaSegRev {
+                host_base: s.host_base,
+                delta,
+            });
+        }
+        rev.sort_unstable_by_key(|r| r.host_base);
+        table.active = rev.len() as u32;
+        for (dst, src) in table.rev.iter_mut().zip(rev) {
+            *dst = src;
+        }
+    }
+
+    /// Attaches a `128 MiB` sparse high-VA segment for `guest_seg = gva >> 27` (replacing any
+    /// dead occupant already verified empty by the caller).
+    ///
+    /// Caller MUST have already quiesced all sibling threads of the owning `Mm`.
+    /// Returns `Some(true)` if this allocated `seg_table` for the first time (caller must bump
+    /// `arena_generation`), `Some(false)` if attached using an existing `seg_table` (or already
+    /// attached), or `None` if `SEG_POOL`/`POOL` had no capacity.
+    pub(crate) fn attach_sparse_seg(&mut self, guest_seg: u64) -> Option<bool> {
+        if (guest_seg << ARENA_SEG_SHIFT) < self.size
+            || (guest_seg << ARENA_SEG_SHIFT) >= (1u64 << appine_engine::VA_BITS)
+        {
+            return None;
+        }
+        let idx = ArenaSegTable::hash_index(guest_seg);
+        if self
+            .sparse_segs
+            .borrow()
+            .get(&idx)
+            .is_some_and(|s| s.guest_seg == guest_seg)
+        {
+            return Some(false);
+        }
+        // If replacing a dead occupant in the same hash slot, reuse its host slot directly if
+        // `unmirror_all` succeeds (zero SEG_POOL round-trip); otherwise drop/poison it and acquire
+        // a fresh slot.
+        let reused = {
+            let mut segs = self.sparse_segs.borrow_mut();
+            if let Some(old) = segs.remove(&idx) {
+                if old.unmirror_all() {
+                    let reused = (old.chunk_id, old.slot_idx, old.host_base);
+                    std::mem::forget(old);
+                    Some(reused)
+                } else {
+                    drop(old);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let (chunk_id, slot_idx, host_base) = match reused {
+            Some(r) => r,
+            None => seg_pool_acquire()?,
+        };
+        let guest_base = guest_seg << ARENA_SEG_SHIFT;
+        let delta = host_base.wrapping_sub(guest_base);
+        self.sparse_segs.borrow_mut().insert(
+            idx,
+            SparseSegLease {
+                chunk_id,
+                slot_idx,
+                guest_seg,
+                host_base,
+                mirrored: MirrorMap::default(),
+            },
+        );
+        let first_table = self.seg_table.is_none();
+        let table = self
+            .seg_table
+            .get_or_insert_with(|| Box::new(ArenaSegTable::new()));
+        table.slots[idx] = ArenaSeg {
+            tag: guest_seg,
+            delta,
+        };
+        self.rebuild_seg_table();
+        Some(first_table)
+    }
+
+    /// Detaches and releases sparse segment `guest_seg` (e.g. on persistent `ENOMEM` VMA pressure).
+    /// Caller MUST have already quiesced all sibling threads of the owning `Mm`.
+    pub(crate) fn detach_sparse_seg(&mut self, guest_seg: u64) -> bool {
+        let idx = ArenaSegTable::hash_index(guest_seg);
+        let removed = {
+            let mut segs = self.sparse_segs.borrow_mut();
+            if segs.get(&idx).is_some_and(|s| s.guest_seg == guest_seg) {
+                segs.remove(&idx)
+            } else {
+                None
+            }
+        };
+        let Some(old) = removed else {
+            return false;
+        };
+        if let Some(table) = self.seg_table.as_deref_mut() {
+            table.slots[idx] = ArenaSeg { tag: 0, delta: 0 };
+        }
+        self.rebuild_seg_table();
+        drop(old);
+        true
+    }
+
+    /// Exclusive upper bound of Window 0's mirrorable guest VA interior (`size - GUARD_BYTES`).
     #[inline]
     pub(crate) fn usable_end(&self) -> u64 {
         self.size - GUARD_BYTES
@@ -1081,11 +1681,17 @@ impl ArenaLease {
         hp
     }
 
-    /// Number of non-`PROT_NONE` mirrored intervals plus retained `PROT_NONE` slab mappings held
-    /// by this lease (each consumes at least one distinct host VMA inside the superblock).
+    /// Number of non-`PROT_NONE` mirrored intervals (Window 0 + all sparse segments) plus retained
+    /// `PROT_NONE` slab mappings held by this lease (each consumes at least one distinct host VMA).
     #[inline]
     pub(crate) fn host_vma_count(&self) -> usize {
-        self.mirrored.borrow().len() + self.retained.borrow().len()
+        let sparse: usize = self
+            .sparse_segs
+            .borrow()
+            .values()
+            .map(|s| s.mirrored.len())
+            .sum();
+        self.mirrored.len() + self.retained.borrow().len() + sparse
     }
 
     /// Flushes all cached `PROT_NONE` retained slab mappings back to anonymous `PROT_NONE` so
@@ -1113,8 +1719,8 @@ impl ArenaLease {
         freed
     }
 
-    /// Mirrors `[gva, gva + len)` from `fd` at `fd_offset` into `[base + gva, base + gva + len)`.
-    /// Enforces the shared-boundary `GUARD_BYTES` invariant (`[GUARD_BYTES, size - GUARD_BYTES)`).
+    /// Mirrors `[gva, gva + len)` from `fd` at `fd_offset` into Window 0 (`[GUARD_BYTES, size -
+    /// GUARD_BYTES)`) or any active Layer 2 `128 MiB` sparse high-VA segment (`gva >= size`).
     /// Returns [`ArenaOpResult::OutOfMemory`] when host `mmap` fails with `ENOMEM` so the caller
     /// can relieve `vm.max_map_count` pressure and retry.
     pub(crate) fn mirror_fd(
@@ -1126,22 +1732,21 @@ impl ArenaLease {
         guest_prot: u32,
         shared: bool,
     ) -> ArenaOpResult {
-        if len == 0
-            || gva < GUARD_BYTES
-            || !gva.is_multiple_of(PAGE_SIZE)
-            || !len.is_multiple_of(PAGE_SIZE)
-        {
+        if len == 0 || !gva.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
             return ArenaOpResult::OutOfBounds;
         }
         let Some(end) = gva.checked_add(len) else {
             return ArenaOpResult::OutOfBounds;
         };
-        if end > self.usable_end() {
-            return ArenaOpResult::OutOfBounds;
-        }
         let hp = Self::host_prot(guest_prot);
         if hp == 0 {
             return self.unmirror(gva, len);
+        }
+        if gva >= self.size {
+            return self.mirror_fd_sparse(gva, end, fd, fd_offset, hp, shared);
+        }
+        if gva < GUARD_BYTES || end > self.usable_end() {
+            return ArenaOpResult::OutOfBounds;
         }
         let target = (self.base + gva) as *mut libc::c_void;
         if shared {
@@ -1161,7 +1766,7 @@ impl ArenaLease {
                     let removed = self.retained.borrow_mut().remove(&gva).unwrap();
                     *self.retained_bytes.borrow_mut() -= removed.len;
                     drop(removed.owner);
-                    self.note_mirrored(gva, end, hp);
+                    self.mirrored.note(gva, end, hp);
                     return ArenaOpResult::Ok;
                 }
             }
@@ -1193,8 +1798,58 @@ impl ArenaLease {
         if ptr == libc::MAP_FAILED {
             return arena_err_from_os();
         }
-        self.note_mirrored(gva, end, hp);
+        self.mirrored.note(gva, end, hp);
         ArenaOpResult::Ok
+    }
+
+    fn mirror_fd_sparse(
+        &self,
+        gva: u64,
+        end: u64,
+        fd: i32,
+        fd_offset: u64,
+        hp: libc::c_int,
+        shared: bool,
+    ) -> ArenaOpResult {
+        let segs = self.sparse_segs.borrow();
+        if segs.is_empty() {
+            return ArenaOpResult::OutOfBounds;
+        }
+        let mut any = false;
+        let mut err = ArenaOpResult::Ok;
+        let mut cur = gva;
+        while cur < end {
+            let seg_tag = cur >> ARENA_SEG_SHIFT;
+            let seg_base = seg_tag << ARENA_SEG_SHIFT;
+            let chunk_end = end.min(seg_base.saturating_add(ARENA_SEG_SIZE));
+            let idx = ArenaSegTable::hash_index(seg_tag);
+            if let Some(seg) = segs.get(&idx).filter(|s| s.guest_seg == seg_tag) {
+                let res = seg.mirror_fd_rel(
+                    cur - seg_base,
+                    chunk_end - cur,
+                    fd,
+                    fd_offset + (cur - gva),
+                    hp,
+                    shared,
+                );
+                if res == ArenaOpResult::Ok {
+                    any = true;
+                } else {
+                    err = combine_arena_err(err, res);
+                    if res == ArenaOpResult::OutOfMemory {
+                        return ArenaOpResult::OutOfMemory;
+                    }
+                }
+            }
+            cur = chunk_end;
+        }
+        if err != ArenaOpResult::Ok {
+            err
+        } else if any {
+            ArenaOpResult::Ok
+        } else {
+            ArenaOpResult::OutOfBounds
+        }
     }
 
     /// Returns whether `[gva, gva + len)` is completely covered by mirrored mappings (eligible for
@@ -1279,7 +1934,7 @@ impl ArenaLease {
             return Err(owner);
         }
         // Remove [gva, end) from `mirrored` (it is now PROT_NONE in the hardware MMU).
-        self.remove_mirrored(gva, end);
+        self.mirrored.remove(gva, end);
         // SAFETY: arena PROT_NONE mprotect completed (TLBs flushed) and caller shot down soft-MMU.
         unsafe {
             appine_hal::zero_memfd_data_pages(fd, fd_offset, host_base.as_ptr(), len as usize)
@@ -1301,28 +1956,6 @@ impl ArenaLease {
         );
         *self.retained_bytes.borrow_mut() += len;
         Ok(())
-    }
-
-    /// Removes `[lo, hi)` from the `mirrored` interval map without issuing host syscalls.
-    fn remove_mirrored(&self, lo: u64, hi: u64) {
-        let mut map = self.mirrored.borrow_mut();
-        let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
-        let overlaps: Vec<(u64, u64, libc::c_int)> = map
-            .range(first..hi)
-            .filter(|&(&s, &(e, _))| e > lo && s < hi)
-            .map(|(&s, &(e, hp))| (s, e, hp))
-            .collect();
-        for (s, e, hp) in overlaps {
-            map.remove(&s);
-            let cut_lo = lo.max(s);
-            let cut_hi = hi.min(e);
-            if s < cut_lo {
-                map.insert(s, (cut_lo, hp));
-            }
-            if cut_hi < e {
-                map.insert(cut_hi, (e, hp));
-            }
-        }
     }
 
     /// Evicts any retained `PROT_NONE` slab mappings overlapping `[gva, gva + len)`.
@@ -1414,9 +2047,10 @@ impl ArenaLease {
         self.retained.borrow().len()
     }
 
-    /// Changes host protection on **already-mirrored** sub-intervals of `[gva, gva + len)`.
-    /// Unmirrored (`PROT_NONE`) sub-intervals are left untouched so anonymous guard pages are
-    /// never accidentally exposed without backing!
+    /// Changes host protection on **already-mirrored** sub-intervals of `[gva, gva + len)` across
+    /// Window 0 and any active Layer 2 sparse high-VA segments. Unmirrored (`PROT_NONE`)
+    /// sub-intervals are left untouched so anonymous guard pages are never accidentally exposed
+    /// without backing!
     ///
     /// Returns [`ArenaOpResult::OutOfMemory`] on host `ENOMEM` (preserving already-completed
     /// sub-interval updates so retrying after VMA-pressure relief is idempotent), or
@@ -1426,110 +2060,105 @@ impl ArenaLease {
         if len == 0 {
             return ArenaOpResult::Ok;
         }
-        let lo = gva.max(GUARD_BYTES);
-        let end = gva.saturating_add(len).min(self.usable_end());
-        if lo >= end {
-            return ArenaOpResult::Ok;
-        }
         let hp = Self::host_prot(guest_prot);
         if hp == 0 {
-            return self.unmirror(lo, end - lo);
+            return self.unmirror(gva, len);
         }
-        let mut updated = Vec::new();
+        let raw_end = gva.saturating_add(len);
         let mut err = ArenaOpResult::Ok;
-        {
-            let map = self.mirrored.borrow();
-            let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
-            for (&s, &(e, old_hp)) in map.range(first..end) {
-                let sub_lo = lo.max(s);
-                let sub_hi = end.min(e);
-                if sub_lo < sub_hi && old_hp != hp {
-                    // SAFETY: `[self.base + sub_lo, self.base + sub_hi)` is a currently mirrored
-                    // sub-interval inside this lease's usable interior.
-                    let res = unsafe {
-                        host_mprotect_checked(
-                            (self.base + sub_lo) as *mut libc::c_void,
-                            (sub_hi - sub_lo) as usize,
+        let lo0 = gva.max(GUARD_BYTES);
+        let hi0 = raw_end.min(self.usable_end());
+        if lo0 < hi0 {
+            err = self.mirrored.protect_range(self.base, lo0, hi0, hp);
+            if err == ArenaOpResult::OutOfMemory {
+                return err;
+            }
+        }
+        let hi_start = gva.max(self.size);
+        if hi_start < raw_end {
+            let segs = self.sparse_segs.borrow();
+            if !segs.is_empty() {
+                for seg in segs.values() {
+                    let seg_base = seg.guest_seg << ARENA_SEG_SHIFT;
+                    let seg_end = seg_base.saturating_add(ARENA_SEG_SIZE);
+                    let sub_lo = hi_start.max(seg_base);
+                    let sub_hi = raw_end.min(seg_end);
+                    if sub_lo < sub_hi {
+                        let r = seg.mirrored.protect_range(
+                            seg.host_base,
+                            sub_lo - seg_base,
+                            sub_hi - seg_base,
                             hp,
-                        )
-                    };
-                    if res == ArenaOpResult::Ok {
-                        updated.push((sub_lo, sub_hi));
-                    } else {
-                        err = combine_arena_err(err, res);
-                        if res == ArenaOpResult::OutOfMemory {
-                            break;
+                        );
+                        err = combine_arena_err(err, r);
+                        if r == ArenaOpResult::OutOfMemory {
+                            return ArenaOpResult::OutOfMemory;
                         }
                     }
                 }
             }
         }
-        for (sub_lo, sub_hi) in updated {
-            self.note_mirrored(sub_lo, sub_hi, hp);
-        }
         err
     }
 
-    /// Unmaps mirrored sub-intervals of `[gva, gva + len)` back to `PROT_NONE`, preserving the
-    /// underlying buddy reservation.
+    /// Unmaps mirrored sub-intervals of `[gva, gva + len)` back to `PROT_NONE` across Window 0
+    /// and any active Layer 2 sparse high-VA segments, preserving the underlying reservations.
     ///
-    /// Any interval whose `mmap(MAP_FIXED)` fails is kept in `self.mirrored` so retrying after
+    /// Any interval whose `mmap(MAP_FIXED)` fails is kept in `mirrored` so retrying after
     /// `ENOMEM` VMA-pressure relief is idempotent; on persistent failure, callers must demote.
     pub(crate) fn unmirror(&self, gva: u64, len: u64) -> ArenaOpResult {
         if len == 0 {
             return ArenaOpResult::Ok;
         }
-        let lo_bound = gva.max(GUARD_BYTES);
-        let end = gva.saturating_add(len).min(self.usable_end());
-        if lo_bound >= end {
-            return ArenaOpResult::Ok;
+        let raw_end = gva.saturating_add(len);
+        let mut err = ArenaOpResult::Ok;
+        let lo0 = gva.max(GUARD_BYTES);
+        let hi0 = raw_end.min(self.usable_end());
+        if lo0 < hi0 {
+            err = self.evict_retained_overlapping(lo0, hi0);
+            if err == ArenaOpResult::OutOfMemory {
+                return err;
+            }
+            let r = self.mirrored.unmirror_range(self.base, lo0, hi0);
+            err = combine_arena_err(err, r);
+            if r == ArenaOpResult::OutOfMemory {
+                return ArenaOpResult::OutOfMemory;
+            }
         }
-        let mut err = self.evict_retained_overlapping(lo_bound, end);
-        if err == ArenaOpResult::OutOfMemory {
-            return err;
-        }
-        let mut map = self.mirrored.borrow_mut();
-        let first = map
-            .range(..=lo_bound)
-            .next_back()
-            .map_or(lo_bound, |(&s, _)| s);
-        let overlaps: Vec<(u64, u64, libc::c_int)> = map
-            .range(first..end)
-            .filter(|&(&s, &(e, _))| e > lo_bound && s < end)
-            .map(|(&s, &(e, hp))| (s, e, hp))
-            .collect();
-        for (s, e, hp) in overlaps {
-            let lo = lo_bound.max(s);
-            let hi = end.min(e);
-            if lo < hi {
-                let res = reset_prot_none_checked(self.base + lo, hi - lo);
-                if res != ArenaOpResult::Ok {
-                    err = combine_arena_err(err, res);
-                    if res == ArenaOpResult::OutOfMemory {
-                        break;
+        let hi_start = gva.max(self.size);
+        if hi_start < raw_end {
+            let segs = self.sparse_segs.borrow();
+            if !segs.is_empty() {
+                for seg in segs.values() {
+                    let seg_base = seg.guest_seg << ARENA_SEG_SHIFT;
+                    let seg_end = seg_base.saturating_add(ARENA_SEG_SIZE);
+                    let sub_lo = hi_start.max(seg_base);
+                    let sub_hi = raw_end.min(seg_end);
+                    if sub_lo < sub_hi {
+                        let r = seg.mirrored.unmirror_range(
+                            seg.host_base,
+                            sub_lo - seg_base,
+                            sub_hi - seg_base,
+                        );
+                        err = combine_arena_err(err, r);
+                        if r == ArenaOpResult::OutOfMemory {
+                            return ArenaOpResult::OutOfMemory;
+                        }
                     }
-                    continue;
                 }
-            }
-            map.remove(&s);
-            if s < lo {
-                map.insert(s, (lo, hp));
-            }
-            if hi < e {
-                map.insert(hi, (e, hp));
             }
         }
         err
     }
 
-    /// Resets the usable interior `[GUARD_BYTES, size - GUARD_BYTES)` back to a single `PROT_NONE`
-    /// mapping (merging with the untouched `64 KiB` guard bands to collapse host VMA count to 1)
-    /// and wipes all mirrored and retained mappings.
+    /// Resets the usable Window 0 interior `[GUARD_BYTES, size - GUARD_BYTES)` back to a single
+    /// `PROT_NONE` mapping (merging with the untouched `64 KiB` guard bands to collapse host VMA
+    /// count to 1) and wipes all Window 0 mirrored and retained mappings.
     ///
     /// Returns `true` on success; on `MAP_FAILED`, leaves `self.mirrored` and `self.retained`
     /// intact and returns `false` so `Drop` leaks the poisoned block rather than recycling it.
     fn unmirror_all(&self) -> bool {
-        if self.mirrored.borrow().is_empty() && self.retained.borrow().is_empty() {
+        if self.mirrored.is_empty() && self.retained.borrow().is_empty() {
             return true;
         }
         if !reset_prot_none_raw(self.base + GUARD_BYTES, self.size - 2 * GUARD_BYTES) {
@@ -1541,7 +2170,7 @@ impl ArenaLease {
             std::mem::take(&mut *ret)
         };
         drop(retained);
-        self.mirrored.borrow_mut().clear();
+        self.mirrored.clear();
         true
     }
 
@@ -1565,59 +2194,44 @@ impl ArenaLease {
         let Some(end) = gva.checked_add(len) else {
             return false;
         };
-        let map = self.mirrored.borrow();
+        if end <= self.usable_end() {
+            return self.mirrored.is_covered(gva, end, need_hp);
+        }
+        if gva < self.size {
+            return false;
+        }
+        let segs = self.sparse_segs.borrow();
+        if segs.is_empty() {
+            return false;
+        }
         let mut cur = gva;
-        let first = map.range(..=gva).next_back().map_or(gva, |(&s, _)| s);
-        for (&s, &(e, hp)) in map.range(first..end) {
-            if e <= cur {
-                continue;
-            }
-            if s > cur || (hp & need_hp) != need_hp {
+        while cur < end {
+            let seg_tag = cur >> ARENA_SEG_SHIFT;
+            let seg_base = seg_tag << ARENA_SEG_SHIFT;
+            let chunk_end = end.min(seg_base.saturating_add(ARENA_SEG_SIZE));
+            let idx = ArenaSegTable::hash_index(seg_tag);
+            let Some(seg) = segs.get(&idx).filter(|s| s.guest_seg == seg_tag) else {
+                return false;
+            };
+            if !seg
+                .mirrored
+                .is_covered(cur - seg_base, chunk_end - seg_base, need_hp)
+            {
                 return false;
             }
-            cur = e;
-            if cur >= end {
-                return true;
-            }
+            cur = chunk_end;
         }
-        cur >= end
-    }
-
-    fn note_mirrored(&self, mut lo: u64, mut hi: u64, hp: libc::c_int) {
-        let mut map = self.mirrored.borrow_mut();
-        let first = map.range(..lo).next_back().map_or(lo, |(&s, _)| s);
-        let overlaps: Vec<(u64, u64, libc::c_int)> = map
-            .range(first..=hi)
-            .filter(|&(&s, &(e, _))| e >= lo && s <= hi)
-            .map(|(&s, &(e, old_hp))| (s, e, old_hp))
-            .collect();
-        for (s, e, old_hp) in overlaps {
-            if e == lo && old_hp != hp {
-                continue;
-            }
-            if s == hi && old_hp != hp {
-                continue;
-            }
-            map.remove(&s);
-            if old_hp == hp {
-                lo = lo.min(s);
-                hi = hi.max(e);
-            } else {
-                if s < lo {
-                    map.insert(s, (lo, old_hp));
-                }
-                if hi < e {
-                    map.insert(hi, (e, old_hp));
-                }
-            }
-        }
-        map.insert(lo, (hi, hp));
+        true
     }
 }
 
 impl Drop for ArenaLease {
     fn drop(&mut self) {
         ACTIVE_LEASES.fetch_sub(1, Ordering::Relaxed);
+        // Release all Layer 2 sparse segments first so empty 4 GiB SegChunks return to POOL
+        // before (or alongside) Window 0.
+        self.sparse_segs.borrow_mut().clear();
+        self.seg_table = None;
         if self.unmirror_all() {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
             pool.release(self.sb_id, self.base, self.order);
@@ -1967,7 +2581,12 @@ pub(crate) fn reclaim_all_sleeping(owners: &Rc<crate::cell::RefCell<ArenaOwners>
     let evicted = evict_sleeping_victims(owners, victims);
     if evicted > 0 {
         crate::debug::log(format_args!(
-            "direct_arena: trim_memory evicted {evicted} sleeping owner(s)"
+            "direct_arena: trim_memory evicted {evicted} sleeping owner(s) \
+             (l2_attach={} l2_detach={} l2_unmirrorable={} dedicated_memfd={})",
+            LAYER2_SEG_ATTACHES.load(Ordering::Relaxed),
+            LAYER2_SEG_DETACHES.load(Ordering::Relaxed),
+            LAYER2_UNMIRRORABLE_DETACHES.load(Ordering::Relaxed),
+            LAYER2_DEDICATED_MEMFDS.load(Ordering::Relaxed),
         ));
     }
     evicted
@@ -2063,6 +2682,7 @@ pub(crate) fn alloc_memfd_region(len: usize) -> Result<(Arc<OwnedFd>, NonNull<u8
 }
 
 fn alloc_dedicated_memfd(len: usize) -> Result<MemfdAlloc, i32> {
+    LAYER2_DEDICATED_MEMFDS.fetch_add(1, Ordering::Relaxed);
     let (fd, base) = alloc_memfd_region(len)?;
     Ok(MemfdAlloc::Dedicated { fd, base })
 }
@@ -2075,19 +2695,20 @@ pub(crate) fn alloc_memfd_region_pooled(len: usize) -> Result<MemfdAlloc, i32> {
     if len == 0 || len > SLAB_MAX_ALLOC || !len.is_multiple_of(page) {
         return alloc_dedicated_memfd(len);
     }
+    let max_chunks = slab_max_chunks();
     {
         let mut pool = MEMFD_SLAB_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lease) = pool.alloc_existing(len) {
             return Ok(MemfdAlloc::Slab(lease));
         }
-        if pool.chunks.len() >= SLAB_MAX_CHUNKS {
+        if pool.chunks.len() >= max_chunks {
             drop(pool);
             return alloc_dedicated_memfd(len);
         }
     }
     let (fd, base) = alloc_memfd_region(SLAB_CHUNK_BYTES)?;
     let mut pool = MEMFD_SLAB_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.chunks.len() >= SLAB_MAX_CHUNKS {
+    if pool.chunks.len() >= max_chunks {
         let reused = pool.alloc_existing(len);
         drop(pool);
         // SAFETY: newly allocated chunk was never inserted into the pool or shared.
@@ -3755,6 +4376,73 @@ mod tests {
     }
 
     #[test]
+    fn shared_tmpfs_mirrors_on_demand_and_unmirrors_on_punch() {
+        use crate::mm::FileSource;
+        use crate::vfs::TmpfsMapping;
+        use std::rc::Rc;
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        let (vfs, mount, _dir) = crate::vfs::tests::tmpfs_at_root_dev_boundary("arena-tmpfs-sh");
+        let vfs = Rc::new(vfs);
+        let (dev, root) = (mount.dev, mount.root.ino().unwrap());
+        let (ino, file) = vfs
+            .store()
+            .create_file(root, b"shm-buf", 0o600, 0, 0)
+            .unwrap();
+        file.set_len(2 * PAGE_SIZE).unwrap();
+        let mapping = TmpfsMapping::new(vfs.clone(), dev, ino, file.as_raw_fd()).unwrap();
+
+        let owners = new_owners();
+        let (mm_rc, base) = new_arena_mm(&owners);
+        {
+            let mut mm = mm_rc.borrow_mut();
+            let addr = mm
+                .map(
+                    0,
+                    2 * PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                    flags::MAP_SHARED,
+                    Some((file.as_raw_fd(), 0, true)),
+                    Some(FileSource::Tmpfs(mapping)),
+                )
+                .unwrap();
+            // Untouched shared tmpfs pages are not eagerly mirrored (quota is charged on fault).
+            assert!(!mm.arena_is_mirrored_for_test(addr, PAGE_SIZE));
+
+            // Read fault mirrors strictly RO so subsequent writes still charge tmpfs quota.
+            assert!(mm.try_fault_in(addr, prot::READ).unwrap());
+            assert_eq!(
+                mm.ensure_arena_mirrored(addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(mm.arena_is_mirrored_with_prot_for_test(addr, PAGE_SIZE, prot::READ));
+            assert!(!mm.arena_is_mirrored_with_prot_for_test(addr, PAGE_SIZE, prot::WRITE));
+
+            // Write fault charges quota and upgrades the Window 0 mirror to RW (zero-copy!).
+            assert!(mm.try_fault_in(addr, prot::WRITE).unwrap());
+            assert_eq!(
+                mm.ensure_arena_mirrored(addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(mm.arena_is_mirrored_with_prot_for_test(addr, PAGE_SIZE, prot::WRITE));
+            assert!(!mm.arena_is_mirrored_for_test(addr + PAGE_SIZE, PAGE_SIZE));
+            unsafe { ((base + addr) as *mut u64).write_volatile(0x1234_5678_9abc_def0) };
+            let mut buf = [0u8; 8];
+            mm.read(UserSlice::new(addr, 8), &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0x1234_5678_9abc_def0);
+
+            // Hole punch revokes both soft-MMU PTEs and the Direct Arena mirror.
+            assert!(mm.punch_tmpfs(ino, 0, PAGE_SIZE));
+            assert!(!mm.arena_is_mirrored_for_test(addr, PAGE_SIZE));
+            assert!(mm.mmu().translate(addr, prot::READ).is_none());
+        }
+        owners.borrow_mut().remove(mm_rc.borrow().id);
+    }
+
+    #[test]
     fn demote_and_fork_keep_compact_mmap_top_and_grow_bottom_up_above_4g() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !host_page_eligible() {
@@ -3838,13 +4526,15 @@ mod tests {
         let a = GUARD_BYTES;
         let b = GUARD_BYTES + PAGE_SIZE;
         let c = GUARD_BYTES + 2 * PAGE_SIZE;
-        lease.note_mirrored(a, b, libc::PROT_READ);
-        lease.note_mirrored(b, c, libc::PROT_READ | libc::PROT_WRITE);
-        assert_eq!(lease.mirrored.borrow().len(), 2);
+        lease.mirrored.note(a, b, libc::PROT_READ);
+        lease
+            .mirrored
+            .note(b, c, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(lease.mirrored.len(), 2);
 
         // Downgrading [b, c) to PROT_READ must coalesce with left-adjacent [a, b).
-        lease.note_mirrored(b, c, libc::PROT_READ);
-        let map = lease.mirrored.borrow();
+        lease.mirrored.note(b, c, libc::PROT_READ);
+        let map = lease.mirrored.intervals.borrow();
         assert_eq!(map.len(), 1, "left-adjacent same-prot intervals must merge");
         assert_eq!(map.get(&a), Some(&(c, libc::PROT_READ)));
     }
@@ -7318,5 +8008,470 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fixed, CANONICAL_LIB_START_DIRECT);
+    }
+
+    #[test]
+    fn seg_pool_split_poison_and_chunk_reclaim_unit() {
+        let mut sp = SegPool::new_for_test();
+        let chunk_base = 0x100_0000_0000u64;
+        let mut slots = Vec::new();
+        let first = sp.insert_and_alloc(1, chunk_base);
+        slots.push(first);
+        for _ in 1..SLOTS_PER_SEG_CHUNK {
+            slots.push(sp.alloc_existing().expect("slot from first chunk"));
+        }
+        assert!(sp.alloc_existing().is_none(), "chunk full after 31 slots");
+        // Verify exact geometry: pairwise disjoint ±64 KiB guards inside [chunk_base, chunk_base + 4 GiB).
+        for (i, &(_, slot_idx, host_base)) in slots.iter().enumerate() {
+            assert_eq!(slot_idx as usize, i);
+            assert_eq!(
+                host_base,
+                chunk_base + GUARD_BYTES + (i as u64) * SEG_STRIDE
+            );
+            assert!(host_base - GUARD_BYTES >= chunk_base);
+            assert!(host_base + ARENA_SEG_SIZE + GUARD_BYTES <= chunk_base + MIN_ARENA_SIZE);
+            if i > 0 {
+                let prev_end = slots[i - 1].2 + ARENA_SEG_SIZE + GUARD_BYTES;
+                assert!(
+                    prev_end <= host_base - GUARD_BYTES,
+                    "adjacent segment guards must not overlap"
+                );
+            }
+        }
+        // Releasing 30 of 31 slots keeps the chunk in SegPool; releasing the last returns it to POOL.
+        for &(cid, sidx, _) in &slots[..SLOTS_PER_SEG_CHUNK - 1] {
+            assert!(sp.release_slot(cid, sidx, false).is_none());
+        }
+        let &(cid, sidx, _) = slots.last().unwrap();
+        assert_eq!(sp.release_slot(cid, sidx, false), Some((1, chunk_base)));
+        assert!(sp.chunks.is_empty());
+
+        // Poisoning 1 slot permanently pins the chunk even when all other 30 slots are released.
+        let mut slots2 = Vec::new();
+        slots2.push(sp.insert_and_alloc(2, chunk_base));
+        for _ in 1..SLOTS_PER_SEG_CHUNK {
+            slots2.push(sp.alloc_existing().unwrap());
+        }
+        assert!(sp.release_slot(slots2[0].0, slots2[0].1, true).is_none());
+        for &(c2, s2, _) in &slots2[1..] {
+            assert!(sp.release_slot(c2, s2, false).is_none());
+        }
+        assert_eq!(sp.chunks.len(), 1);
+    }
+
+    #[test]
+    fn sparse_segments_eager_demand_collision_enomem_cow_and_trim() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        let owners = new_owners();
+        let (mm_rc, _space) = new_arena_mm_sized(&owners, MIN_ARENA_SIZE);
+        let mut mm = mm_rc.borrow_mut();
+
+        // 1. Reserve 1 TiB PROT_NONE sandbox: enters arena_sparse_high_va with 0 sparse segments.
+        const BASE_SANDBOX: u64 = 0x50_0000_0000; // 320 GiB
+        const SANDBOX_LEN: u64 = 1u64 << 40;
+        let mapped = mm
+            .mmap(
+                BASE_SANDBOX,
+                SANDBOX_LEN,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_NORESERVE | flags::MAP_FIXED,
+                None,
+            )
+            .expect("1 TiB PROT_NONE sandbox");
+        assert_eq!(mapped, BASE_SANDBOX);
+        assert!(mm.is_arena_sparse_high_va_for_test());
+        assert_eq!(mm.arena_sparse_seg_count_for_test(), 0);
+        assert!(mm.direct_arena_seg_table_ptr().is_null());
+
+        // 2. Eager activation: mprotect(RW) on <= 1 MiB (256 KiB) slice immediately activates
+        //    sparse segment and mirrors it RO (untouched anon), upgrading to RW on write fault.
+        let eager_addr = BASE_SANDBOX;
+        let eager_len = 256 << 10;
+        let gen_before = mm.arena_generation_for_test();
+        mm.mprotect(eager_addr, eager_len, prot::READ | prot::WRITE)
+            .expect("mprotect eager high-VA slice");
+        assert_eq!(mm.arena_sparse_seg_count_for_test(), 1);
+        assert!(!mm.direct_arena_seg_table_ptr().is_null());
+        assert!(
+            mm.arena_generation_for_test() > gen_before,
+            "first sparse segment must bump arena_generation"
+        );
+        assert!(
+            mm.arena_is_mirrored_with_prot_for_test(eager_addr, eager_len, prot::READ),
+            "eager <= 1 MiB high-VA slice must be mirrored RO"
+        );
+        // Write fault upgrades the sparse segment mirror to RW.
+        assert!(mm.try_fault_in(eager_addr, prot::WRITE).unwrap());
+        assert_eq!(
+            mm.ensure_arena_mirrored(eager_addr, prot::WRITE),
+            ArenaMirrorOutcome::Mirrored
+        );
+        assert!(mm.arena_is_mirrored_with_prot_for_test(eager_addr, PAGE_SIZE, prot::WRITE));
+        // Write through guest memory and verify direct host segment reflects the write (memfd).
+        mm.write(
+            UserSlice::new(eager_addr, 8),
+            &0x1122_3344_5566_7788u64.to_le_bytes(),
+        )
+        .unwrap();
+        let seg0 = eager_addr >> ARENA_SEG_SHIFT;
+        let idx0 = ArenaSegTable::hash_index(seg0);
+        let seg_tbl = unsafe { &*mm.direct_arena_seg_table_ptr() };
+        assert_eq!(seg_tbl.slots[idx0].tag, seg0);
+        let host_val = unsafe {
+            (eager_addr.wrapping_add(seg_tbl.slots[idx0].delta) as *const u64).read_volatile()
+        };
+        assert_eq!(host_val, 0x1122_3344_5566_7788);
+
+        // 3. Demand activation: mprotect(RW) on > 1 MiB (2 MiB) slice in a second 128 MiB segment
+        //    does NOT allocate a sparse segment until first real page fault!
+        let demand_addr = BASE_SANDBOX + ARENA_SEG_SIZE;
+        let demand_len = 2 << 20;
+        mm.mprotect(demand_addr, demand_len, prot::READ | prot::WRITE)
+            .expect("mprotect 2 MiB demand slice");
+        assert_eq!(
+            mm.arena_sparse_seg_count_for_test(),
+            1,
+            "> 1 MiB slice must stay demand-allocated until first fault"
+        );
+        assert!(mm.try_fault_in(demand_addr, prot::WRITE).unwrap());
+        assert_eq!(
+            mm.ensure_arena_mirrored(demand_addr, prot::WRITE),
+            ArenaMirrorOutcome::Mirrored
+        );
+        assert_eq!(mm.arena_sparse_seg_count_for_test(), 2);
+        assert!(mm.arena_is_mirrored_with_prot_for_test(demand_addr, PAGE_SIZE, prot::WRITE));
+
+        // 4. mprotect(PROT_READ) and CoW fork + child promotion.
+        mm.mprotect(demand_addr, PAGE_SIZE, prot::READ).unwrap();
+        assert!(!mm.arena_is_mirrored_with_prot_for_test(demand_addr, PAGE_SIZE, prot::WRITE));
+        assert!(mm.arena_is_mirrored_with_prot_for_test(demand_addr, PAGE_SIZE, prot::READ));
+
+        let child_rc = mm.fork().expect("fork sparse-high-VA mm");
+        drop(mm);
+        let groups: crate::mm::CodeGroups = crate::cell::RefCell::new(Vec::new());
+        {
+            let mut c = child_rc.borrow_mut();
+            let cs = c
+                .code_space_with_arenas(&groups, None, Some(&owners))
+                .expect("child initial Tier 1 space");
+            assert!(!cs.space.uses_arena());
+            let now = monotonic_ms();
+            c.set_arena_activity_for_test(FORK_PROMOTE_EXITS, now, 1);
+            assert!(c.try_promote_direct_arena(&owners, None, now));
+            // Promoted child inherits RO borrowed memfd mirror in sparse segment at eager_addr!
+            assert!(c.translate(eager_addr, prot::READ).is_some());
+            assert_eq!(
+                c.ensure_arena_mirrored(eager_addr, prot::READ),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert!(c.arena_is_mirrored_with_prot_for_test(eager_addr, PAGE_SIZE, prot::READ));
+            assert!(!c.arena_is_mirrored_with_prot_for_test(eager_addr, PAGE_SIZE, prot::WRITE));
+            let mut buf = [0u8; 8];
+            c.read(UserSlice::new(eager_addr, 8), &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0x1122_3344_5566_7788);
+            // CoW write break in child isolates parent.
+            assert!(c.cow_break(eager_addr));
+            assert_eq!(
+                c.ensure_arena_mirrored(eager_addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            c.write(
+                UserSlice::new(eager_addr, 8),
+                &0xdead_beef_cafe_babeu64.to_le_bytes(),
+            )
+            .unwrap();
+        }
+        drop(child_rc);
+        let mut mm = mm_rc.borrow_mut();
+        let mut pbuf = [0u8; 8];
+        mm.read(UserSlice::new(eager_addr, 8), &mut pbuf).unwrap();
+        assert_eq!(u64::from_le_bytes(pbuf), 0x1122_3344_5566_7788);
+
+        // 5. Hash collision handling: find a segment colliding with `seg0`'s slot `idx0`.
+        let mut collide_seg = seg0 + 1;
+        while ArenaSegTable::hash_index(collide_seg) != idx0 {
+            collide_seg += 1;
+        }
+        let collide_addr = collide_seg << ARENA_SEG_SHIFT;
+        mm.mprotect(collide_addr, 2 << 20, prot::READ | prot::WRITE)
+            .unwrap();
+        assert!(mm.try_fault_in(collide_addr, prot::WRITE).unwrap());
+        // While `seg0` has a live VMA, `collide_seg` stays on Layer 1 Soft-TLB (no thrash!).
+        assert_eq!(
+            mm.ensure_arena_mirrored(collide_addr, prot::WRITE),
+            ArenaMirrorOutcome::Mirrored
+        );
+        assert!(mm.arena_has_sparse_seg_for_test(seg0));
+        assert!(!mm.arena_has_sparse_seg_for_test(collide_seg));
+
+        // Once `seg0` is unmapped (dead), faulting `collide_seg` reclaims the slot!
+        mm.munmap(eager_addr, eager_len).unwrap();
+        assert_eq!(
+            mm.ensure_arena_mirrored(collide_addr, prot::WRITE),
+            ArenaMirrorOutcome::Mirrored
+        );
+        assert!(!mm.arena_has_sparse_seg_for_test(seg0));
+        assert!(mm.arena_has_sparse_seg_for_test(collide_seg));
+
+        // 6. Persistent ENOMEM on a sparse segment mirror detaches only that sparse segment and
+        //    keeps Window 0 alive on Tier 2!
+        let oom_addr = BASE_SANDBOX + 2 * ARENA_SEG_SIZE;
+        mm.mprotect(oom_addr, 2 << 20, prot::READ | prot::WRITE)
+            .unwrap();
+        assert!(mm.try_fault_in(oom_addr, prot::WRITE).unwrap());
+        let out = {
+            let _inj = EnomemInjectGuard::new(16);
+            mm.ensure_arena_mirrored(oom_addr, prot::WRITE)
+        };
+        assert_eq!(out, ArenaMirrorOutcome::Mirrored);
+        assert_ne!(
+            mm.direct_arena_base(),
+            0,
+            "sparse segment mirror ENOMEM must NOT demote Window 0"
+        );
+        assert!(
+            !mm.arena_has_sparse_seg_for_test(oom_addr >> ARENA_SEG_SHIFT),
+            "sparse segment must be detached on persistent ENOMEM"
+        );
+
+        // 7. Releasing/evicting the arena returns all sparse slots and empty SegChunks to POOL.
+        mm.evict_direct_arena();
+        assert_eq!(mm.direct_arena_base(), 0);
+        let (chunks, in_use) = seg_pool_stats_for_test();
+        assert_eq!(
+            (chunks, in_use),
+            (0, 0),
+            "empty SegChunks must return to POOL"
+        );
+    }
+
+    #[test]
+    fn multithreaded_layer2_sparse_segments_machine_end_to_end() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        const SVC: u32 = 0xd400_0001;
+        let movz =
+            |rd: u32, imm16: u32, hw: u32| -> u32 { 0xd280_0000 | (hw << 21) | (imm16 << 5) | rd };
+        let movk =
+            |rd: u32, imm16: u32, hw: u32| -> u32 { 0xf280_0000 | (hw << 21) | (imm16 << 5) | rd };
+        let movn =
+            |rd: u32, imm16: u32, hw: u32| -> u32 { 0x9280_0000 | (hw << 21) | (imm16 << 5) | rd };
+        let add_imm =
+            |rd: u32, rn: u32, imm12: u32| -> u32 { 0x9100_0000 | (imm12 << 10) | (rn << 5) | rd };
+        let sub_imm =
+            |rd: u32, rn: u32, imm12: u32| -> u32 { 0xd100_0000 | (imm12 << 10) | (rn << 5) | rd };
+        let add_reg =
+            |rd: u32, rn: u32, rm: u32| -> u32 { 0x8b00_0000 | (rm << 16) | (rn << 5) | rd };
+        let ldr = |rt: u32, rn: u32, off_u64: u32| -> u32 {
+            0xf940_0000 | (off_u64 << 10) | (rn << 5) | rt
+        };
+        let str_ = |rt: u32, rn: u32, off_u64: u32| -> u32 {
+            0xf900_0000 | (off_u64 << 10) | (rn << 5) | rt
+        };
+        let ldr_post8 = |rt: u32, rn: u32| -> u32 { 0xf840_8400 | (rn << 5) | rt };
+        let str_post8 = |rt: u32, rn: u32| -> u32 { 0xf800_8400 | (rn << 5) | rt };
+        let cmp_reg = |rn: u32, rm: u32| -> u32 { 0xeb00_001f | (rm << 16) | (rn << 5) };
+        let b_eq = |words: i32| -> u32 { 0x5400_0000 | (((words as u32) & 0x7ffff) << 5) };
+        let b_ne = |words: i32| -> u32 { 0x5400_0001 | (((words as u32) & 0x7ffff) << 5) };
+        let cbz =
+            |rt: u32, words: i32| -> u32 { 0xb400_0000 | (((words as u32) & 0x7ffff) << 5) | rt };
+        let cbnz =
+            |rt: u32, words: i32| -> u32 { 0xb500_0000 | (((words as u32) & 0x7ffff) << 5) | rt };
+
+        // Guest program:
+        //   x19 = 0x2000_0000 (Window 0 shared flags + worker stack at +0x1ff0)
+        //     [x19 + 0]:  go flag (main -> worker)
+        //     [x19 + 8]:  done flag (worker -> main)
+        //     [x19 + 16]: constant 100
+        //   x20 = 0x100_0000_0000 (1 TiB, seg_a)
+        //   x21 = 0x104_0000_0000 (1 TiB + 16 GiB, seg_b, XOR-disjoint from seg_a)
+        //   x22 = 0x100_0800_0000 (1 TiB + 128 MiB, seg_c, adjacent to seg_a)
+        //
+        // 1. Main mmaps low Window 0 page and 1 TiB PROT_NONE sandbox (0 sparse segments yet).
+        // 2. Main clones a CLONE_VM|CLONE_THREAD|CLONE_SIGHAND worker BEFORE sparse segments exist.
+        // 3. Worker spins on sched_yield() until [x19 + 0] != 0 (so on wakeup it reloads
+        //    arena_generation and binds the live ArenaSegTable!).
+        // 4. Main mprotects 2 pages at seg_a, 2 pages at seg_b, and 2 pages straddling seg_a/seg_c
+        //    boundary (seg_c - 4096, 8192), fills seg_a[0..640] = 1..=640, sets [x19 + 0] = 1.
+        // 5. Worker runs a pointer-bounded fast loop copying seg_a[i] + [x19 + 16] -> seg_b[i]
+        //    across 640 u64s, writes 0x55aa at seg_c - 8 and 0xaa55 at seg_c, sets [x19 + 8] = 1,
+        //    and exits (SYS_exit = 93).
+        // 6. Main waits via sched_yield() until [x19 + 8] != 0, verifies seg_b[0..640] and both
+        //    boundary values, and exits 0 (SYS_exit_group = 94).
+        let mut w: Vec<u32> = vec![
+            movz(19, 0x2000, 1), // x19 = 0x2000_0000
+            movz(20, 0x0100, 2), // x20 = 0x100_0000_0000 (1 TiB)
+            movz(21, 0x0104, 2), // x21 = 0x104_0000_0000 (1 TiB + 16 GiB)
+            movz(22, 0x0100, 2),
+            movk(22, 0x0800, 1), // x22 = 0x100_0800_0000 (1 TiB + 128 MiB)
+            // mmap(0x2000_0000, 0x2000, RW, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0)
+            add_imm(0, 19, 0),
+            movz(1, 0x2000, 0),
+            movz(2, 3, 0),
+            movz(3, 0x32, 0),
+            movn(4, 0, 0),
+            movz(5, 0, 0),
+            movz(8, 222, 0),
+            SVC,
+            // Store constant 100 at [x19 + 16].
+            movz(9, 100, 0),
+            str_(9, 19, 2),
+            // mmap(1 TiB, 1 TiB, PROT_NONE, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0)
+            add_imm(0, 20, 0),
+            add_imm(1, 20, 0),
+            movz(2, 0, 0),
+            movz(3, 0x4032, 0),
+            movn(4, 0, 0),
+            movz(5, 0, 0),
+            movz(8, 222, 0),
+            SVC,
+            // clone(CLONE_VM|CLONE_SIGHAND|CLONE_THREAD = 0x10900, child_stack = x19 + 0x1ff0, 0, 0, 0)
+            movz(0, 0x0900, 0),
+            movk(0, 0x0001, 1),
+            add_imm(1, 19, 0xfff),
+            add_imm(1, 1, 0xff1), // x19 + 0x1ff0
+            movz(2, 0, 0),
+            movz(3, 0, 0),
+            movz(4, 0, 0),
+            movz(8, 220, 0),
+            SVC,
+        ];
+        let branch_to_worker = w.len();
+        w.push(0); // patched: cbz x0, worker
+
+        // --- Main thread ---
+        // mprotect(seg_a, 0x2000, RW)
+        w.push(add_imm(0, 20, 0));
+        w.push(movz(1, 0x2000, 0));
+        w.push(movz(2, 3, 0));
+        w.push(movz(8, 226, 0));
+        w.push(SVC);
+        // mprotect(seg_b, 0x2000, RW)
+        w.push(add_imm(0, 21, 0));
+        w.push(movz(1, 0x2000, 0));
+        w.push(movz(2, 3, 0));
+        w.push(movz(8, 226, 0));
+        w.push(SVC);
+        // mprotect(seg_c - 0x1000, 0x2000, RW) (straddles 128 MiB boundary!)
+        w.push(movz(9, 0x1000, 0));
+        w.push(0xcb09_02c0); // sub x0, x22, x9
+        w.push(movz(1, 0x2000, 0));
+        w.push(movz(2, 3, 0));
+        w.push(movz(8, 226, 0));
+        w.push(SVC);
+        // Fill seg_a[0..640] = 1..=640
+        w.push(add_imm(9, 20, 0));
+        w.push(movz(10, 1, 0));
+        w.push(movz(11, 640, 0));
+        let fill_loop = w.len();
+        w.push(str_post8(10, 9));
+        w.push(add_imm(10, 10, 1));
+        w.push(sub_imm(11, 11, 1));
+        w.push(cbnz(11, -((w.len() - fill_loop) as i32)));
+        // Signal worker: [x19 + 0] = 1
+        w.push(movz(9, 1, 0));
+        w.push(str_(9, 19, 0));
+        // Spin on sched_yield (124) until [x19 + 8] != 0
+        let wait_done = w.len();
+        w.push(ldr(9, 19, 1));
+        w.push(cbnz(9, 4));
+        w.push(movz(8, 124, 0));
+        w.push(SVC);
+        w.push(0x1400_0000 | (((-((w.len() - wait_done) as i32)) as u32) & 0x03ff_ffff));
+        // Verify seg_b[0..640] == 101..=740
+        w.push(add_imm(9, 21, 0));
+        w.push(movz(10, 101, 0));
+        w.push(movz(11, 640, 0));
+        let verify_loop = w.len();
+        w.push(ldr_post8(12, 9));
+        w.push(cmp_reg(12, 10));
+        w.push(b_eq(4));
+        w.push(movz(0, 1, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        w.push(add_imm(10, 10, 1));
+        w.push(sub_imm(11, 11, 1));
+        w.push(cbnz(11, -((w.len() - verify_loop) as i32)));
+        // Verify boundary straddle values at seg_c - 8 and seg_c
+        w.push(sub_imm(9, 22, 8));
+        w.push(ldr(10, 9, 0));
+        w.push(movz(11, 0x55aa, 0));
+        w.push(cmp_reg(10, 11));
+        w.push(b_eq(4));
+        w.push(movz(0, 2, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        w.push(ldr(10, 22, 0));
+        w.push(movz(11, 0xaa55, 0));
+        w.push(cmp_reg(10, 11));
+        w.push(b_eq(4));
+        w.push(movz(0, 3, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+        // Success!
+        w.push(movz(0, 0, 0));
+        w.push(movz(8, 94, 0));
+        w.push(SVC);
+
+        // --- Worker thread ---
+        let worker_idx = w.len();
+        w[branch_to_worker] = cbz(0, (worker_idx - branch_to_worker) as i32);
+        let wait_go = w.len();
+        w.push(ldr(9, 19, 0));
+        w.push(cbnz(9, 4));
+        w.push(movz(8, 124, 0)); // sched_yield -> reloads arena_generation!
+        w.push(SVC);
+        w.push(0x1400_0000 | (((-((w.len() - wait_go) as i32)) as u32) & 0x03ff_ffff));
+        // Pointer-bounded fast loop: seg_b[i] = seg_a[i] + [x19 + 16] for i in 0..640
+        w.push(add_imm(9, 20, 0)); // src = seg_a
+        w.push(add_imm(10, 21, 0)); // dst = seg_b
+        w.push(movz(11, 640 * 8, 0));
+        w.push(add_reg(11, 21, 11)); // end = seg_b + 640*8
+        let worker_fl = w.len();
+        w.push(ldr_post8(12, 9));
+        w.push(ldr(13, 19, 2)); // Window 0 constant 100
+        w.push(add_reg(12, 12, 13));
+        w.push(str_post8(12, 10));
+        w.push(cmp_reg(10, 11));
+        w.push(b_ne(-((w.len() - worker_fl) as i32)));
+        // Boundary writes at seg_c - 8 and seg_c
+        w.push(sub_imm(9, 22, 8));
+        w.push(movz(10, 0x55aa, 0));
+        w.push(str_(10, 9, 0));
+        w.push(movz(10, 0xaa55, 0));
+        w.push(str_(10, 22, 0));
+        // Signal done: [x19 + 8] = 1, then SYS_exit(0)
+        w.push(movz(9, 1, 0));
+        w.push(str_(9, 19, 1));
+        w.push(movz(0, 0, 0));
+        w.push(movz(8, 93, 0));
+        w.push(SVC);
+
+        let bytes: Vec<u8> = w.into_iter().flat_map(u32::to_le_bytes).collect();
+        let elf = crate::loader::tests::tiny_elf(2, &bytes);
+        let dir = std::env::temp_dir().join(format!("appine-da-layer2-mt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(crate::Store::create(&dir).unwrap());
+        crate::write_file(&dir, "/prog", &elf, 0o755, true, 0, 0).unwrap();
+
+        let machine = crate::Machine::start(&crate::MachineOptions {
+            tier: crate::Tier::DirectArena,
+            rootfs: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let pid = machine
+            .spawn(b"/prog", &[b"/prog".to_vec()], &[], crate::Stdio::Host)
+            .unwrap();
+        let st = machine.wait(pid);
+        drop(machine);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(st, crate::ExitStatus::Exited(0), "guest failed: {st:?}");
     }
 }

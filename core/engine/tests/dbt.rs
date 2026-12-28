@@ -13644,6 +13644,21 @@ impl DirectArenaReservation {
         }
     }
 
+    fn mirror_fd(&self, off: u64, len: usize, fd: i32, fd_off: i64, prot: i32) {
+        let addr = (self.base + off) as *mut libc::c_void;
+        let ptr = unsafe {
+            libc::mmap(
+                addr,
+                len,
+                prot,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                fd_off,
+            )
+        };
+        assert_eq!(ptr, addr, "mirror_fd failed at off {off:#x}");
+    }
+
     fn reset_prot_none(&self, gva: u64, len: usize) {
         let addr = (self.base + gva) as *mut libc::c_void;
         let ptr = unsafe {
@@ -15387,11 +15402,11 @@ fn direct_arena_base_cache_literal_and_sp() {
                 "{regs:?} struct load #{i}"
             );
         }
-        // Uncached Hybrid Direct Arena would emit 2(kick) + 8*(4 + 13 STUB_ARENA_TLB) = ~138 words;
-        // Base-register caching emits 2(kick) + 4 + 7*1 + 4(svc) + ~15(1 STUB_ARENA_TLB) = ~35 words.
+        // Uncached Hybrid Direct Arena would emit 2(kick) + 8*(4 + 23 STUB_ARENA_TLB) = ~218 words;
+        // Base-register caching emits 2(kick) + 4 + 7*1 + 4(svc) + ~25(1 STUB_ARENA_TLB) = ~45 words.
         assert!(
-            w_struct <= 38,
-            "{regs:?} 8-load struct chain expected <= 38 host words (uncached ~138), got {w_struct}"
+            w_struct <= 48,
+            "{regs:?} 8-load struct chain expected <= 48 host words (uncached ~218), got {w_struct}"
         );
 
         // Demand fault on 3rd cached load off same base x0 (page 1 PROT_NONE -> recover -> map -> resume).
@@ -15580,8 +15595,8 @@ fn direct_arena_base_cache_literal_and_sp() {
         let w_stolen = code_words(&space) - w_before;
         assert_eq!(g.cpu.state().x[stolen_acc as usize], 105);
         assert!(
-            w_stolen <= 46,
-            "{regs:?} stolen-base 4-load+acc block expected <= 46 host words, got {w_stolen}"
+            w_stolen <= 56,
+            "{regs:?} stolen-base 4-load+acc block expected <= 56 host words, got {w_stolen}"
         );
 
         // 4. Upper guard-band boundary: base at 32 GiB - 4 KiB, 1st load at +0 succeeds (caching
@@ -18214,6 +18229,924 @@ fn direct_arena_hybrid_soft_tlb_high_va_and_precision() {
         );
         assert_eq!(g.cpu.state().x[11], 99);
         assert_eq!(read_u64(rw_mem.page_ptr(0), 0x300), 100);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn direct_arena_layer2_sparse_segments_guard_and_memops() {
+    use appine_engine::{
+        ARENA_SEG_SHIFT, ARENA_SEG_SIZE, ArenaSeg, ArenaSegRev, ArenaSegTable, DbtMemop,
+        MEMOP_MEMCHR, MEMOP_MEMCMP, MEMOP_MEMMOVE, MEMOP_MEMSET, MEMOP_STRCMP, MEMOP_STRLEN,
+        MEMOP_STRNCMP,
+    };
+
+    let _g = lock_pool();
+    if !Dbt::is_supported() || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as i64 {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const WIN_4G: u64 = 4 << 30;
+    const GUARD: usize = 64 << 10;
+
+    // Helper reserving a 128 MiB host segment flanked by exclusive ±64 KiB PROT_NONE guards.
+    struct TestSparseSeg {
+        raw: *mut libc::c_void,
+        total: usize,
+        host_base: u64,
+    }
+    impl TestSparseSeg {
+        fn new() -> Self {
+            let total = ARENA_SEG_SIZE as usize + 2 * GUARD;
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(raw, libc::MAP_FAILED);
+            Self {
+                raw,
+                total,
+                host_base: raw as u64 + GUARD as u64,
+            }
+        }
+        fn mirror_fd(&self, rel: u64, len: usize, fd: i32, off: i64, prot: libc::c_int) {
+            let ptr = unsafe {
+                libc::mmap(
+                    (self.host_base + rel) as *mut libc::c_void,
+                    len,
+                    prot,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd,
+                    off,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+        }
+        fn reset_prot_none(&self, rel: u64, len: usize) {
+            let ptr = unsafe {
+                libc::mmap(
+                    (self.host_base + rel) as *mut libc::c_void,
+                    len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+        }
+    }
+    impl Drop for TestSparseSeg {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.raw, self.total) };
+        }
+    }
+
+    fn build_seg_table(entries: &[(u64, u64)]) -> Box<ArenaSegTable> {
+        let mut table = Box::new(ArenaSegTable::new());
+        let mut rev = Vec::with_capacity(entries.len());
+        for &(guest_base, host_base) in entries {
+            assert_eq!(guest_base & (ARENA_SEG_SIZE - 1), 0);
+            let tag = guest_base >> ARENA_SEG_SHIFT;
+            assert!(tag >= 32);
+            let delta = host_base.wrapping_sub(guest_base);
+            let idx = ArenaSegTable::hash_index(tag);
+            assert_eq!(table.slots[idx].tag, 0, "unexpected hash collision");
+            table.slots[idx] = ArenaSeg { tag, delta };
+            rev.push(ArenaSegRev { host_base, delta });
+        }
+        rev.sort_by_key(|r| r.host_base);
+        table.active = rev.len() as u32;
+        for (dst, src) in table.rev.iter_mut().zip(rev) {
+            *dst = src;
+        }
+        table
+    }
+
+    let win = DirectArenaReservation::reserve_sized(WIN_4G as usize);
+    let seg_a = TestSparseSeg::new();
+    let seg_b = TestSparseSeg::new();
+    let seg_c = TestSparseSeg::new();
+
+    // 16 GiB-aligned PartitionAlloc / V8 addresses that would all collide at slot 0 without XOR.
+    const SEG_A_GVA: u64 = 0x08_0000_0000;
+    const SEG_B_GVA: u64 = 0x0c_0000_0000;
+    const SEG_C_GVA: u64 = 0x50_0000_0000;
+    const UNMIRRORED_GVA: u64 = 0x60_0000_0000;
+    assert_ne!(
+        ArenaSegTable::hash_index(SEG_A_GVA >> ARENA_SEG_SHIFT),
+        ArenaSegTable::hash_index(SEG_B_GVA >> ARENA_SEG_SHIFT)
+    );
+    assert_ne!(
+        ArenaSegTable::hash_index(SEG_A_GVA >> ARENA_SEG_SHIFT),
+        ArenaSegTable::hash_index(SEG_C_GVA >> ARENA_SEG_SHIFT)
+    );
+
+    let seg_table = build_seg_table(&[
+        (SEG_A_GVA, seg_a.host_base),
+        (SEG_B_GVA, seg_b.host_base),
+        (SEG_C_GVA, seg_c.host_base),
+    ]);
+
+    let backing_a = SharedMemfd::new(c"da-seg-a", 4);
+    let backing_b = SharedMemfd::new(c"da-seg-b", 2);
+    let backing_c = SharedMemfd::new(c"da-seg-c", 2);
+    let backing_adj = SharedMemfd::new(c"da-seg-adj", 2);
+    let backing_unmir = SharedMemfd::new(c"da-seg-unmir", 1);
+
+    // Mirror offset 0 and last page of seg_a (proving hole-free [0, 128 MiB) interior),
+    // plus seg_b and seg_c.
+    let rw = libc::PROT_READ | libc::PROT_WRITE;
+    seg_a.mirror_fd(0, PAGE_SIZE as usize, backing_a.fd, 0, rw);
+    seg_a.mirror_fd(
+        ARENA_SEG_SIZE - PAGE_SIZE,
+        PAGE_SIZE as usize,
+        backing_a.fd,
+        (2 * PAGE_SIZE) as i64,
+        rw,
+    );
+    seg_b.mirror_fd(0, 2 * PAGE_SIZE as usize, backing_b.fd, 0, rw);
+    seg_c.mirror_fd(0, 2 * PAGE_SIZE as usize, backing_c.fd, 0, rw);
+
+    let write_u64 = |ptr: *mut u8, off: usize, val: u64| unsafe {
+        ptr.add(off).cast::<u64>().write_volatile(val);
+    };
+    let read_u64 = |ptr: *mut u8, off: usize| unsafe { ptr.add(off).cast::<u64>().read_volatile() };
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let mut g = Guest::new();
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+
+        // Validation: reject soft-MMU and unaligned pointers; accept null and aligned table.
+        let soft_space = DbtSpace::new(0, DbtRegs::Default).unwrap();
+        let mut soft_dbt = Dbt::attach(&soft_space, 0).unwrap();
+        assert!(!unsafe { soft_dbt.set_arena_segs(&*seg_table) });
+        assert!(!unsafe { dbt.set_arena_segs((&*seg_table as *const ArenaSegTable).byte_add(8)) });
+        assert!(unsafe { dbt.set_arena(win.base, WIN_4G) });
+        assert!(unsafe { dbt.set_arena_segs(&*seg_table) });
+
+        // Map pages in soft-MMU (including pages adjacent to seg_a's ±64 KiB guard bands).
+        unsafe {
+            g.mmu
+                .map(
+                    SEG_A_GVA,
+                    backing_a.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    SEG_A_GVA + ARENA_SEG_SIZE - PAGE_SIZE,
+                    backing_a.page_non_null(2),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            // Adjacent pages just outside seg_a (in unmirrored seg_a - 1 and seg_a + 1).
+            g.mmu
+                .map(
+                    SEG_A_GVA - PAGE_SIZE,
+                    backing_adj.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    SEG_A_GVA + ARENA_SEG_SIZE,
+                    backing_adj.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    SEG_B_GVA,
+                    backing_b.page_non_null(0),
+                    2 * PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    SEG_C_GVA,
+                    backing_c.page_non_null(0),
+                    2 * PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    UNMIRRORED_GVA,
+                    backing_unmir.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+        }
+
+        write_u64(backing_a.page_ptr(0), 0, 0xaaaa_1111_2222_3333);
+        write_u64(backing_a.page_ptr(2), 0xff8, 0xaaaa_ffff_eeee_dddd);
+        write_u64(backing_b.page_ptr(0), 0, 0xbbbb_4444_5555_6666);
+        write_u64(backing_c.page_ptr(0), 0, 0xcccc_7777_8888_9999);
+        write_u64(backing_adj.page_ptr(0), 0xff8, 0x1111_0000_0000_beef);
+        write_u64(backing_adj.page_ptr(1), 0, 0x2222_0000_0000_cafe);
+        write_u64(backing_unmir.page_ptr(0), 0, 0xdead_beef_1234_5678);
+
+        // 1. Direct sparse segment hits across all 3 16-GiB-aligned segments + unmirrored Soft-TLB
+        //    fallback + TBI0-tagged miss fallback, preserving NZCV and 0 exits_interp.
+        let prog1 = CODE;
+        g.code(
+            prog1,
+            &[
+                0xb100_041f, // cmn x0, #1          (sets NZCV)
+                0xf940_0001, // ldr x1, [x0]        (seg_a offset 0)
+                0xf940_0042, // ldr x2, [x2]        (seg_b offset 0)
+                0xf940_0063, // ldr x3, [x3]        (seg_c offset 0)
+                0xf900_0401, // str x1, [x0, #8]    (write through seg_a)
+                0xf940_0084, // ldr x4, [x4]        (unmirrored -> Layer 1 Soft-TLB)
+                0xf940_00a5, // ldr x5, [x5]        (TBI0-tagged seg_a -> misses seg table -> Soft-TLB)
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog1;
+            st.x[0] = SEG_A_GVA;
+            st.x[2] = SEG_B_GVA;
+            st.x[3] = SEG_C_GVA;
+            st.x[4] = UNMIRRORED_GVA;
+            st.x[5] = SEG_A_GVA | (0xab_u64 << 56);
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[1], 0xaaaa_1111_2222_3333);
+        assert_eq!(g.cpu.state().x[2], 0xbbbb_4444_5555_6666);
+        assert_eq!(g.cpu.state().x[3], 0xcccc_7777_8888_9999);
+        assert_eq!(g.cpu.state().x[4], 0xdead_beef_1234_5678);
+        assert_eq!(g.cpu.state().x[5], 0xaaaa_1111_2222_3333);
+        assert_eq!(read_u64(backing_a.page_ptr(0), 8), 0xaaaa_1111_2222_3333);
+        assert_eq!(
+            dbt.stats().exits_interp,
+            0,
+            "{regs:?} sparse segments + Soft-TLB fallback must run with 0 exits_interp"
+        );
+
+        // 2. Prove seg_a hit hardware MMU directly (not Soft-TLB): reset page 0 of seg_a to
+        //    PROT_NONE while soft-MMU still maps it -> must trigger APPINE_ARENA_RECOVER_FAULT
+        //    at exact guest address SEG_A_GVA (and preserve excl_size since soft-MMU maps it!).
+        seg_a.reset_prot_none(0, PAGE_SIZE as usize);
+        let prog_fault = CODE + 0x40;
+        g.code(
+            prog_fault,
+            &[
+                0xc85f_7c46, // ldxr x6, [x2]       (sets excl monitor on seg_b)
+                0xf940_0001, // ldr x1, [x0]        (hits PROT_NONE in mirrored seg_a -> Fault!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = prog_fault;
+        g.cpu.state_mut().x[0] = SEG_A_GVA;
+        g.cpu.state_mut().x[2] = SEG_B_GVA;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: SEG_A_GVA,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} PROT_NONE inside mirrored sparse segment must recover exact guest VA"
+        );
+        assert_eq!(g.cpu.state().pc, prog_fault + 4);
+        // Re-mirror page 0 and verify subsequent load succeeds.
+        seg_a.mirror_fd(0, PAGE_SIZE as usize, backing_a.fd, 0, rw);
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[1], 0xaaaa_1111_2222_3333);
+
+        // 3. Outer ±64 KiB guard-band boundary straddle -> APPINE_ARENA_RECOVER_STEP_TIER0.
+        let prog_straddle = CODE + 0x80;
+        g.code(
+            prog_straddle,
+            &[
+                0xf85f_8001, // ldur x1, [x0, #-8]  (x0 = SEG_A_GVA -> lands in -64 KiB guard band!)
+                0xf940_0442, // ldr  x2, [x2, #8]   (x2 = SEG_A_GVA + 128 MiB - 8 -> +64 KiB guard!)
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = prog_straddle;
+        g.cpu.state_mut().x[0] = SEG_A_GVA;
+        g.cpu.state_mut().x[2] = SEG_A_GVA + ARENA_SEG_SIZE - 8;
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[1], 0x1111_0000_0000_beef);
+        assert_eq!(g.cpu.state().x[2], 0x2222_0000_0000_cafe);
+
+        // 4. High-VA Direct Arena libc memops (memset, memmove, memcmp, memchr, strlen, strcmp,
+        //    strncmp) on sparse segments with 0 exits_interp (including cross-segment memmove).
+        let memop_base = CODE + 0x100;
+        let ops = [
+            DbtMemop {
+                pc: memop_base,
+                kind: MEMOP_MEMSET,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: memop_base + 0x10,
+                kind: MEMOP_MEMMOVE,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: memop_base + 0x20,
+                kind: MEMOP_MEMCMP,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: memop_base + 0x30,
+                kind: MEMOP_MEMCHR,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: memop_base + 0x40,
+                kind: MEMOP_STRLEN,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: memop_base + 0x50,
+                kind: MEMOP_STRCMP,
+                reserved: 0,
+            },
+            DbtMemop {
+                pc: memop_base + 0x60,
+                kind: MEMOP_STRNCMP,
+                reserved: 0,
+            },
+        ];
+        // Stub bodies (unreachable if center-island memop succeeds; SVC #1 if fallback triggers).
+        for op in &ops {
+            g.code(op.pc, &[0xd400_0021]); // svc #1
+        }
+        space.set_memops(&ops);
+
+        // Driver calling each memop with x30 = return PC, ending in SVC #0.
+        let drv = CODE + 0x200;
+        g.code(
+            drv,
+            &[
+                0x9400_0000u32 | (((memop_base.wrapping_sub(drv) >> 2) as u32) & 0x03ff_ffff),
+                SVC,
+            ],
+        );
+        let interps_before = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = drv;
+            st.x[0] = SEG_B_GVA + 0x100;
+            st.x[1] = 0x5a;
+            st.x[2] = 64;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(dbt.stats().exits_interp, interps_before);
+        for off in 0..64usize {
+            assert_eq!(unsafe { *backing_b.page_ptr(0).add(0x100 + off) }, 0x5a);
+        }
+
+        // Cross-segment memmove(SEG_C_GVA + 0x100, SEG_B_GVA + 0x100, 64)
+        let drv2 = CODE + 0x220;
+        g.code(
+            drv2,
+            &[
+                0x9400_0000u32
+                    | ((((memop_base + 0x10).wrapping_sub(drv2) >> 2) as u32) & 0x03ff_ffff),
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = drv2;
+            st.x[0] = SEG_C_GVA + 0x100;
+            st.x[1] = SEG_B_GVA + 0x100;
+            st.x[2] = 64;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(dbt.stats().exits_interp, interps_before);
+        for off in 0..64usize {
+            assert_eq!(unsafe { *backing_c.page_ptr(0).add(0x100 + off) }, 0x5a);
+        }
+
+        // Cross-segment memcmp(SEG_C_GVA + 0x100, SEG_B_GVA + 0x100, 64) == 0
+        let drv3 = CODE + 0x240;
+        g.code(
+            drv3,
+            &[
+                0x9400_0000u32
+                    | ((((memop_base + 0x20).wrapping_sub(drv3) >> 2) as u32) & 0x03ff_ffff),
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = drv3;
+            st.x[0] = SEG_C_GVA + 0x100;
+            st.x[1] = SEG_B_GVA + 0x100;
+            st.x[2] = 64;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 0);
+        assert_eq!(dbt.stats().exits_interp, interps_before);
+
+        // memchr, strlen, strcmp, strncmp on NUL-terminated high-VA strings in seg_b & seg_c
+        let msg = b"partition_alloc_v8_cage\0";
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                msg.as_ptr(),
+                backing_b.page_ptr(0).add(0x200),
+                msg.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                msg.as_ptr(),
+                backing_c.page_ptr(0).add(0x200),
+                msg.len(),
+            );
+        }
+        let drv4 = CODE + 0x260;
+        g.code(
+            drv4,
+            &[
+                0x9400_0000u32
+                    | ((((memop_base + 0x30).wrapping_sub(drv4) >> 2) as u32) & 0x03ff_ffff),
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = drv4;
+            st.x[0] = SEG_B_GVA + 0x200;
+            st.x[1] = b'v' as u64;
+            st.x[2] = msg.len() as u64;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], SEG_B_GVA + 0x200 + 16);
+        assert_eq!(dbt.stats().exits_interp, interps_before);
+
+        let drv5 = CODE + 0x280;
+        g.code(
+            drv5,
+            &[
+                0x9400_0000u32
+                    | ((((memop_base + 0x40).wrapping_sub(drv5) >> 2) as u32) & 0x03ff_ffff),
+                SVC,
+            ],
+        );
+        g.cpu.state_mut().pc = drv5;
+        g.cpu.state_mut().x[0] = SEG_B_GVA + 0x200;
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], (msg.len() - 1) as u64);
+        assert_eq!(dbt.stats().exits_interp, interps_before);
+
+        let drv6 = CODE + 0x2a0;
+        g.code(
+            drv6,
+            &[
+                0x9400_0000u32
+                    | ((((memop_base + 0x50).wrapping_sub(drv6) >> 2) as u32) & 0x03ff_ffff),
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = drv6;
+            st.x[0] = SEG_B_GVA + 0x200;
+            st.x[1] = SEG_C_GVA + 0x200;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 0);
+        assert_eq!(dbt.stats().exits_interp, interps_before);
+
+        let drv7 = CODE + 0x2c0;
+        g.code(
+            drv7,
+            &[
+                0x9400_0000u32
+                    | ((((memop_base + 0x60).wrapping_sub(drv7) >> 2) as u32) & 0x03ff_ffff),
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = drv7;
+            st.x[0] = SEG_B_GVA + 0x200;
+            st.x[1] = SEG_C_GVA + 0x200;
+            st.x[2] = 16;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[0], 0);
+        assert_eq!(dbt.stats().exits_interp, interps_before);
+
+        // 5. Clearing seg_table via set_arena_segs(null) seamlessly reverts to Layer 1 Soft-TLB.
+        assert!(unsafe { dbt.set_arena_segs(std::ptr::null()) });
+        g.cpu.state_mut().pc = prog1;
+        g.cpu.state_mut().x[0] = SEG_A_GVA;
+        g.cpu.state_mut().x[2] = SEG_B_GVA;
+        g.cpu.state_mut().x[3] = SEG_C_GVA;
+        g.cpu.state_mut().x[4] = UNMIRRORED_GVA;
+        g.cpu.state_mut().x[5] = SEG_A_GVA | (0xab_u64 << 56);
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[1], 0xaaaa_1111_2222_3333);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn direct_arena_layer2_sparse_fast_loops_and_traces() {
+    use appine_engine::{ARENA_SEG_SHIFT, ARENA_SEG_SIZE, ArenaSeg, ArenaSegRev, ArenaSegTable};
+
+    let _g = lock_pool();
+    if !Dbt::is_supported() || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as i64 {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const WIN_4G: u64 = 4 << 30;
+    const GUARD: usize = 64 << 10;
+    const WIN0_STACK: u64 = 0x2000_0000;
+    const SEG_A_GVA: u64 = 0x08_0000_0000;
+    const SEG_B_GVA: u64 = 0x50_0000_0000;
+
+    struct SparseWin {
+        raw: *mut libc::c_void,
+        total: usize,
+        host_base: u64,
+    }
+    impl SparseWin {
+        fn new() -> Self {
+            let total = ARENA_SEG_SIZE as usize + 2 * GUARD;
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(raw, libc::MAP_FAILED);
+            Self {
+                raw,
+                total,
+                host_base: raw as u64 + GUARD as u64,
+            }
+        }
+        fn mirror_fd(&self, rel: u64, len: usize, fd: i32, off: i64, prot: libc::c_int) {
+            let ptr = unsafe {
+                libc::mmap(
+                    (self.host_base + rel) as *mut libc::c_void,
+                    len,
+                    prot,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd,
+                    off,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+        }
+        fn reset_prot_none(&self, rel: u64, len: usize) {
+            let ptr = unsafe {
+                libc::mmap(
+                    (self.host_base + rel) as *mut libc::c_void,
+                    len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+        }
+    }
+    impl Drop for SparseWin {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.raw, self.total) };
+        }
+    }
+
+    let win = DirectArenaReservation::reserve_sized(WIN_4G as usize);
+    let seg_a = SparseWin::new();
+    let seg_b = SparseWin::new();
+
+    let mut seg_table = Box::new(ArenaSegTable::new());
+    let mut rev = Vec::new();
+    for &(gva, hbase) in &[(SEG_A_GVA, seg_a.host_base), (SEG_B_GVA, seg_b.host_base)] {
+        let tag = gva >> ARENA_SEG_SHIFT;
+        let delta = hbase.wrapping_sub(gva);
+        let idx = ArenaSegTable::hash_index(tag);
+        seg_table.slots[idx] = ArenaSeg { tag, delta };
+        rev.push(ArenaSegRev {
+            host_base: hbase,
+            delta,
+        });
+    }
+    rev.sort_by_key(|r| r.host_base);
+    seg_table.active = rev.len() as u32;
+    for (dst, src) in seg_table.rev.iter_mut().zip(rev) {
+        *dst = src;
+    }
+
+    let stack_mem = SharedMemfd::new(c"da-fl-sp", 1);
+    let src_mem = SharedMemfd::new(c"da-fl-src", 3); // 2 pages at seg_a + 0, 1 page at seg_a end
+    let dst_mem = SharedMemfd::new(c"da-fl-dst", 2);
+    let next_mem = SharedMemfd::new(c"da-fl-next", 1); // seg_a + 128 MiB (unmirrored next segment)
+
+    let rw_host = libc::PROT_READ | libc::PROT_WRITE;
+    win.mirror_fd(WIN0_STACK, PAGE_SIZE as usize, stack_mem.fd, 0, rw_host);
+    seg_a.mirror_fd(0, 2 * PAGE_SIZE as usize, src_mem.fd, 0, rw_host);
+    seg_a.mirror_fd(
+        ARENA_SEG_SIZE - PAGE_SIZE,
+        PAGE_SIZE as usize,
+        src_mem.fd,
+        (2 * PAGE_SIZE) as i64,
+        rw_host,
+    );
+    seg_b.mirror_fd(0, 2 * PAGE_SIZE as usize, dst_mem.fd, 0, rw_host);
+
+    let write_u64 = |ptr: *mut u8, off: usize, val: u64| unsafe {
+        ptr.add(off).cast::<u64>().write_volatile(val);
+    };
+    let read_u64 = |ptr: *mut u8, off: usize| unsafe { ptr.add(off).cast::<u64>().read_volatile() };
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let mut g = Guest::new();
+        let rw = prot::READ | prot::WRITE;
+        unsafe {
+            g.mmu
+                .map(WIN0_STACK, stack_mem.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(SEG_A_GVA, src_mem.page_non_null(0), 2 * PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(
+                    SEG_A_GVA + ARENA_SEG_SIZE - PAGE_SIZE,
+                    src_mem.page_non_null(2),
+                    PAGE_SIZE,
+                    rw,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    SEG_A_GVA + ARENA_SEG_SIZE,
+                    next_mem.page_non_null(0),
+                    PAGE_SIZE,
+                    rw,
+                )
+                .unwrap();
+            g.mmu
+                .map(SEG_B_GVA, dst_mem.page_non_null(0), 2 * PAGE_SIZE, rw)
+                .unwrap();
+        }
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert!(unsafe { dbt.set_arena(win.base, WIN_4G) });
+        assert!(unsafe { dbt.set_arena_segs(&*seg_table) });
+
+        // 1. Mixed Window 0 (SP) + 2 sparse segments (x0 in seg_a, x1 in seg_b) pointer-bounded
+        //    64-bit FL_CMP_INC fast loop (`da_shifted_bound` in x2 = seg_b end) + mid-loop
+        //    PROT_NONE fault verifying multi-segment fast-loop unshifting in guard.c!
+        write_u64(stack_mem.page_ptr(0), 0, 100);
+        for i in 0..640usize {
+            write_u64(src_mem.page_ptr(0), i * 8, i as u64 + 1);
+            write_u64(dst_mem.page_ptr(0), i * 8, 0);
+        }
+        // Reset page 1 of seg_b to PROT_NONE so iteration 512 faults mid-fast-loop!
+        seg_b.reset_prot_none(PAGE_SIZE, PAGE_SIZE as usize);
+
+        let fl_prog = CODE;
+        g.code(
+            fl_prog,
+            &[
+                0xf840_8403, // ldr x3, [x0], #8        (seg_a)
+                0xf940_03e4, // ldr x4, [sp, #0]        (Window 0)
+                0x8b04_0063, // add x3, x3, x4
+                0xf800_8423, // str x3, [x1], #8        (seg_b -> faults at page 1!)
+                0xeb02_003f, // cmp x1, x2              (da_shifted_bound in seg_b!)
+                0x54ff_ff61, // b.ne fl_prog (-20 bytes)
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = fl_prog;
+            st.sp = WIN0_STACK;
+            st.x[0] = SEG_A_GVA;
+            st.x[1] = SEG_B_GVA;
+            st.x[2] = SEG_B_GVA + 640 * 8;
+        }
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: SEG_B_GVA + PAGE_SIZE,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} mixed Window 0 + 2-sparse-seg fast loop must fault at exact seg_b page 1"
+        );
+        assert!(
+            dbt.stats().fast_loops >= 1,
+            "{regs:?} expected fast_loop compilation on sparse high-VA loop"
+        );
+        // Verify guard.c unshifted ALL 4 shifted registers (x0 in seg_a, x1 & x2 in seg_b, sp in
+        // Window 0) back to exact guest VAs!
+        assert_eq!(g.cpu.state().pc, fl_prog + 12);
+        assert_eq!(g.cpu.state().sp, WIN0_STACK);
+        assert_eq!(g.cpu.state().x[0], SEG_A_GVA + PAGE_SIZE + 8);
+        assert_eq!(g.cpu.state().x[1], SEG_B_GVA + PAGE_SIZE);
+        assert_eq!(g.cpu.state().x[2], SEG_B_GVA + 640 * 8);
+
+        // Re-mirror page 1 of seg_b and resume to completion.
+        seg_b.mirror_fd(
+            PAGE_SIZE,
+            PAGE_SIZE as usize,
+            dst_mem.fd,
+            PAGE_SIZE as i64,
+            rw_host,
+        );
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        for i in 0..640usize {
+            assert_eq!(
+                read_u64(dst_mem.page_ptr(0), i * 8),
+                i as u64 + 101,
+                "{regs:?} fast loop result mismatch at {i}"
+            );
+        }
+
+        // 2. Cross-128-MiB-segment boundary bail: fast loop starts near end of seg_a and crosses
+        //    into unmirrored seg_a + 128 MiB -> bails cleanly to checked loop (STUB_ARENA_TLB)
+        //    and produces exact sum!
+        for i in 0..4usize {
+            write_u64(
+                src_mem.page_ptr(2),
+                PAGE_SIZE as usize - 32 + i * 8,
+                10 + i as u64,
+            );
+            write_u64(next_mem.page_ptr(0), i * 8, 20 + i as u64);
+        }
+        let cross_prog = CODE + 0x40;
+        g.code(
+            cross_prog,
+            &[
+                0xf840_8403, // ldr x3, [x0], #8
+                0x8b03_0021, // add x1, x1, x3
+                0xd100_0442, // sub x2, x2, #1
+                0xb5ff_ffa2, // cbnz x2, cross_prog
+                SVC,
+            ],
+        );
+        {
+            let st = g.cpu.state_mut();
+            st.pc = cross_prog;
+            st.x[0] = SEG_A_GVA + ARENA_SEG_SIZE - 32;
+            st.x[1] = 0;
+            st.x[2] = 8;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            g.cpu.state().x[1],
+            (10..14).sum::<u64>() + (20..24).sum::<u64>()
+        );
+
+        // 3. Hot multi-block trace on high-VA sparse segments (> 4096 iterations) with hoisted
+        //    loop-invariant bases in seg_a, seg_b, and Window 0 SP: must compile a trace with
+        //    0 ungrouped and 0 exits_interp!
+        write_u64(src_mem.page_ptr(0), 0, 7);
+        write_u64(dst_mem.page_ptr(0), 0, 0);
+        write_u64(stack_mem.page_ptr(0), 0, 3);
+        let tr_head = CODE + 0x100;
+        let tr_mid = CODE + 0x120;
+        // Two-block loop (b tr_mid prevents single-block fast_loop, exercising dbt_trace.c!):
+        //   tr_head: ldr x3, [x0]; ldr x4, [x1]; b tr_mid
+        //   tr_mid:  ldr x5, [sp]; add x4, x4, x3; add x4, x4, x5; str x4, [x1];
+        //            sub x2, x2, #1; cbnz x2, tr_head; svc #0
+        g.code(
+            tr_head,
+            &[
+                0xf940_0003, // ldr x3, [x0] (seg_a)
+                0xf940_0024, // ldr x4, [x1] (seg_b)
+                0x1400_0000u32 | (((tr_mid - (tr_head + 8)) >> 2) as u32),
+            ],
+        );
+        g.code(
+            tr_mid,
+            &[
+                0xf940_03e5, // ldr x5, [sp] (Window 0)
+                0x8b03_0084, // add x4, x4, x3
+                0x8b05_0084, // add x4, x4, x5
+                0xf900_0024, // str x4, [x1] (seg_b)
+                0xd100_0442, // sub x2, x2, #1
+                0xb500_0002u32
+                    | ((((tr_head.wrapping_sub(tr_mid + 20) >> 2) as u32) & 0x7ffff) << 5),
+                SVC,
+            ],
+        );
+        let interps_before = dbt.stats().exits_interp;
+        let traces_before = dbt.stats().traces;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = tr_head;
+            st.sp = WIN0_STACK;
+            st.x[0] = SEG_A_GVA;
+            st.x[1] = SEG_B_GVA;
+            st.x[2] = 6000;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(read_u64(dst_mem.page_ptr(0), 0), 6000 * 10);
+        assert!(
+            dbt.stats().traces > traces_before,
+            "{regs:?} expected hot multi-block trace on sparse high-VA segments"
+        );
+        assert_eq!(
+            dbt.stats().ungrouped,
+            0,
+            "{regs:?} hoisted high-VA sparse segment trace must not R_UNGROUP"
+        );
+        assert_eq!(
+            dbt.stats().exits_interp,
+            interps_before,
+            "{regs:?} hoisted high-VA sparse segment trace must have 0 exits_interp"
+        );
+
+        // 4. Hot multi-block trace with a *variant* high-VA base (x0 increments across seg_a)
+        //    alongside a hoisted high-VA base (x1 in seg_b) and Window 0 SP: `da_entry_win0_mask`
+        //    must keep x0 on normal STUB_ARENA_TLB (no spurious R_UNGROUP) with 0 exits_interp!
+        for i in 0..8usize {
+            write_u64(src_mem.page_ptr(0), i * 8, 10 + i as u64);
+        }
+        write_u64(dst_mem.page_ptr(0), 0, 0);
+        let tr2_head = CODE + 0x200;
+        let tr2_mid = CODE + 0x220;
+        //   tr2_head: ldr x3, [x0]; add x0, x0, #8; cmp x0, x6; csel x0, x7, x0, eq; b tr2_mid
+        //   tr2_mid:  ldr x4, [x1]; add x4, x4, x3; str x4, [x1];
+        //             sub x2, x2, #1; cbnz x2, tr2_head; svc #0
+        g.code(
+            tr2_head,
+            &[
+                0xf940_0003, // ldr x3, [x0]
+                0x9100_2000, // add x0, x0, #8
+                0xeb06_001f, // cmp x0, x6
+                0x9a80_00e0, // csel x0, x7, x0, eq
+                0x1400_0000u32 | (((tr2_mid - (tr2_head + 16)) >> 2) as u32),
+            ],
+        );
+        g.code(
+            tr2_mid,
+            &[
+                0xf940_0024, // ldr x4, [x1]
+                0x8b03_0084, // add x4, x4, x3
+                0xf900_0024, // str x4, [x1]
+                0xd100_0442, // sub x2, x2, #1
+                0xb500_0002u32
+                    | ((((tr2_head.wrapping_sub(tr2_mid + 16) >> 2) as u32) & 0x7ffff) << 5),
+                SVC,
+            ],
+        );
+        let interps_before2 = dbt.stats().exits_interp;
+        let traces_before2 = dbt.stats().traces;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = tr2_head;
+            st.sp = WIN0_STACK;
+            st.x[0] = SEG_A_GVA;
+            st.x[1] = SEG_B_GVA;
+            st.x[2] = 6000;
+            st.x[6] = SEG_A_GVA + 64;
+            st.x[7] = SEG_A_GVA;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(
+            read_u64(dst_mem.page_ptr(0), 0),
+            (6000 / 8) * (10..18u64).sum::<u64>()
+        );
+        assert!(
+            dbt.stats().traces > traces_before2,
+            "{regs:?} expected hot trace with variant high-VA base"
+        );
+        assert_eq!(
+            dbt.stats().ungrouped,
+            0,
+            "{regs:?} variant high-VA base must not trigger spurious R_UNGROUP"
+        );
+        assert_eq!(
+            dbt.stats().exits_interp,
+            interps_before2,
+            "{regs:?} variant high-VA trace must have 0 exits_interp"
+        );
     }
 }
 

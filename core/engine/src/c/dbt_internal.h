@@ -161,8 +161,9 @@ enum { R_CODE, R_CHAIN, R_CHAIN_FWD, R_LOOKUP, R_INTERP, R_SVC, R_KICK, R_UNGROU
 #define STUB_BR_MISS (STUB_RET_MISS + 1)
 #define STUB_ARENA_TLB (STUB_BR_MISS + 1)
 #define TRACE_MAX_STUB_WORDS 9
-/* Worst-case words emitted by emit_arena_tlb_stub() (2 offset + 6 TLB probe + 4 add/b + 6 refill). */
-#define ARENA_TLB_STUB_MAX_WORDS 18
+/* Worst-case words emitted by emit_arena_tlb_stub() (8 inline sparse seg probe + 2 got_addend +
+ * up to 4 T0-offset fixup + 2 adr/b to TO_ARENA_TLB + 4 metadata words). */
+#define ARENA_TLB_STUB_MAX_WORDS 20
 
 /* The most words one stub takes: a link stub takes 5 words (6 when the pc does not fit in 48
  * bits), an exit stub 4 (5), a refill stub 5 */
@@ -235,12 +236,15 @@ static inline uint32_t enc_stlxp_x(unsigned rs, unsigned rt, unsigned rt2, unsig
 #define TLB_OFF offsetof(struct appine_cpu, tlb)
 #define STLB_BITS 10
 #define STLB_OFF offsetof(struct appine_cpu, stlb)
+#define ARENA_SEGS_OFF offsetof(struct appine_cpu, dbt_arena_segs)
 _Static_assert(APPINE_TLB_ENTRIES == 1u << TLB_BITS, "the TLB index is fixed at 12 bits in generated code");
 _Static_assert(APPINE_STLB_ENTRIES == 1u << STLB_BITS, "the STLB index is fixed at 10 bits in generated code");
 _Static_assert(sizeof(struct appine_tlb_entry) == 32, "generated code addresses TLB entries as 32 bytes each");
 _Static_assert(TLB_OFF % 16 == 0 && TLB_OFF + 16 <= 504, "the TLB must be addressable by ldp's 7-bit scaled immediate");
 _Static_assert((STLB_OFF & 0xfff) == 0 && (STLB_OFF >> 12) <= 0xfff,
                "STLB must be 4 KB-aligned within one shifted add immediate");
+_Static_assert(ARENA_SEGS_OFF < TLB_OFF && (ARENA_SEGS_OFF & 7) == 0,
+               "dbt_arena_segs must be readable directly with one ldr off CTX");
 _Static_assert(offsetof(struct appine_cpu, dbt_rs) < TLB_OFF, "dbt_rs is also read and written directly with ldr/str");
 _Static_assert(offsetof(struct appine_cpu, dbt_fp_loaded) < TLB_OFF,
                "dbt_fp_loaded is read and written directly with ldr/str");
@@ -455,6 +459,8 @@ struct trace_buf {
     unsigned npages;
     unsigned total_words;
     uint64_t tail_pc;
+    /* Direct Arena: bit r (0..30 = GPR, 31 = SP) set iff reg < arena_size at trace_record entry. */
+    uint32_t da_entry_win0_mask;
     struct trace_step steps[TRACE_MAX_INSNS];
     struct trace_seg segs[TRACE_MAX_SEGS];
     uint64_t pages[TRACE_MAX_PAGES];
@@ -563,7 +569,7 @@ _Static_assert(2 * FLUSHED_BLOOM_SHIFT <= 64, "two disjoint bloom hashes fit in 
  */
 /* Direct Arena fault-table capacities: 2M entries = 32 MiB virtual (0 B until touched, only
  * allocated for Direct Arena register profiles); at most 1024 faulting insns per block. */
-#define ARENA_FAULT_MAX (UINT32_C(1) << 21)
+#define ARENA_FAULT_MAX (UINT32_C(1) << 22)
 #define ARENA_FAULT_BYTES ((size_t)ARENA_FAULT_MAX * sizeof(struct appine_arena_fault_entry))
 #define MAX_BLOCK_FAULTS 1024u
 /* Direct Arena fast-loop fixup table: 64K entries = 1.5 MiB virtual (0 B until touched). */
@@ -643,6 +649,7 @@ struct appine_dbt {
     uint32_t *exit_full; /* same, for pcs that do not fit in 48 bits */
     uint32_t *exit_cold; /* entry for separated cold R_CHAIN stubs (TO_EXIT_COLD) */
     uint32_t *refill[2]; /* TLB refill routines: read, write */
+    uint32_t *arena_tlb; /* shared Layer 1 Soft-TLB + refill slow path for STUB_ARENA_TLB */
     uint32_t *lookup;    /* routine that looks up the table on a jump-cache miss (emit_lookup) */
     uint32_t *rs_miss;   /* landing pad of empty shadow return stack entries: looks up guest x30 */
     uint32_t *ret_miss;  /* shared RET X30 jump-cache probe on shadow-stack miss */
@@ -1326,6 +1333,8 @@ struct appine_dbt_thread {
     bool private_only; /* skip shared tag-0 blocks and ro_immutable (e.g. pending GNU_RELRO) */
     uint64_t arena_base; /* per-thread Direct Arena host VA base (0 = unbound) */
     uint64_t arena_size; /* per-thread Direct Arena power-of-two size >= 4 GiB (0 = unbound) */
+    /* Optional Layer 2 sparse high-VA segment table (NULL when unused; never dereferenced null) */
+    const struct appine_arena_seg_table *arena_segs;
     struct appine_dbt_thread *next; /* d->threads list, read and written holding d->lock */
     struct appine_cpu *cpu; /* cpu running in dbt_run or NULL (atomic): a full flush kicks it */
     bool sole_tag;          /* sole attachment for this nonzero tag (atomic, written under d->lock) */
@@ -1423,6 +1432,7 @@ enum {
     TO_MEMOP_STRCMP,
     TO_MEMOP_STRNCMP,
     TO_EXIT_COLD,
+    TO_ARENA_TLB,
     TO_COUNT,
 };
 _Static_assert(TO_COUNT <= 16, "TO_* routine relocation tags must fit in 4 bits");
@@ -2824,6 +2834,25 @@ static inline void emit_to_stub(struct xlate *x, uint32_t insn, enum fixup_kind 
     }
     dbt_add_stub_fixup(x, here(x), kind, reason, pc);
     emit(x, insn);
+}
+
+/* Probe cpu->dbt_arena_segs (128 x 128 MiB XOR-hashed direct-mapped table) for `addr_reg` (must
+ * not alias `tmp1` or `tmp2`). On hit, falls through with `tmp2 = seg.delta` (host_base -
+ * guest_base); on miss (empty slot tag == 0, mismatch, TBI0-tagged, or >= 2^48 VA), branches via
+ * the returned unpatched `CBNZ X(tmp1)` site. Preserves `addr_reg` and NZCV; emits 8 words. */
+static inline uint32_t *dbt_emit_arena_seg_probe(struct xlate *x, unsigned addr_reg,
+                                                 unsigned tmp1, unsigned tmp2)
+{
+    emit(x, enc_ubfx(tmp2, addr_reg, APPINE_ARENA_SEG_SHIFT, 64 - APPINE_ARENA_SEG_SHIFT));
+    emit(x, enc_eor_lsr(tmp2, tmp2, tmp2, APPINE_ARENA_SEG_HASH_SHIFT));
+    emit(x, enc_and_low(tmp2, tmp2, APPINE_ARENA_SEG_BITS));
+    emit(x, enc_ldr_x(tmp1, CTX, ARENA_SEGS_OFF));
+    emit(x, enc_add_lsl(tmp1, tmp1, tmp2, 4));
+    emit(x, enc_ldp_x(tmp1, tmp2, tmp1, 0));
+    emit(x, enc_eor_lsr(tmp1, tmp1, addr_reg, APPINE_ARENA_SEG_SHIFT));
+    uint32_t *miss = here(x);
+    emit(x, enc_cbnz_x(tmp1));
+    return miss;
 }
 
 /* Patch the offset of a b/cbz/cbnz/tbz/tbnz */

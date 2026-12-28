@@ -300,12 +300,15 @@ void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4])
 #define OFF(field) offsetof(struct appine_cpu, field)
     const uint64_t abi[] = {
         sizeof(struct appine_cpu), OFF(x), OFF(sp), OFF(pc), OFF(nzcv), OFF(fpcr), OFF(fpsr),
-        OFF(tpidr_el0), OFF(pending), OFF(excl_size), OFF(dbt_fp_loaded), OFF(nwatch),
-        OFF(dbt_jump_cache), OFF(dbt_rs), OFF(ivau_page), OFF(dbt_groups), OFF(tlb), OFF(stlb), OFF(dit),
-        JC_OFF, JC_BITS, RS_SHIFT, APPINE_TLB_ENTRIES, APPINE_STLB_ENTRIES, MAX_BLOCK_INSNS,
-        MAX_BLOCK_WORDS, ENTRY_CHECK_WORDS, LINK_FP_LIVE, TO_COUNT, GROUP_SPAN, GROUP_SLOTS, appine_guest_hwcap(),
-        appine_guest_hwcap2(), appine_guest_midr(), appine_fpcr_write_mask(), appine_native_available(),
-        regs, r->ctx, r->t0, r->t1, r->t2, r->sp, r->arena_base, r->arena_mask,
+        OFF(tpidr_el0), OFF(dbt_arena_segs), OFF(pending), OFF(excl_size), OFF(dbt_fp_loaded),
+        OFF(nwatch), OFF(dbt_jump_cache), OFF(dbt_rs), OFF(ivau_page), OFF(dbt_groups), OFF(tlb),
+        OFF(stlb), OFF(dit), JC_OFF, JC_BITS, RS_SHIFT, APPINE_TLB_ENTRIES, APPINE_STLB_ENTRIES,
+        APPINE_ARENA_SEG_SHIFT, APPINE_ARENA_SEG_BITS, APPINE_ARENA_SEG_HASH_SHIFT,
+        ARENA_TLB_STUB_MAX_WORDS, MAX_BLOCK_INSNS, MAX_BLOCK_WORDS, ENTRY_CHECK_WORDS,
+        LINK_FP_LIVE, TO_COUNT, GROUP_SPAN,
+        GROUP_SLOTS, appine_guest_hwcap(), appine_guest_hwcap2(), appine_guest_midr(),
+        appine_fpcr_write_mask(), appine_native_available(), regs, r->ctx, r->t0, r->t1, r->t2,
+        r->sp, r->arena_base, r->arena_mask,
     };
 #undef OFF
     out[0] = APPINE_DBT_BUILD_FP_LO;
@@ -747,8 +750,9 @@ static bool valid_entry(const struct record *e, const uint8_t *words, size_t ava
         return false;
     for (unsigned k = 0; k < e->nrelocs; k++) {
         uint32_t reloc = read32(relocs + 4 * k), to = reloc & 15, idx = reloc >> 4;
-        if ((to > TO_EXIT_FULL && to != TO_LOAD_FP && to != TO_RET_MISS) ||
-            idx < body_off || idx >= e->nhost || (read32(host + 4 * idx) >> 26) != 5)
+        bool allowed = to <= TO_EXIT_FULL || to == TO_LOAD_FP || to == TO_RET_MISS ||
+                       (to == TO_ARENA_TLB && regs_uses_arena(r));
+        if (!allowed || idx < body_off || idx >= e->nhost || (read32(host + 4 * idx) >> 26) != 5)
             return false;
     }
     const uint8_t *link = record_links(e, words);

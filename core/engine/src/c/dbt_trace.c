@@ -934,6 +934,18 @@ static bool trace_record(struct appine_dbt_thread *t, struct appine_cpu *c, stru
     tb->total_words = 0;
     tb->is_loop = false;
     tb->tail_pc = tb->head_pc;
+    tb->da_entry_win0_mask = 0;
+    if (dbt_uses_arena(d) && t->arena_size) {
+        uint64_t mask = t->arena_size - 1;
+        uint32_t win0 = 0;
+        for (unsigned r = 0; r < 31; r++) {
+            if ((c->x[r] & ~mask) == 0)
+                win0 |= UINT32_C(1) << r;
+        }
+        if ((c->sp & ~mask) == 0)
+            win0 |= UINT32_C(1) << 31;
+        tb->da_entry_win0_mask = win0;
+    }
 
     struct trace_call_frame call_stack[TRACE_MAX_CALL_DEPTH];
     unsigned call_depth = 0;
@@ -1775,10 +1787,11 @@ static void trace_plan_hoist(const struct appine_dbt *d, const struct xlate *x,
             hoist->step_slot[j] = plan_to_slot[cand_plan[j]];
             hoist->step_off[j] = cand_off[j];
         } else if (da_extra_ok_out && cand[j].kind == HOIST_CAND_REG && cand[j].base_reg < 32 &&
-                   ((inv_mask >> cand[j].base_reg) & 1u)) {
-            /* Direct Arena loop-invariant base not covered by a hoisted dbt_groups[] slot (e.g.,
-             * > TRACE_HOIST_MAX bases or > GROUP_SPAN offset spread): validate once in pre-header
-             * to seed x->arena_ok_mask across loop iterations. */
+                   ((inv_mask >> cand[j].base_reg) & 1u) &&
+                   ((tb->da_entry_win0_mask >> cand[j].base_reg) & 1u)) {
+            /* Direct Arena loop-invariant Window 0 base not covered by a hoisted dbt_groups[] slot
+             * (only when observed < arena_size at trace entry so high-VA bases never trigger
+             * spurious R_UNGROUP). */
             *da_extra_ok_out |= UINT32_C(1) << cand[j].base_reg;
         }
     }
@@ -1824,10 +1837,30 @@ static unsigned emit_trace_hoist_base(struct xlate *x, const struct trace_hoist_
     return base;
 }
 
-/* Emit NZCV-free Direct Arena pre-header checks for hoisted groups and loop-invariant bases:
- * validates `< arena_size` once per hoisted base, stores `base + ARENA_BASE` into
- * cpu->dbt_groups[slot], and seeds `arena_ok_mask` / `sp_aligned` for loop-entry iterations. On
- * failure exits R_UNGROUP at head_pc before mutating any guest state. */
+/* Resolve guest VA `addr_reg` (must not alias T1 or T2) to host VA `T2 = addr_reg + delta` via
+ * Window 0 (`ARENA_BASE`) or Layer 2 sparse segment table (`cpu->dbt_arena_segs`), exiting
+ * `R_UNGROUP` at `head_pc` on miss. Preserves `addr_reg` and NZCV; clobbers `T1`, `T2`. */
+static void emit_trace_da_resolve(struct xlate *x, unsigned addr_reg, uint64_t head_pc)
+{
+    emit(x, enc_bic_reg(T1, addr_reg, ARENA_MASK));
+    uint32_t *try_seg = here(x);
+    emit(x, enc_cbnz_x(T1));
+    emit(x, enc_add_lsl(T2, addr_reg, ARENA_BASE, 0));
+    uint32_t *done = here(x);
+    emit(x, enc_b(0));
+
+    patch_local(x, try_seg, here(x));
+    uint32_t *miss = dbt_emit_arena_seg_probe(x, addr_reg, T1, T2);
+    dbt_add_stub_fixup(x, miss, FIX_IMM19, R_UNGROUP, head_pc);
+    emit(x, enc_add_lsl(T2, addr_reg, T2, 0));
+    patch_local(x, done, here(x));
+}
+
+/* Emit NZCV-free Direct Arena pre-header checks for hoisted groups and loop-invariant Window 0
+ * bases: resolves each hoisted base through Window 0 (`ARENA_BASE`) or the Layer 2 sparse segment
+ * table (`cpu->dbt_arena_segs`), stores `host(base + anchor)` into cpu->dbt_groups[slot], and
+ * validates `da_extra_ok` Window 0 bases into `arena_ok_mask`. On failure exits R_UNGROUP at
+ * head_pc before mutating any guest state. */
 static void emit_trace_hoist_preheader_direct_arena(struct xlate *x,
                                                     const struct trace_hoist *hoist,
                                                     uint32_t da_extra_ok, uint64_t head_pc,
@@ -1841,14 +1874,16 @@ static void emit_trace_hoist_preheader_direct_arena(struct xlate *x,
         const struct trace_hoist_group *g = &hoist->groups[h];
         if (g->kind == TRACE_HOIST_CONST) {
             uint64_t lo_va = g->kval + (uint64_t)(int64_t)g->lo;
-            if (lo_va >= APPINE_DIRECT_ARENA_MIN_SIZE ||
-                g->kval >= APPINE_DIRECT_ARENA_MIN_SIZE) {
+            if (lo_va < APPINE_DIRECT_ARENA_MIN_SIZE &&
+                g->kval < APPINE_DIRECT_ARENA_MIN_SIZE) {
+                emit_mov_const(x, T2, g->kval);
+                emit(x, enc_add_lsl(T2, T2, ARENA_BASE, 0));
+            } else {
                 emit_mov_const(x, T0, lo_va);
-                emit(x, enc_bic_reg(T1, T0, ARENA_MASK));
-                emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
+                emit_trace_da_resolve(x, T0, head_pc);
+                if (g->lo != 0)
+                    emit_add_const(x, T2, T2, -(int64_t)g->lo);
             }
-            emit_mov_const(x, T2, g->kval);
-            emit(x, enc_add_lsl(T2, T2, ARENA_BASE, 0));
         } else {
             unsigned base = emit_trace_hoist_base(x, g, head_pc, &sp_checked);
             unsigned addr_reg = base;
@@ -1856,13 +1891,9 @@ static void emit_trace_hoist_preheader_direct_arena(struct xlate *x,
                 emit_add_const(x, T0, base, g->lo);
                 addr_reg = T0;
             }
-            emit(x, enc_bic_reg(T1, addr_reg, ARENA_MASK));
-            emit_to_stub(x, enc_cbnz_x(T1), FIX_IMM19, R_UNGROUP, head_pc);
-            emit(x, enc_add_lsl(T2, addr_reg, ARENA_BASE, 0));
+            emit_trace_da_resolve(x, addr_reg, head_pc);
             if (g->anchor != g->lo)
                 emit_add_const(x, T2, T2, (int64_t)g->anchor - (int64_t)g->lo);
-            if (g->kind == TRACE_HOIST_REG && g->rn < 32 && g->lo == 0)
-                loop_arena_ok |= UINT32_C(1) << g->rn;
         }
         emit(x, enc_str_x(T2, CTX, offsetof(struct appine_cpu, dbt_groups) + 8 * (size_t)g->slot));
     }

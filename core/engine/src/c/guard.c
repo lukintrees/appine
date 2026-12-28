@@ -42,11 +42,13 @@ struct guard {
     volatile sig_atomic_t armed; /* the handler reads it on the same thread */
     uint64_t fpcr;               /* the host's FPCR when armed: translated code holds the guest's */
     /* Active Direct Arena fault-recovery context (NULL outside direct-arena Tier 1 runs) and this
-     * thread's active `[arena_base, arena_base + arena_size)` host window. */
+     * thread's active `[arena_base, arena_base + arena_size)` host window + optional sparse high-VA
+     * segment table. */
     const struct appine_arena_guard_ctx *arena;
     struct appine_cpu *arena_cpu;
     uint64_t arena_base;
     uint64_t arena_size;
+    const struct appine_arena_seg_table *arena_segs;
     volatile sig_atomic_t arena_recovered; /* enum appine_arena_recover */
     /* Locks held, innermost last: the first MAX_LOCKS are recorded (nlocks), deeper ones only
      * counted, so that drops still pair with the right holds */
@@ -244,6 +246,54 @@ static void save_arena_ucontext_state(struct appine_cpu *cpu,
     cpu->pc = guest_pc;
 }
 
+/* Async-signal-safe binary search over the sorted active sparse segments for an entry whose
+ * guarded interval `[host_base - guard_bytes, host_base + APPINE_ARENA_SEG_SIZE + guard_bytes)`
+ * contains `host_addr`. Intervals are pairwise disjoint and sorted ascending by `host_base`. */
+static const struct appine_arena_seg_rev *find_arena_seg_rev(
+    const struct appine_arena_seg_table *st, uint64_t host_addr, uint64_t guard_bytes)
+{
+    if (!st)
+        return NULL;
+    uint32_t n = st->active;
+    if (n == 0)
+        return NULL;
+    if (n > APPINE_ARENA_SEG_SLOTS)
+        n = APPINE_ARENA_SEG_SLOTS;
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        uint64_t seg_lo = st->rev[mid].host_base - guard_bytes;
+        if (seg_lo <= host_addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == 0)
+        return NULL;
+    const struct appine_arena_seg_rev *seg = &st->rev[lo - 1];
+    if (host_addr < seg->host_base + APPINE_ARENA_SEG_SIZE + guard_bytes)
+        return seg;
+    return NULL;
+}
+
+/* Resolve the unique host-to-guest shift delta (`arena_base` for Window 0, or `seg->delta` for an
+ * active sparse segment) covering a fast-loop shifted pointer value `host_val`. */
+static bool find_arena_unshift_delta(const struct guard *g, uint64_t host_val, uint64_t guard_bytes,
+                                     uint64_t *out_delta)
+{
+    if (host_val >= g->arena_base - guard_bytes &&
+        host_val < g->arena_base + g->arena_size + guard_bytes) {
+        *out_delta = g->arena_base;
+        return true;
+    }
+    const struct appine_arena_seg_rev *seg = find_arena_seg_rev(g->arena_segs, host_val, guard_bytes);
+    if (seg) {
+        *out_delta = seg->delta;
+        return true;
+    }
+    return false;
+}
+
 /* Attempt to recover a synchronous SIGSEGV/SIGBUS from a direct-arena Tier 1 memory instruction.
  * Returns APPINE_ARENA_RECOVER_FAULT (fault fields populated for APPINE_EXIT_FAULT),
  * APPINE_ARENA_RECOVER_STEP_TIER0 (step one instruction in Tier 0), or APPINE_ARENA_RECOVER_NONE
@@ -262,9 +312,21 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
     if (host_pc < a->cache_start || host_pc >= a->cache_end || ((host_pc - a->cache_start) & 3u))
         return APPINE_ARENA_RECOVER_NONE;
     uint64_t fault_host_addr = (uint64_t)(uintptr_t)info->si_addr;
-    if (fault_host_addr < arena_base - a->guard_bytes ||
-        fault_host_addr >= arena_base + arena_size + a->guard_bytes)
-        return APPINE_ARENA_RECOVER_NONE;
+    uint64_t fault_delta = 0;
+    bool in_interior = false;
+    if (fault_host_addr >= arena_base - a->guard_bytes &&
+        fault_host_addr < arena_base + arena_size + a->guard_bytes) {
+        fault_delta = arena_base;
+        in_interior = fault_host_addr >= arena_base && fault_host_addr < arena_base + arena_size;
+    } else {
+        const struct appine_arena_seg_rev *seg =
+            find_arena_seg_rev(g->arena_segs, fault_host_addr, a->guard_bytes);
+        if (!seg)
+            return APPINE_ARENA_RECOVER_NONE;
+        fault_delta = seg->delta;
+        in_interior = fault_host_addr >= seg->host_base &&
+                      fault_host_addr < seg->host_base + APPINE_ARENA_SEG_SIZE;
+    }
     uint32_t word_off = (uint32_t)((host_pc - a->cache_start) >> 2);
     if (UNLIKELY(a->nmemop_ranges && word_off >= a->memop_min_word && word_off < a->memop_max_word)) {
         for (unsigned i = 0; i < a->nmemop_ranges; i++) {
@@ -305,19 +367,25 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
         uint32_t sh = fx->shifted_mask;
         for (uint32_t bits = sh & UINT32_C(0x7fffffff); bits; bits &= bits - 1) {
             unsigned r = (unsigned)__builtin_ctz(bits);
-            cpu->x[r] -= arena_base;
+            uint64_t d;
+            if (!find_arena_unshift_delta(g, cpu->x[r], a->guard_bytes, &d))
+                return APPINE_ARENA_RECOVER_NONE;
+            cpu->x[r] -= d;
         }
-        if (sh & UINT32_C(0x80000000))
-            cpu->sp -= arena_base;
+        if (sh & UINT32_C(0x80000000)) {
+            uint64_t d;
+            if (!find_arena_unshift_delta(g, cpu->sp, a->guard_bytes, &d))
+                return APPINE_ARENA_RECOVER_NONE;
+            cpu->sp -= d;
+        }
     }
 
-    if (sig == SIGSEGV && fault_host_addr >= arena_base &&
-        fault_host_addr < arena_base + arena_size) {
+    if (sig == SIGSEGV && in_interior) {
         /* Do not clear cpu->excl_size here: an in-arena SIGSEGV on an unmirrorable VMA
-         * (gpu::Mapping, tmpfs, [vvar], Fill, borrowed CoW) is a non-architectural replay
+         * (gpu::Mapping, PrivateFile tmpfs, [vvar], Fill, borrowed CoW) is a non-architectural replay
          * into Tier 0 (arena_step_once), so STXR/STLXR must observe the active reservation.
          * appine_dbt_run() clears excl_size iff soft-MMU translation confirms a real fault. */
-        cpu->fault_addr = fault_host_addr - arena_base;
+        cpu->fault_addr = fault_host_addr - fault_delta;
         cpu->fault_access =
             (e->flags & ARENA_FAULT_WRITE) ? APPINE_ACCESS_WRITE : APPINE_ACCESS_READ;
         cpu->fault_kind = APPINE_FAULT_PAGE;
@@ -504,6 +572,7 @@ static void recover_common(struct guard *g, struct appine_cpu *cpu)
     g->arena_cpu = NULL;
     g->arena_base = 0;
     g->arena_size = 0;
+    g->arena_segs = NULL;
 }
 
 /* After jumping back from the handler: fix any odd dbt_lookup_seq, run shared teardown, and
@@ -565,6 +634,7 @@ enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct ap
                                         void *ctx, struct appine_cpu *cpu,
                                         const struct appine_arena_guard_ctx *arena,
                                         uint64_t arena_base, uint64_t arena_size,
+                                        const struct appine_arena_seg_table *arena_segs,
                                         enum appine_arena_recover *out_arena_status)
 {
     /* Still needed after siglongjmp returns: keep in memory, not only in registers that may be
@@ -587,16 +657,19 @@ enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct ap
     g->depth = 0;
     g->nlocks = 0;
     /* Cache the arena binding across consecutive runs on the same DbtSpace/thread/window (e.g.
-     * tight SVC loops). handler() only reads g->arena/g->arena_cpu/g->arena_base/g->arena_size
-     * while g->armed != 0, and any space switch, window relocation, soft-MMU run (arena == NULL),
-     * detach, or space free updates or clears the cached binding before g->armed is set. */
+     * tight SVC loops). handler() only reads g->arena/g->arena_cpu/g->arena_base/g->arena_size/
+     * g->arena_segs while g->armed != 0, and any space switch, window relocation, segment-table
+     * bind, soft-MMU run (arena == NULL), detach, or space free updates or clears the cached
+     * binding before g->armed is set. */
     if (UNLIKELY((uintptr_t)g->arena != (uintptr_t)arena ||
                  (uintptr_t)g->arena_cpu != (uintptr_t)cpu || g->arena_base != arena_base ||
-                 g->arena_size != arena_size)) {
+                 g->arena_size != arena_size ||
+                 (uintptr_t)g->arena_segs != (uintptr_t)arena_segs)) {
         g->arena = arena;
         g->arena_cpu = cpu;
         g->arena_base = arena_base;
         g->arena_size = arena_size;
+        g->arena_segs = arena_segs;
     }
     __atomic_signal_fence(__ATOMIC_RELEASE);
     g->armed = 1;
@@ -614,13 +687,14 @@ void appine_guard_unbind_arena(const struct appine_arena_guard_ctx *arena)
         g->arena_cpu = NULL;
         g->arena_base = 0;
         g->arena_size = 0;
+        g->arena_segs = NULL;
     }
 }
 
 enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_cpu *), void *ctx,
                                   struct appine_cpu *cpu)
 {
-    return appine_guard_run_arena(fn, ctx, cpu, NULL, 0, 0, NULL);
+    return appine_guard_run_arena(fn, ctx, cpu, NULL, 0, 0, NULL, NULL);
 }
 
 bool appine_guard_armed(void)

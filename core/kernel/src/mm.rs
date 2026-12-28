@@ -2989,6 +2989,202 @@ impl Mm {
     }
 
     #[inline]
+    pub(crate) fn direct_arena_seg_table_ptr(&self) -> *const direct_arena::ArenaSegTable {
+        self.direct_arena
+            .as_ref()
+            .map_or(std::ptr::null(), |a| a.seg_table_ptr())
+    }
+
+    /// Whether guest VA `addr` lies in the high-VA `[vvar]`/`[vdso]` zone (`VDSO_TOP_DIRECT -
+    /// 16 MiB ..`), which stays on Layer 1 `STUB_ARENA_TLB` without `memfd` backing or sparse
+    /// segments.
+    #[inline]
+    fn is_high_vdso_zone(addr: u64) -> bool {
+        addr >= direct_arena::VDSO_TOP_DIRECT.saturating_sub(16 << 20)
+    }
+
+    #[inline]
+    fn vma_eligible_for_sparse_seg(&self, s: u64, v: &Vma) -> bool {
+        !v.reserved()
+            && !v.foreign()
+            && !self.is_vdso_start(s)
+            && !Self::is_high_vdso_zone(s)
+            && v.region.gpu.is_none()
+            && v.fill.is_none()
+            && (v.tmpfs().is_none() || v.backing == Backing::Shared)
+            && mmu_prot(v.prot) != 0
+            && (v.region.arena_backing.is_some()
+                || (v.backing == Backing::Shared && v.file.is_some())
+                || (v.backing == Backing::PrivateFile
+                    && ((v.prot & prot::WRITE == 0 && !v.written.get() && v.file.is_some())
+                        || self.vma_private_file_memfd_eligible(v)))
+                || self.vma_anon_memfd_promotable(v))
+    }
+
+    /// Whether high-VA `128 MiB` segment `seg` overlaps any accessible VMA that cannot be
+    /// zero-copy mirrored into a sparse segment (`PrivateFile` `tmpfs`, `gpu`, `fill`, `foreign`,
+    /// `[vdso]`, or oversized non-`memfd` `PrivateFile`). Keeping such segments unleased routes
+    /// accesses through Layer 1 `STUB_ARENA_TLB` at JIT speed instead of trapping `SIGSEGV` +
+    /// Tier 0 single-stepping on every access.
+    fn sparse_seg_has_unmirrorable_vma(&self, seg: u64) -> bool {
+        let seg_lo = seg << direct_arena::ARENA_SEG_SHIFT;
+        let seg_hi = seg_lo.saturating_add(direct_arena::ARENA_SEG_SIZE);
+        let first = self
+            .vmas
+            .range(..=seg_lo)
+            .next_back()
+            .map_or(seg_lo, |(&s, _)| s);
+        for (&s, v) in self.vmas.range(first..seg_hi) {
+            if s + v.len <= seg_lo {
+                continue;
+            }
+            if mmu_prot(v.prot) != 0 && !self.vma_eligible_for_sparse_seg(s, v) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether high-VA `128 MiB` segment `seg` still overlaps at least one accessible non-vDSO
+    /// VMA in `self.vmas`.
+    fn sparse_seg_has_live_vmas(&self, seg: u64) -> bool {
+        let seg_lo = seg << direct_arena::ARENA_SEG_SHIFT;
+        let seg_hi = seg_lo.saturating_add(direct_arena::ARENA_SEG_SIZE);
+        let first = self
+            .vmas
+            .range(..=seg_lo)
+            .next_back()
+            .map_or(seg_lo, |(&s, _)| s);
+        for (&s, v) in self.vmas.range(first..seg_hi) {
+            if s + v.len <= seg_lo {
+                continue;
+            }
+            if mmu_prot(v.prot) != 0 && !v.foreign() && !self.is_vdso_start(s) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Ensures Layer 2 `128 MiB` sparse high-VA segments covering `[lo, hi)` (clamped to `>=
+    /// arena.size()`) are leased when slots are available (or reclaimable from dead segments).
+    /// Quiesces sibling threads before mutating the shared [`ArenaSegTable`] and bumps
+    /// `arena_generation` on first table allocation. Never demotes on pool exhaustion.
+    fn ensure_sparse_segments_for_range(
+        &mut self,
+        lo: u64,
+        hi: u64,
+        current: Option<&Arc<TaskSync>>,
+    ) -> bool {
+        let Some(arena_size) = self.direct_arena.as_ref().map(|a| a.size()) else {
+            return false;
+        };
+        let lo = lo.max(arena_size);
+        let hi = hi.min(1u64 << VA_BITS);
+        if lo >= hi || Self::is_high_vdso_zone(lo) {
+            return false;
+        }
+        let first_seg = lo >> direct_arena::ARENA_SEG_SHIFT;
+        let last_seg = (hi - 1) >> direct_arena::ARENA_SEG_SHIFT;
+        let mut any_leased = false;
+        let mut quiesced = false;
+        for seg in first_seg..=last_seg {
+            if self
+                .direct_arena
+                .as_ref()
+                .is_some_and(|a| a.has_sparse_seg(seg))
+            {
+                any_leased = true;
+                continue;
+            }
+            if self.sparse_seg_has_unmirrorable_vma(seg) {
+                continue;
+            }
+            let idx = direct_arena::ArenaSegTable::hash_index(seg);
+            if let Some(old_seg) = self
+                .direct_arena
+                .as_ref()
+                .and_then(|a| a.sparse_seg_at_slot(idx))
+                && old_seg != seg
+                && self.sparse_seg_has_live_vmas(old_seg)
+            {
+                // Keep live occupant (thrash-free sticky slot; `seg` stays on Layer 1 Soft-TLB).
+                continue;
+            }
+            if !quiesced {
+                self.quiesce_except(current);
+                quiesced = true;
+            }
+            if let Some(first_table) = self
+                .direct_arena
+                .as_mut()
+                .and_then(|a| a.attach_sparse_seg(seg))
+            {
+                direct_arena::note_layer2_seg_attach();
+                any_leased = true;
+                if first_table {
+                    self.arena_generation.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        any_leased
+    }
+
+    /// Detaches sparse segments overlapping `[lo, hi)` (e.g., on persistent `ENOMEM` host VMA
+    /// pressure during high-VA mirroring), falling back gracefully to Layer 1 Soft-TLB without
+    /// demoting Window 0.
+    fn detach_sparse_segments_in_range(
+        &mut self,
+        lo: u64,
+        hi: u64,
+        current: Option<&Arc<TaskSync>>,
+    ) {
+        let Some(arena_size) = self.direct_arena.as_ref().map(|a| a.size()) else {
+            return;
+        };
+        let lo = lo.max(arena_size);
+        if lo >= hi {
+            return;
+        }
+        if !self
+            .direct_arena
+            .as_ref()
+            .is_some_and(|a| a.has_any_sparse_seg_in(lo, hi))
+        {
+            return;
+        }
+        self.quiesce_except(current);
+        let first_seg = lo >> direct_arena::ARENA_SEG_SHIFT;
+        let last_seg = (hi - 1) >> direct_arena::ARENA_SEG_SHIFT;
+        if let Some(arena) = self.direct_arena.as_mut() {
+            for seg in first_seg..=last_seg {
+                if arena.detach_sparse_seg(seg) {
+                    direct_arena::note_layer2_seg_detach();
+                }
+            }
+        }
+    }
+
+    /// Activates sparse segment(s) eagerly for a `<= EAGER_MAX` accessible high-VA VMA slice
+    /// whose soft-MMU PTEs were already prefilled by `fill_eager` (so subsequent guest accesses
+    /// will not trap into `ensure_arena_mirrored_for`).
+    fn maybe_ensure_sparse_for_eager(&mut self, s: u64, lo: u64, hi: u64) {
+        let Some(arena_size) = self.direct_arena.as_ref().map(|a| a.size()) else {
+            return;
+        };
+        if hi <= arena_size || hi <= lo || hi - lo > EAGER_MAX {
+            return;
+        }
+        if self
+            .vmas
+            .get(&s)
+            .is_some_and(|v| self.vma_eligible_for_sparse_seg(s, v))
+        {
+            self.ensure_sparse_segments_for_range(lo.max(arena_size), hi, None);
+        }
+    }
+
+    #[inline]
     pub(crate) fn arena_last_active_ms(&self) -> u64 {
         self.arena_activity
             .as_ref()
@@ -3382,7 +3578,7 @@ impl Mm {
             || v.foreign()
             || v.region.gpu.is_some()
             || v.fill.is_some()
-            || v.tmpfs().is_some()
+            || (v.tmpfs().is_some() && v.backing != Backing::Shared)
         {
             return None;
         }
@@ -3463,10 +3659,10 @@ impl Mm {
         Some(ops)
     }
 
-    /// Mirrors `[lo, hi)` of VMA `(s, v)` into the Direct Arena with `guest_prot`, respecting
-    /// past-EOF bounds and anonymous CoW lent/borrowed pages. Relieves host `ENOMEM` pressure via
-    /// [`Mm::arena_op_with_relief`] and returns [`ArenaMirrorStatus::OutOfMemory`] if `ENOMEM`
-    /// persists after exhausting all relief.
+    /// Mirrors `[lo, hi)` of VMA `(s, v)` into Window 0 and/or active Layer 2 sparse high-VA
+    /// segments with `guest_prot`, respecting past-EOF bounds and anonymous CoW lent/borrowed
+    /// pages. Relieves host `ENOMEM` pressure via [`Mm::arena_op_with_relief`] and returns
+    /// [`ArenaMirrorStatus::OutOfMemory`] if `ENOMEM` persists after exhausting all relief.
     fn arena_mirror_vma_range(
         &self,
         s: u64,
@@ -3479,11 +3675,44 @@ impl Mm {
             return ArenaMirrorStatus::Skipped;
         };
         let end = s + v.contents_len().min(v.len);
-        let lo = lo.max(s).max(GUARD_BYTES);
-        let hi = hi.min(end).min(arena.usable_end());
+        let lo = lo.max(s);
+        let hi = hi.min(end);
         if lo >= hi {
             return ArenaMirrorStatus::Skipped;
         }
+        let mut mirrored = false;
+        let lo0 = lo.max(GUARD_BYTES);
+        let hi0 = hi.min(arena.usable_end());
+        if lo0 < hi0 {
+            match self.arena_mirror_vma_subrange(s, v, lo0, hi0, guest_prot) {
+                ArenaMirrorStatus::Mirrored => mirrored = true,
+                ArenaMirrorStatus::Skipped => {}
+                ArenaMirrorStatus::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+            }
+        }
+        let lo_hi = lo.max(arena.size());
+        if lo_hi < hi && arena.has_any_sparse_seg_in(lo_hi, hi) {
+            match self.arena_mirror_vma_subrange(s, v, lo_hi, hi, guest_prot) {
+                ArenaMirrorStatus::Mirrored => mirrored = true,
+                ArenaMirrorStatus::Skipped => {}
+                ArenaMirrorStatus::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+            }
+        }
+        if mirrored {
+            ArenaMirrorStatus::Mirrored
+        } else {
+            ArenaMirrorStatus::Skipped
+        }
+    }
+
+    fn arena_mirror_vma_subrange(
+        &self,
+        s: u64,
+        v: &Vma,
+        lo: u64,
+        hi: u64,
+        guest_prot: u32,
+    ) -> ArenaMirrorStatus {
         if mmu_prot(guest_prot) == 0 {
             return ArenaMirrorStatus::from_op(
                 self.arena_op_with_relief(|a| a.unmirror(lo, hi - lo)),
@@ -3538,12 +3767,20 @@ impl Mm {
         }))
     }
 
+    fn handle_arena_mirror_oom(&mut self, lo: u64, hi: u64, current: Option<&Arc<TaskSync>>) {
+        if self.direct_arena.as_ref().is_some_and(|a| lo >= a.size()) {
+            self.detach_sparse_segments_in_range(lo, hi, current);
+        } else {
+            self.demote_direct_arena_on_enomem(current);
+        }
+    }
+
     fn arena_mirror_vma_range_or_demote(&mut self, s: u64, lo: u64, hi: u64, guest_prot: u32) {
         if self.direct_arena.is_some()
             && self.arena_mirror_vma_range(s, &self.vmas[&s], lo, hi, guest_prot)
                 == ArenaMirrorStatus::OutOfMemory
         {
-            self.demote_direct_arena_on_enomem(None);
+            self.handle_arena_mirror_oom(lo, hi, None);
         }
     }
 
@@ -3559,11 +3796,44 @@ impl Mm {
             return ArenaMirrorStatus::Skipped;
         };
         let end = s + v.contents_len().min(v.len);
-        let lo = lo.max(s).max(GUARD_BYTES);
-        let hi = hi.min(end).min(arena.usable_end());
+        let lo = lo.max(s);
+        let hi = hi.min(end);
         if lo >= hi {
             return ArenaMirrorStatus::Skipped;
         }
+        let mut mirrored = false;
+        let lo0 = lo.max(GUARD_BYTES);
+        let hi0 = hi.min(arena.usable_end());
+        if lo0 < hi0 {
+            match self.arena_mirror_present_subrange(s, v, lo0, hi0, guest_prot) {
+                ArenaMirrorStatus::Mirrored => mirrored = true,
+                ArenaMirrorStatus::Skipped => {}
+                ArenaMirrorStatus::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+            }
+        }
+        let lo_hi = lo.max(arena.size());
+        if lo_hi < hi && arena.has_any_sparse_seg_in(lo_hi, hi) {
+            match self.arena_mirror_present_subrange(s, v, lo_hi, hi, guest_prot) {
+                ArenaMirrorStatus::Mirrored => mirrored = true,
+                ArenaMirrorStatus::Skipped => {}
+                ArenaMirrorStatus::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+            }
+        }
+        if mirrored {
+            ArenaMirrorStatus::Mirrored
+        } else {
+            ArenaMirrorStatus::Skipped
+        }
+    }
+
+    fn arena_mirror_present_subrange(
+        &self,
+        s: u64,
+        v: &Vma,
+        lo: u64,
+        hi: u64,
+        guest_prot: u32,
+    ) -> ArenaMirrorStatus {
         let want = mmu_prot(guest_prot);
         if want == 0 {
             return ArenaMirrorStatus::from_op(
@@ -3602,7 +3872,7 @@ impl Mm {
             while run_end < hi && page_prot(run_end) == run_prot {
                 run_end += PAGE_SIZE;
             }
-            match self.arena_mirror_vma_range(s, v, p, run_end, run_prot) {
+            match self.arena_mirror_vma_subrange(s, v, p, run_end, run_prot) {
                 ArenaMirrorStatus::Mirrored => ok = true,
                 ArenaMirrorStatus::Skipped => {}
                 ArenaMirrorStatus::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
@@ -3621,7 +3891,7 @@ impl Mm {
             && self.arena_mirror_present_range(s, &self.vmas[&s], lo, hi, guest_prot)
                 == ArenaMirrorStatus::OutOfMemory
         {
-            self.demote_direct_arena_on_enomem(None);
+            self.handle_arena_mirror_oom(lo, hi, None);
         }
     }
 
@@ -3655,10 +3925,40 @@ impl Mm {
     }
 
     fn arena_mirror_all_vmas(&mut self, current: Option<&Arc<TaskSync>>) {
-        if self.direct_arena.is_none() {
+        let Some(arena_size) = self.direct_arena.as_ref().map(|a| a.size()) else {
             return;
+        };
+        // Activate sparse segments only for high-VA VMAs that already have present PTEs (e.g.,
+        // re-promoted Tier 2 processes or promoted fork children), avoiding wasted slots on
+        // untouched large RW regions.
+        let mut present_high_segs: Vec<u64> = Vec::new();
+        for (&s, v) in &self.vmas {
+            let end = s + v.contents_len().min(v.len);
+            if end <= arena_size || !self.vma_eligible_for_sparse_seg(s, v) {
+                continue;
+            }
+            let mut cur = s.max(arena_size);
+            while cur < end {
+                let p = self.mmu.next_present(cur, end);
+                if p >= end {
+                    break;
+                }
+                let seg = p >> direct_arena::ARENA_SEG_SHIFT;
+                if present_high_segs.last().copied() != Some(seg) {
+                    present_high_segs.push(seg);
+                }
+                cur = (seg + 1) << direct_arena::ARENA_SEG_SHIFT;
+            }
         }
-        let mut oom = false;
+        for seg in present_high_segs {
+            let seg_lo = seg << direct_arena::ARENA_SEG_SHIFT;
+            self.ensure_sparse_segments_for_range(
+                seg_lo,
+                seg_lo.saturating_add(direct_arena::ARENA_SEG_SIZE),
+                current,
+            );
+        }
+        let mut oom_range: Option<(u64, u64)> = None;
         for (&s, v) in &self.vmas {
             let p = if v.pages.is_some() {
                 mmu_prot(v.prot)
@@ -3671,31 +3971,53 @@ impl Mm {
                 && self.arena_mirror_present_range(s, v, s, end, p)
                     == ArenaMirrorStatus::OutOfMemory
             {
-                oom = true;
+                oom_range = Some((s, end));
                 break;
             }
         }
-        if oom {
-            self.demote_direct_arena_on_enomem(current);
+        if let Some((lo, hi)) = oom_range {
+            self.handle_arena_mirror_oom(lo, hi, current);
         }
     }
 
     /// Mirrors present `memfd`-backed CoW `Borrowed` runs overlapping `[lo, hi)` strictly
-    /// read-only (`ro`, never writable) into the active Direct Arena so promoted forked children
-    /// read inherited parent pages at Tier 2 speed with zero RAM duplication.
+    /// read-only (`ro`, never writable) into Window 0 or active Layer 2 sparse high-VA segments
+    /// so promoted forked children read inherited parent pages at Tier 2 speed with zero RAM
+    /// duplication.
     fn arena_mirror_borrowed_range(&self, lo: u64, hi: u64, ro: u32) -> ArenaMirrorStatus {
         let Some(arena) = &self.direct_arena else {
             return ArenaMirrorStatus::Skipped;
         };
         let ro = mmu_prot(ro) & !prot::WRITE;
-        if ro & prot::READ == 0 {
+        if ro & prot::READ == 0 || lo >= hi {
             return ArenaMirrorStatus::Skipped;
         }
-        let lo = lo.max(GUARD_BYTES);
-        let hi = hi.min(arena.usable_end());
-        if lo >= hi {
-            return ArenaMirrorStatus::Skipped;
+        let mut ok = false;
+        let lo0 = lo.max(GUARD_BYTES);
+        let hi0 = hi.min(arena.usable_end());
+        if lo0 < hi0 {
+            match self.arena_mirror_borrowed_subrange(lo0, hi0, ro) {
+                ArenaMirrorStatus::Mirrored => ok = true,
+                ArenaMirrorStatus::Skipped => {}
+                ArenaMirrorStatus::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+            }
         }
+        let lo_hi = lo.max(arena.size());
+        if lo_hi < hi && arena.has_any_sparse_seg_in(lo_hi, hi) {
+            match self.arena_mirror_borrowed_subrange(lo_hi, hi, ro) {
+                ArenaMirrorStatus::Mirrored => ok = true,
+                ArenaMirrorStatus::Skipped => {}
+                ArenaMirrorStatus::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
+            }
+        }
+        if ok {
+            ArenaMirrorStatus::Mirrored
+        } else {
+            ArenaMirrorStatus::Skipped
+        }
+    }
+
+    fn arena_mirror_borrowed_subrange(&self, lo: u64, hi: u64, ro: u32) -> ArenaMirrorStatus {
         let cow = self.cow.borrow();
         let mut ok = false;
         for (b_gva, b_len, b_host, b_region) in cow.borrowed_in(lo, hi) {
@@ -3942,6 +4264,12 @@ impl Mm {
         current: Option<&Arc<TaskSync>>,
     ) -> ArenaMirrorOutcome {
         if status == ArenaMirrorStatus::OutOfMemory {
+            if self.direct_arena.as_ref().is_some_and(|a| page >= a.size()) {
+                self.detach_sparse_segments_in_range(page, page + PAGE_SIZE, current);
+                // Unleased high-VA segments run cleanly via Layer 1 `STUB_ARENA_TLB` without
+                // Tier 0 single-stepping or Window 0 demotion.
+                return ArenaMirrorOutcome::Mirrored;
+            }
             self.demote_direct_arena_on_enomem(current);
             return ArenaMirrorOutcome::NotArena;
         }
@@ -3951,6 +4279,16 @@ impl Mm {
                 .as_ref()
                 .is_some_and(|a| a.is_mirrored_with_prot(page, PAGE_SIZE, need))
         {
+            ArenaMirrorOutcome::Mirrored
+        } else if self.direct_arena.as_ref().is_some_and(|a| page >= a.size())
+            && self.mmu.translate(page, need).is_some()
+        {
+            // A present, permitted high-VA page inside a leased sparse segment failed to mirror
+            // (e.g. unmirrorable backing or non-memfd CoW borrower): detach this sparse segment
+            // so future accesses hit Layer 1 `STUB_ARENA_TLB` at full JIT speed instead of
+            // trapping SIGSEGV + Tier 0 single-stepping on every access.
+            direct_arena::note_layer2_unmirrorable_detach();
+            self.detach_sparse_segments_in_range(page, page + PAGE_SIZE, current);
             ArenaMirrorOutcome::Mirrored
         } else {
             ArenaMirrorOutcome::Unmirrorable
@@ -3963,12 +4301,38 @@ impl Mm {
         need: u32,
         current: Option<&Arc<TaskSync>>,
     ) -> ArenaMirrorOutcome {
-        let Some(usable_end) = self.direct_arena.as_ref().map(|a| a.usable_end()) else {
+        let Some((usable_end, arena_size)) = self
+            .direct_arena
+            .as_ref()
+            .map(|a| (a.usable_end(), a.size()))
+        else {
             return ArenaMirrorOutcome::NotArena;
         };
         let page = addr & !(PAGE_SIZE - 1);
-        if page < GUARD_BYTES || page >= usable_end {
+        if page < GUARD_BYTES || (page >= usable_end && page < arena_size) {
             return ArenaMirrorOutcome::Unmirrorable;
+        }
+        let is_high_va = page >= arena_size;
+        if is_high_va {
+            if Self::is_high_vdso_zone(page) {
+                return ArenaMirrorOutcome::Mirrored;
+            }
+            let eligible = self.vmas.range(..=page).next_back().is_some_and(|(&s, v)| {
+                page < s + v.contents_len().min(v.len) && self.vma_eligible_for_sparse_seg(s, v)
+            });
+            if eligible {
+                self.ensure_sparse_segments_for_range(page, page + PAGE_SIZE, current);
+            }
+            let seg_leased = self
+                .direct_arena
+                .as_ref()
+                .is_some_and(|a| a.has_sparse_seg(page >> direct_arena::ARENA_SEG_SHIFT));
+            if !seg_leased {
+                // High-VA page lives in an unleased segment (pool full, hash collision, or
+                // unmirrorable VMA in an unleased segment): Layer 1 `STUB_ARENA_TLB` resolves it
+                // via Soft-TLB with zero Tier 0 replay needed.
+                return ArenaMirrorOutcome::Mirrored;
+            }
         }
         if self
             .direct_arena
@@ -3989,6 +4353,15 @@ impl Mm {
         {
             return ArenaMirrorOutcome::Mirrored;
         }
+        let (bound_lo, bound_hi) = if is_high_va {
+            let seg_base = page & !(direct_arena::ARENA_SEG_SIZE - 1);
+            (
+                seg_base,
+                seg_base.saturating_add(direct_arena::ARENA_SEG_SIZE),
+            )
+        } else {
+            (GUARD_BYTES, arena.usable_end())
+        };
         let Some((&s, v)) = self.vmas.range(..=page).next_back() else {
             return ArenaMirrorOutcome::Unmirrorable;
         };
@@ -4015,10 +4388,8 @@ impl Mm {
                     return ArenaMirrorOutcome::Unmirrorable;
                 }
                 let ro = Self::read_only(v);
-                let lo = (page & !(LEAF_SPAN - 1)).max(s).max(GUARD_BYTES);
-                let hi = ((page | (LEAF_SPAN - 1)) + 1)
-                    .min(end)
-                    .min(arena.usable_end());
+                let lo = (page & !(LEAF_SPAN - 1)).max(s).max(bound_lo);
+                let hi = ((page | (LEAF_SPAN - 1)) + 1).min(end).min(bound_hi);
                 let status = self.arena_mirror_borrowed_range(lo, hi, ro);
                 return self.finish_arena_mirror(status, page, need, current);
             }
@@ -4056,8 +4427,8 @@ impl Mm {
         } else {
             LEAF_SPAN
         };
-        let lo = (page & !(span - 1)).max(s).max(GUARD_BYTES);
-        let hi = ((page | (span - 1)) + 1).min(end).min(arena.usable_end());
+        let lo = (page & !(span - 1)).max(s).max(bound_lo);
+        let hi = ((page | (span - 1)) + 1).min(end).min(bound_hi);
         let status = self.arena_mirror_present_range(s, v, lo, hi, effective);
         self.finish_arena_mirror(status, page, need, current)
     }
@@ -7252,6 +7623,7 @@ impl Mm {
                 if self.direct_arena.is_some() && added != 0 && added <= EAGER_MAX {
                     let prefill_p = self.vmas[&start].prefill_prot();
                     if prefill_p != 0 {
+                        self.maybe_ensure_sparse_for_eager(start, end, end + added);
                         self.arena_mirror_vma_range_or_demote(start, end, end + added, prefill_p);
                     }
                 }
@@ -7834,6 +8206,7 @@ impl Mm {
             if self.ensure_arena_covers(end.saturating_add(grow)) == ArenaCover::Covered {
                 self.arena_evict_retained(end, grow);
                 if grow <= EAGER_MAX && prefill_p != 0 {
+                    self.maybe_ensure_sparse_for_eager(s, end, end + grow);
                     self.arena_mirror_vma_range_or_demote(s, end, end + grow, prefill_p);
                 }
             }
@@ -8220,6 +8593,7 @@ impl Mm {
                 }
                 if was_none {
                     if eager != 0 {
+                        self.maybe_ensure_sparse_for_eager(s, s, s + eager);
                         self.arena_mirror_present_range_or_demote(s, s, s + eager, eff);
                     }
                 } else {
@@ -10286,6 +10660,7 @@ impl Mm {
     /// the next touch must claim space again, including in other address spaces.
     pub(crate) fn punch_tmpfs(&mut self, ino: u64, offset: u64, end: u64) -> bool {
         let mut changed = false;
+        let mut oom_range: Option<(u64, u64)> = None;
         for (&s, v) in &self.vmas {
             if v.tmpfs().is_none_or(|t| t.ino != ino) {
                 continue;
@@ -10299,11 +10674,24 @@ impl Mm {
                 continue;
             }
             let addr = s + (from - first);
-            unmap_or_clear_superpages(&mut self.mmu, addr, to - from);
+            if !unmap_and_unmirror(
+                &mut self.mmu,
+                self.direct_arena.as_ref(),
+                self.direct_arenas.as_ref(),
+                self.id,
+                addr,
+                to - from,
+            ) && oom_range.is_none()
+            {
+                oom_range = Some((addr, addr + (to - from)));
+            }
             if v.prot & prot::EXEC != 0 {
                 self.code_ranges.push((addr, to - from));
             }
             changed = true;
+        }
+        if let Some((lo, hi)) = oom_range {
+            self.handle_arena_mirror_oom(lo, hi, None);
         }
         self.dirty |= changed;
         changed
@@ -11789,6 +12177,7 @@ impl Mm {
         // unmirrored rather than installing a stale `MAP_PRIVATE` mirror of `fd`.
         let arena_eager = v.arena_eager_len(p);
         if v.region.is_memfd() && arena_eager != 0 {
+            self.maybe_ensure_sparse_for_eager(start, start, start + arena_eager);
             self.arena_mirror_present_range_or_demote(start, start, start + arena_eager, p);
         }
         // Other threads' TLBs may still hold stale translations: release only after the shootdown
@@ -11797,24 +12186,13 @@ impl Mm {
         Ok(())
     }
 
-    /// Whether an anonymous mapping at guest VA `start` should receive `memfd` backing so it can
-    /// be mirrored into Window 0. VMAs placed above the mirrorable Window 0 range (e.g., high-VA
-    /// `[vdso]` or PartitionAlloc/V8 heaps in `arena_sparse_high_va` mode) stay on standard host
-    /// `MAP_PRIVATE | MAP_ANONYMOUS` backing and execute via Hybrid Tier 2's `STUB_ARENA_TLB`.
+    /// Whether an accessible (`prot != 0`) anonymous mapping at guest VA `start` should receive
+    /// `memfd` backing so it can be zero-copy mirrored into Window 0 or a Layer 2 `128 MiB` sparse
+    /// high-VA segment. Only high-VA `[vdso]`/`[vvar]` stays on standard private anonymous memory;
+    /// pure `PROT_NONE` reservations always use [`HostRegion::reserved`] at zero cost.
     #[inline]
     fn arena_prefers_memfd(&self, start: u64) -> bool {
-        if !self.direct_arena_eligible {
-            return false;
-        }
-        let limit = if self.arena_sparse_high_va {
-            self.direct_arena
-                .as_ref()
-                .map_or(direct_arena::MIN_ARENA_SIZE, |a| a.size())
-                .saturating_sub(direct_arena::GUARD_BYTES)
-        } else {
-            direct_arena::max_arena_size().saturating_sub(direct_arena::GUARD_BYTES)
-        };
-        start < limit
+        self.direct_arena_eligible && !Self::is_high_vdso_zone(start)
     }
 
     /// Host memory for a new private anonymous mapping at guest VA `start`: a `PROT_NONE` one is
@@ -12098,16 +12476,24 @@ impl Mm {
                 self.arena_evict_retained(start, v_end - start);
             }
         } else if is_accessible {
+            if self.direct_arena.is_some()
+                && !self.vma_eligible_for_sparse_seg(start, &self.vmas[&start])
+            {
+                self.detach_sparse_segments_in_range(start, v_end, None);
+            }
             if self.ensure_arena_covers(v_end) == ArenaCover::Covered && self.direct_arena.is_some()
             {
                 let status = if eager != 0 && !skip_eager_ro_anon {
+                    self.maybe_ensure_sparse_for_eager(start, start, start + eager);
                     let v = &self.vmas[&start];
                     self.arena_mirror_vma_range(start, v, start, start + eager, prefill_p)
                 } else {
                     ArenaMirrorStatus::Skipped
                 };
                 match status {
-                    ArenaMirrorStatus::OutOfMemory => self.demote_direct_arena_on_enomem(None),
+                    ArenaMirrorStatus::OutOfMemory => {
+                        self.handle_arena_mirror_oom(start, start + eager, None);
+                    }
                     ArenaMirrorStatus::Skipped => {
                         // Ensure a peeked or overlapped retained entry is not left pinned under a
                         // live VMA when eager mirroring is skipped or unmirrorable (e.g. mergeable
@@ -12174,9 +12560,15 @@ impl Mm {
         let eager = v.arena_eager_len(prefill_p);
         self.put_vma(start, v);
         if is_accessible {
+            if self.direct_arena.is_some()
+                && !self.vma_eligible_for_sparse_seg(start, &self.vmas[&start])
+            {
+                self.detach_sparse_segments_in_range(start, end, None);
+            }
             if self.ensure_arena_covers(end) == ArenaCover::Covered {
                 self.arena_evict_retained(start, end - start);
                 if eager != 0 {
+                    self.maybe_ensure_sparse_for_eager(start, start, start + eager);
                     self.arena_mirror_present_range_or_demote(
                         start,
                         start,
@@ -16077,6 +16469,26 @@ impl Mm {
 
     pub(crate) fn mmap_top_for_test(&self) -> u64 {
         self.mmap_top
+    }
+
+    pub(crate) fn arena_sparse_seg_count_for_test(&self) -> usize {
+        self.direct_arena
+            .as_ref()
+            .map_or(0, |a| a.sparse_seg_count())
+    }
+
+    pub(crate) fn arena_has_sparse_seg_for_test(&self, seg: u64) -> bool {
+        self.direct_arena
+            .as_ref()
+            .is_some_and(|a| a.has_sparse_seg(seg))
+    }
+
+    pub(crate) fn arena_generation_for_test(&self) -> u64 {
+        self.arena_generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_arena_sparse_high_va_for_test(&self) -> bool {
+        self.arena_sparse_high_va
     }
 }
 
