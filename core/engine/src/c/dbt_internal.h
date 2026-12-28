@@ -161,9 +161,13 @@ enum { R_CODE, R_CHAIN, R_CHAIN_FWD, R_LOOKUP, R_INTERP, R_SVC, R_KICK, R_UNGROU
 #define STUB_BR_MISS (STUB_RET_MISS + 1)
 #define STUB_ARENA_TLB (STUB_BR_MISS + 1)
 #define TRACE_MAX_STUB_WORDS 9
-/* Worst-case words emitted by emit_arena_tlb_stub() (8 inline sparse seg probe + 2 got_addend +
- * up to 4 T0-offset fixup + 2 adr/b to TO_ARENA_TLB + 4 metadata words). */
+/* Worst-case words emitted by emit_arena_tlb_stub():
+ * - GPR base: 8 inline sparse seg probe + 2 got_addend + up to 4 T0-offset fixup + 2 adr/b to
+ *   TO_ARENA_TLB + 4 metadata words = 20 words.
+ * - SP_HOST base: skips inline sparse seg probe (SP is < 4 GiB in compact layout; rare high-VA
+ *   stacks go straight to center-island Layer 1 TO_ARENA_TLB): 9 words (T2) or 11 words (T1). */
 #define ARENA_TLB_STUB_MAX_WORDS 20
+#define ARENA_TLB_SP_STUB_MAX_WORDS 11
 
 /* The most words one stub takes: a link stub takes 5 words (6 when the pc does not fit in 48
  * bits), an exit stub 4 (5), a refill stub 5 */
@@ -1380,6 +1384,8 @@ struct stub {
     int32_t offset;
     unsigned bytes;
     bool write;
+    bool is_sp;  /* STUB_ARENA_TLB on SP (incl. M_PRE in T0): skip Layer 2 sparse-segment probe */
+    bool dst_t1; /* STUB_ARENA_TLB on SP_HOST: deliver host(SP) in T1 and preserve live T2 */
     unsigned fail;
     uint8_t base_reg;
     /* The number of branches jumping to this stub and the position of one of them (filled in when

@@ -1169,6 +1169,9 @@ fn exec(
         // The peak resident memory is kept across execve: sample once before replacing the
         // address space (before marking execed)
         g.sample_rss_at_exec(&cx.mm());
+        if !cx.task.vfork.get() {
+            cx.mm().note_fork_exec();
+        }
         // A program found through an overlay (by the walk at execution, or the node or open file
         // it was run through, or as the removed overlay program of the process whose exe it was
         // run through) is recorded by its overlay node

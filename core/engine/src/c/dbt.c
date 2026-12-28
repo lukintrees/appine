@@ -117,18 +117,36 @@ static void emit_refill_stub(struct xlate *x, const struct stub *s)
  * thread has no Layer 2 sparse high-VA segments so JIT probes never need a NULL check. */
 static const struct appine_arena_seg_table empty_arena_seg_table;
 
+/* Emit the center-island `TO_ARENA_TLB` call + 4 metadata words. When `resume_target` is NULL,
+ * execution resumes immediately after the 4 metadata words (`resume = 4`). */
+static void emit_arena_tlb_call(struct xlate *x, const struct stub *s, unsigned base,
+                                const uint32_t *resume_target)
+{
+    if (base != T0)
+        emit(x, enc_mov(T0, base));
+    emit(x, enc_adr(T1, 8));
+    emit_to_routine(x, TO_ARENA_TLB);
+    intptr_t resume = resume_target ? (resume_target - here(x)) : 4;
+    emit(x, (uint32_t)resume << REFILL_RESUME_SHIFT | s->fail << REFILL_REASON_SHIFT |
+                (s->bytes - 1));
+    emit(x, (uint32_t)s->pc);
+    emit(x, (uint32_t)(s->pc >> 32));
+    emit(x, ((uint32_t)s->offset & 0x00ffffffu) | (s->write ? (1u << 31) : 0u));
+}
+
 /*
  * Out-of-arena Sparse Segment + Soft-TLB fallback stub for Hybrid Tier 2 (STUB_ARENA_TLB):
  * Entered on `bic T1, base_reg, ARENA_MASK; cbnz T1, stub` when a guest VA lies outside
  * `[0, arena_size)` (e.g., high-VA PartitionAlloc, V8 sandbox, `[vvar]`, kernel VA, or TBI0
- * tagged pointer). First probes the 128 x 128 MiB XOR-hashed sparse segment table in
+ * tagged pointer). For non-SP bases, probes the 128 x 128 MiB XOR-hashed sparse segment table in
  * `cpu->dbt_arena_segs` (8 NZCV-free instructions using only T1/T2, preserving `base_reg` and
  * `M_PRE`'s `T0`), rejoining the native hardware-MMU `[T2, #imm]` access immediately on hit
  * (where outer `±64 KiB` segment guards catch any cross-segment `|imm| <= 32 KiB` straddle).
- * On segment miss, validates `[base_reg + offset, base_reg + offset + bytes)` via the shared
- * center-island `TO_ARENA_TLB` routine (4 KiB Soft-TLB + `d->refill[write]` on miss), computes
- * `T2 = addend + base_reg`, and branches back to `s->resume`. Strictly NZCV-free and preserves
- * all guest registers.
+ * On segment miss (or directly for `s->is_sp`), validates `[base_reg + offset, base_reg + offset +
+ * bytes)` via the shared center-island `TO_ARENA_TLB` routine (4 KiB Soft-TLB + `d->refill[write]`
+ * on miss), computes `T2 = addend + base_reg` (or `T1 = addend + base_reg` while preserving live
+ * `T2` via `cpu->dbt_groups[7]` when `s->dst_t1`), and branches back to `s->resume`. Strictly
+ * NZCV-free and preserves all guest registers.
  */
 static void emit_arena_tlb_stub(struct xlate *x, const struct stub *s)
 {
@@ -137,6 +155,26 @@ static void emit_arena_tlb_stub(struct xlate *x, const struct stub *s)
         s->offset < -(1 << 23) || s->offset >= (1 << 23))
         appine_guard_fail();
     unsigned base = s->base_reg;
+    if (s->is_sp) {
+        /* SP is < 4 GiB in compact layout; skip the 10-word inline sparse-segment probe and
+         * route rare high-VA stacks straight to center-island Layer 1 TO_ARENA_TLB (8-9 words for
+         * T2, or 11 words when preserving a live non-SP host base in T2 via dbt_groups[7]). */
+        size_t save_off = offsetof(struct appine_cpu, dbt_groups) + 7 * 8;
+        if (s->dst_t1)
+            emit(x, enc_str_x(T2, CTX, save_off));
+        emit_arena_tlb_call(x, s, base, NULL);
+        if (s->dst_t1) {
+            emit(x, enc_add_lsl(T1, base, T2, 0));
+            emit(x, enc_ldr_x(T2, CTX, save_off));
+        } else if (base == T0 && s->offset != 0) {
+            emit(x, enc_add_lsl(T2, T2, T0, 0));
+            emit_add_const(x, T2, T2, -(int64_t)s->offset);
+        } else {
+            emit(x, enc_add_lsl(T2, base, T2, 0));
+        }
+        emit(x, enc_b((intptr_t)s->resume - (intptr_t)here(x)));
+        return;
+    }
     /* Layer 2 fast path: inline 128 x 128 MiB sparse segment table probe (10 words, 0 spills). */
     uint32_t *seg_miss = dbt_emit_arena_seg_probe(x, base, T1, T2);
     uint32_t *got_addend = here(x);
@@ -154,16 +192,7 @@ static void emit_arena_tlb_stub(struct xlate *x, const struct stub *s)
 
     /* Layer 1 fallback: shared center-island Soft-TLB + d->refill[write] (6-7 words). */
     patch_local(x, seg_miss, here(x));
-    if (base != T0)
-        emit(x, enc_mov(T0, base));
-    emit(x, enc_adr(T1, 8));
-    emit_to_routine(x, TO_ARENA_TLB);
-    intptr_t resume = resume_target - here(x);
-    emit(x, (uint32_t)resume << REFILL_RESUME_SHIFT | s->fail << REFILL_REASON_SHIFT |
-                (s->bytes - 1));
-    emit(x, (uint32_t)s->pc);
-    emit(x, (uint32_t)(s->pc >> 32));
-    emit(x, ((uint32_t)s->offset & 0x00ffffffu) | (s->write ? (1u << 31) : 0u));
+    emit_arena_tlb_call(x, s, base, resume_target);
 }
 
 /* Emit deduplicated immutable .rodata literal pool (largest widths first so 8B/4B literals can

@@ -18762,6 +18762,72 @@ fn direct_arena_layer2_sparse_segments_guard_and_memops() {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct TestSparseWin {
+    raw: *mut libc::c_void,
+    total: usize,
+    host_base: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl TestSparseWin {
+    fn new() -> Self {
+        const GUARD: usize = 64 << 10;
+        let total = appine_engine::ARENA_SEG_SIZE as usize + 2 * GUARD;
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw, libc::MAP_FAILED);
+        Self {
+            raw,
+            total,
+            host_base: raw as u64 + GUARD as u64,
+        }
+    }
+
+    fn mirror_fd(&self, rel: u64, len: usize, fd: i32, off: i64, prot: libc::c_int) {
+        let ptr = unsafe {
+            libc::mmap(
+                (self.host_base + rel) as *mut libc::c_void,
+                len,
+                prot,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                off,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+    }
+
+    fn reset_prot_none(&self, rel: u64, len: usize) {
+        let ptr = unsafe {
+            libc::mmap(
+                (self.host_base + rel) as *mut libc::c_void,
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TestSparseWin {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.raw, self.total) };
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn direct_arena_layer2_sparse_fast_loops_and_traces() {
@@ -18774,72 +18840,13 @@ fn direct_arena_layer2_sparse_fast_loops_and_traces() {
     appine_engine::install_fault_guard();
 
     const WIN_4G: u64 = 4 << 30;
-    const GUARD: usize = 64 << 10;
     const WIN0_STACK: u64 = 0x2000_0000;
     const SEG_A_GVA: u64 = 0x08_0000_0000;
     const SEG_B_GVA: u64 = 0x50_0000_0000;
 
-    struct SparseWin {
-        raw: *mut libc::c_void,
-        total: usize,
-        host_base: u64,
-    }
-    impl SparseWin {
-        fn new() -> Self {
-            let total = ARENA_SEG_SIZE as usize + 2 * GUARD;
-            let raw = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    total,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                    -1,
-                    0,
-                )
-            };
-            assert_ne!(raw, libc::MAP_FAILED);
-            Self {
-                raw,
-                total,
-                host_base: raw as u64 + GUARD as u64,
-            }
-        }
-        fn mirror_fd(&self, rel: u64, len: usize, fd: i32, off: i64, prot: libc::c_int) {
-            let ptr = unsafe {
-                libc::mmap(
-                    (self.host_base + rel) as *mut libc::c_void,
-                    len,
-                    prot,
-                    libc::MAP_SHARED | libc::MAP_FIXED,
-                    fd,
-                    off,
-                )
-            };
-            assert_ne!(ptr, libc::MAP_FAILED);
-        }
-        fn reset_prot_none(&self, rel: u64, len: usize) {
-            let ptr = unsafe {
-                libc::mmap(
-                    (self.host_base + rel) as *mut libc::c_void,
-                    len,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
-                    -1,
-                    0,
-                )
-            };
-            assert_ne!(ptr, libc::MAP_FAILED);
-        }
-    }
-    impl Drop for SparseWin {
-        fn drop(&mut self) {
-            unsafe { libc::munmap(self.raw, self.total) };
-        }
-    }
-
     let win = DirectArenaReservation::reserve_sized(WIN_4G as usize);
-    let seg_a = SparseWin::new();
-    let seg_b = SparseWin::new();
+    let seg_a = TestSparseWin::new();
+    let seg_b = TestSparseWin::new();
 
     let mut seg_table = Box::new(ArenaSegTable::new());
     let mut rev = Vec::new();
@@ -19147,6 +19154,202 @@ fn direct_arena_layer2_sparse_fast_loops_and_traces() {
             interps_before2,
             "{regs:?} variant high-VA trace must have 0 exits_interp"
         );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn direct_arena_sp_t1_preserves_heap_base_and_high_va_sp_stub() {
+    use appine_engine::{ARENA_SEG_SHIFT, ArenaSeg, ArenaSegRev, ArenaSegTable};
+
+    let _g = lock_pool();
+    if !Dbt::is_supported() || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != PAGE_SIZE as i64 {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    const WIN_4G: u64 = 4 << 30;
+    const WIN0_STACK: u64 = 0x2000_0000;
+    const SEG_A_GVA: u64 = 0x08_0000_0000;
+    // Intentionally NOT in seg_table so SP exercises the slim `is_sp` STUB_ARENA_TLB ->
+    // center-island Layer 1 TO_ARENA_TLB path (both 8-word M_PRE T0 and 11-word dst_t1).
+    const HIGH_SP_GVA: u64 = 0x40_0000_0000;
+
+    let win = DirectArenaReservation::reserve_sized(WIN_4G as usize);
+    let seg_a = TestSparseWin::new();
+    let mut seg_table = Box::new(ArenaSegTable::new());
+    let tag_a = SEG_A_GVA >> ARENA_SEG_SHIFT;
+    let delta_a = seg_a.host_base.wrapping_sub(SEG_A_GVA);
+    seg_table.slots[ArenaSegTable::hash_index(tag_a)] = ArenaSeg {
+        tag: tag_a,
+        delta: delta_a,
+    };
+    seg_table.rev[0] = ArenaSegRev {
+        host_base: seg_a.host_base,
+        delta: delta_a,
+    };
+    seg_table.active = 1;
+
+    let stack_win0 = SharedMemfd::new(c"da-sp-t1-w0", 1);
+    let stack_high = SharedMemfd::new(c"da-sp-t1-hi", 1);
+    let heap_mem = SharedMemfd::new(c"da-sp-t1-heap", 1);
+
+    let rw_host = libc::PROT_READ | libc::PROT_WRITE;
+    win.mirror_fd(WIN0_STACK, PAGE_SIZE as usize, stack_win0.fd, 0, rw_host);
+    seg_a.mirror_fd(0, PAGE_SIZE as usize, heap_mem.fd, 0, rw_host);
+
+    let write_u64 = |ptr: *mut u8, off: usize, val: u64| unsafe {
+        ptr.add(off).cast::<u64>().write_volatile(val);
+    };
+    let read_u64 = |ptr: *mut u8, off: usize| unsafe { ptr.add(off).cast::<u64>().read_volatile() };
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let mut g = Guest::new();
+        let rw = prot::READ | prot::WRITE;
+        unsafe {
+            g.mmu
+                .map(WIN0_STACK, stack_win0.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(SEG_A_GVA, heap_mem.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+            g.mmu
+                .map(HIGH_SP_GVA, stack_high.page_non_null(0), PAGE_SIZE, rw)
+                .unwrap();
+        }
+
+        let space = DbtSpace::new(0, regs).unwrap();
+        let mut dbt = Dbt::attach(&space, 0).unwrap();
+        assert!(unsafe { dbt.set_arena(win.base, WIN_4G) });
+        assert!(unsafe { dbt.set_arena_segs(&*seg_table) });
+
+        // 1. Interleaved high-VA heap base x0 + Window 0 [sp, #imm] spills/reloads (single & pair)
+        //    execute SP off T1 without evicting x0 from T2, and a stack load overwriting x0
+        //    invalidates t2_base_reg before the subsequent [x0, #0] load.
+        write_u64(heap_mem.page_ptr(0), 0, 0x1111_0000_0000_0001);
+        write_u64(heap_mem.page_ptr(0), 8, 0x2222_0000_0000_0002);
+        write_u64(heap_mem.page_ptr(0), 16, 0);
+        write_u64(heap_mem.page_ptr(0), 0x100, 0x9999_8888_7777_6666);
+        write_u64(stack_win0.page_ptr(0), 32, SEG_A_GVA + 0x100);
+
+        let prog1 = CODE;
+        g.code(
+            prog1,
+            &[
+                0xf940_0003, // ldr x3, [x0, #0]       (caches x0 in T2, span covers [0, 24))
+                0xf900_03e3, // str x3, [sp, #0]       (SP-on-T1, preserves T2)
+                0xf940_0404, // ldr x4, [x0, #8]       (reuses T2)
+                0xa901_13e3, // stp x3, x4, [sp, #16]  (pair SP-on-T1, preserves T2)
+                0xa941_1be5, // ldp x5, x6, [sp, #16]  (pair SP-on-T1, preserves T2)
+                0x8b06_00a7, // add x7, x5, x6
+                0xf900_0807, // str x7, [x0, #16]      (reuses T2)
+                0xf940_13e0, // ldr x0, [sp, #32]      (SP-on-T1 overwrites x0 -> kills T2!)
+                0xf940_0008, // ldr x8, [x0, #0]       (must read from SEG_A_GVA + 0x100)
+                SVC,
+            ],
+        );
+        let interps0 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog1;
+            st.sp = WIN0_STACK;
+            st.x[0] = SEG_A_GVA;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().x[3], 0x1111_0000_0000_0001);
+        assert_eq!(g.cpu.state().x[4], 0x2222_0000_0000_0002);
+        assert_eq!(
+            read_u64(heap_mem.page_ptr(0), 16),
+            0x3333_0000_0000_0003,
+            "{regs:?} interleaved SP-on-T1 corrupted T2 heap store"
+        );
+        assert_eq!(
+            g.cpu.state().x[8],
+            0x9999_8888_7777_6666,
+            "{regs:?} stack reload of x0 failed to invalidate cached T2 base"
+        );
+        assert_eq!(
+            dbt.stats().exits_interp,
+            interps0,
+            "{regs:?} Window 0 SP-on-T1 must not exit to Tier 0"
+        );
+
+        // 2. High-VA SP (>= 4 GiB, not in seg_table) with M_PRE prologue + interleaved SP-on-T1
+        //    stub saving/restoring live T2 across TO_ARENA_TLB via cpu->dbt_groups[7].
+        let prog2 = CODE + 0x80;
+        g.code(
+            prog2,
+            &[
+                0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!  (slim 8-word is_sp T0 stub)
+                0xd280_001d, // movz x29, #0
+                0xd280_001e, // movz x30, #0
+                0xf940_0003, // ldr x3, [x0, #0]           (caches high-VA x0 in T2)
+                0xf900_0be3, // str x3, [sp, #16]          (11-word dst_t1 stub saves/restores T2)
+                0xf940_0404, // ldr x4, [x0, #8]           (verifies T2 survived dst_t1 stub!)
+                0xf940_0be5, // ldr x5, [sp, #16]          (reads back high-VA stack slot)
+                0xa8c1_7bfd, // ldp x29, x30, [sp], #16    (restores x29, x30, sp)
+                SVC,
+            ],
+        );
+        let interps1 = dbt.stats().exits_interp;
+        {
+            let st = g.cpu.state_mut();
+            st.pc = prog2;
+            st.sp = HIGH_SP_GVA + 0x100;
+            st.x[0] = SEG_A_GVA;
+            st.x[29] = 0xdead_beef_1111_2222;
+            st.x[30] = 0xcafe_babe_3333_4444;
+        }
+        assert_eq!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 });
+        assert_eq!(g.cpu.state().sp, HIGH_SP_GVA + 0x100);
+        assert_eq!(g.cpu.state().x[29], 0xdead_beef_1111_2222);
+        assert_eq!(g.cpu.state().x[30], 0xcafe_babe_3333_4444);
+        assert_eq!(g.cpu.state().x[3], 0x1111_0000_0000_0001);
+        assert_eq!(g.cpu.state().x[4], 0x2222_0000_0000_0002);
+        assert_eq!(g.cpu.state().x[5], 0x1111_0000_0000_0001);
+        assert_eq!(
+            read_u64(stack_high.page_ptr(0), 0x100),
+            0x1111_0000_0000_0001
+        );
+        assert_eq!(
+            dbt.stats().exits_interp,
+            interps1,
+            "{regs:?} high-VA SP slim stub + dst_t1 must stay in JIT with 0 exits_interp"
+        );
+
+        // 3. Exact fault precision when SP-on-T1 hits an unmapped page (both Window 0 PROT_NONE
+        //    and unmapped high-VA SP) while high-VA x0 is live in T2.
+        let prog3 = CODE + 0x100;
+        g.code(
+            prog3,
+            &[
+                0xf940_0003, // ldr x3, [x0, #0]   (caches x0 in T2)
+                0xf900_03e3, // str x3, [sp, #0]   (SP-on-T1 faults here!)
+                SVC,
+            ],
+        );
+        for fault_sp in [WIN0_STACK + PAGE_SIZE, HIGH_SP_GVA + PAGE_SIZE] {
+            {
+                let st = g.cpu.state_mut();
+                st.pc = prog3;
+                st.sp = fault_sp;
+                st.x[0] = SEG_A_GVA;
+                st.x[3] = 0;
+            }
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Fault {
+                    addr: fault_sp,
+                    access: Access::Write,
+                    kind: FaultKind::Page,
+                },
+                "{regs:?} SP-on-T1 unmapped store at {fault_sp:#x} must report exact fault"
+            );
+            assert_eq!(g.cpu.state().pc, prog3 + 4);
+            assert_eq!(g.cpu.state().sp, fault_sp);
+            assert_eq!(g.cpu.state().x[0], SEG_A_GVA);
+            assert_eq!(g.cpu.state().x[3], 0x1111_0000_0000_0001);
+        }
     }
 }
 

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1356,6 +1356,109 @@ impl MirrorMap {
         }
         err
     }
+
+    /// Ensures `[lo, end)` is mirrored with at least host protection `hp`: skips sub-intervals
+    /// already covering `hp` (`(old_hp & hp) == hp`, never downgrading existing RW mirrors on read
+    /// faults), upgrades existing `shared` mirrors in-place via `mprotect` (falling back to
+    /// `map_gap` on `HostError`), and calls `map_gap` only for unmirrored holes (or non-shared
+    /// upgrades). Caller guarantees `[host_base + lo, host_base + end)` lies inside the active
+    /// window/segment and the underlying VMA backing has not been replaced without a prior
+    /// `unmirror`.
+    fn ensure_mirrored_range(
+        &self,
+        host_base: u64,
+        lo: u64,
+        end: u64,
+        hp: libc::c_int,
+        shared: bool,
+        mut map_gap: impl FnMut(u64, u64) -> ArenaOpResult,
+    ) -> ArenaOpResult {
+        let overlaps: Vec<(u64, u64, libc::c_int)> = {
+            let map = self.intervals.borrow();
+            let first = map.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+            map.range(first..end)
+                .filter(|&(&s, &(e, _))| e > lo && s < end)
+                .map(|(&s, &(e, old_hp))| (s, e, old_hp))
+                .collect()
+        };
+        let mut cur = lo;
+        let mut err = ArenaOpResult::Ok;
+        for (s, e, old_hp) in overlaps {
+            let ov_lo = cur.max(s);
+            let ov_hi = end.min(e);
+            if cur < ov_lo {
+                let res = map_gap(cur, ov_lo);
+                if res == ArenaOpResult::OutOfMemory {
+                    return ArenaOpResult::OutOfMemory;
+                }
+                err = combine_arena_err(err, res);
+            }
+            if ov_lo < ov_hi && (old_hp & hp) != hp {
+                let res = if shared {
+                    // SAFETY: `[host_base + ov_lo, host_base + ov_hi)` is a currently mirrored
+                    // sub-interval inside this active window/segment and `hp` never grants EXEC.
+                    let pr = unsafe {
+                        host_mprotect_checked(
+                            (host_base + ov_lo) as *mut libc::c_void,
+                            (ov_hi - ov_lo) as usize,
+                            hp,
+                        )
+                    };
+                    match pr {
+                        ArenaOpResult::Ok => {
+                            self.note(ov_lo, ov_hi, hp);
+                            ArenaOpResult::Ok
+                        }
+                        ArenaOpResult::HostError => map_gap(ov_lo, ov_hi),
+                        other => other,
+                    }
+                } else {
+                    map_gap(ov_lo, ov_hi)
+                };
+                if res == ArenaOpResult::OutOfMemory {
+                    return ArenaOpResult::OutOfMemory;
+                }
+                err = combine_arena_err(err, res);
+            }
+            cur = cur.max(ov_hi);
+        }
+        if cur < end {
+            let res = map_gap(cur, end);
+            if res == ArenaOpResult::OutOfMemory {
+                return ArenaOpResult::OutOfMemory;
+            }
+            err = combine_arena_err(err, res);
+        }
+        err
+    }
+}
+
+/// Host fd-mirroring parameters shared across Window 0 and Layer 2 sparse segment helpers.
+#[derive(Clone, Copy)]
+struct FdMirror {
+    fd: i32,
+    offset: u64,
+    hp: libc::c_int,
+    shared: bool,
+}
+
+impl FdMirror {
+    #[inline]
+    fn at_delta(self, delta: u64) -> Self {
+        Self {
+            offset: self.offset + delta,
+            ..self
+        }
+    }
+
+    #[inline]
+    fn mmap_flags(self) -> libc::c_int {
+        if self.shared {
+            libc::MAP_SHARED | libc::MAP_FIXED
+        } else {
+            libc::MAP_PRIVATE | libc::MAP_FIXED
+        }
+    }
 }
 
 /// One leased `128 MiB` host segment slot (flanked by exclusive `±64 KiB` `PROT_NONE` guards
@@ -1381,41 +1484,39 @@ impl SparseSegLease {
         true
     }
 
-    fn mirror_fd_rel(
-        &self,
-        rel_lo: u64,
-        len: u64,
-        fd: i32,
-        fd_offset: u64,
-        hp: libc::c_int,
-        shared: bool,
-    ) -> ArenaOpResult {
+    fn mirror_fd_rel(&self, rel_lo: u64, len: u64, spec: FdMirror) -> ArenaOpResult {
         if take_injected_enomem() {
             return ArenaOpResult::OutOfMemory;
         }
         let target = (self.host_base + rel_lo) as *mut libc::c_void;
-        let flags = if shared {
-            libc::MAP_SHARED | libc::MAP_FIXED
-        } else {
-            libc::MAP_PRIVATE | libc::MAP_FIXED
-        };
         // SAFETY: `[self.host_base + rel_lo, self.host_base + rel_lo + len)` lies inside this
-        // `128 MiB` segment slot, `fd` is valid, and `hp` never grants EXEC.
+        // `128 MiB` segment slot, `spec.fd` is valid, and `spec.hp` never grants EXEC.
         let ptr = unsafe {
             libc::mmap(
                 target,
                 len as usize,
-                hp,
-                flags,
-                fd,
-                fd_offset as libc::off_t,
+                spec.hp,
+                spec.mmap_flags(),
+                spec.fd,
+                spec.offset as libc::off_t,
             )
         };
         if ptr == libc::MAP_FAILED {
             return arena_err_from_os();
         }
-        self.mirrored.note(rel_lo, rel_lo + len, hp);
+        self.mirrored.note(rel_lo, rel_lo + len, spec.hp);
         ArenaOpResult::Ok
+    }
+
+    fn ensure_mirrored_fd_rel(&self, rel_lo: u64, len: u64, spec: FdMirror) -> ArenaOpResult {
+        self.mirrored.ensure_mirrored_range(
+            self.host_base,
+            rel_lo,
+            rel_lo + len,
+            spec.hp,
+            spec.shared,
+            |a, b| self.mirror_fd_rel(a, b - a, spec.at_delta(a - rel_lo)),
+        )
     }
 }
 
@@ -1721,8 +1822,10 @@ impl ArenaLease {
 
     /// Mirrors `[gva, gva + len)` from `fd` at `fd_offset` into Window 0 (`[GUARD_BYTES, size -
     /// GUARD_BYTES)`) or any active Layer 2 `128 MiB` sparse high-VA segment (`gva >= size`).
+    /// Always overwrites the target range (safe even when replacing a different `(fd, offset)`).
     /// Returns [`ArenaOpResult::OutOfMemory`] when host `mmap` fails with `ENOMEM` so the caller
     /// can relieve `vm.max_map_count` pressure and retry.
+    #[cfg(test)]
     pub(crate) fn mirror_fd(
         &self,
         gva: u64,
@@ -1732,41 +1835,96 @@ impl ArenaLease {
         guest_prot: u32,
         shared: bool,
     ) -> ArenaOpResult {
+        let hp = Self::host_prot(guest_prot);
+        let spec = FdMirror {
+            fd,
+            offset: fd_offset,
+            hp,
+            shared,
+        };
+        self.mirror_fd_impl(gva, len, spec, false)
+    }
+
+    /// Ensures `[gva, gva + len)` of an unchanged VMA backing `(fd, fd_offset)` is mirrored with
+    /// at least `guest_prot`: skips sub-intervals already covering `guest_prot`, upgrades `shared`
+    /// mirrors in-place via `mprotect`, and calls `mmap(MAP_FIXED)` only on unmirrored gaps.
+    /// Caller must have already `unmirror`ed any prior backing at `[gva, gva + len)`.
+    pub(crate) fn ensure_mirrored_fd(
+        &self,
+        gva: u64,
+        len: u64,
+        fd: i32,
+        fd_offset: u64,
+        guest_prot: u32,
+        shared: bool,
+    ) -> ArenaOpResult {
+        let hp = Self::host_prot(guest_prot);
+        let spec = FdMirror {
+            fd,
+            offset: fd_offset,
+            hp,
+            shared,
+        };
+        self.mirror_fd_impl(gva, len, spec, true)
+    }
+
+    fn mirror_fd_impl(
+        &self,
+        gva: u64,
+        len: u64,
+        spec: FdMirror,
+        incremental: bool,
+    ) -> ArenaOpResult {
         if len == 0 || !gva.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
             return ArenaOpResult::OutOfBounds;
         }
         let Some(end) = gva.checked_add(len) else {
             return ArenaOpResult::OutOfBounds;
         };
-        let hp = Self::host_prot(guest_prot);
-        if hp == 0 {
+        if spec.hp == 0 {
             return self.unmirror(gva, len);
         }
         if gva >= self.size {
-            return self.mirror_fd_sparse(gva, end, fd, fd_offset, hp, shared);
+            return self.mirror_fd_sparse(gva, end, spec, incremental);
         }
         if gva < GUARD_BYTES || end > self.usable_end() {
             return ArenaOpResult::OutOfBounds;
         }
+        if incremental {
+            self.mirrored.ensure_mirrored_range(
+                self.base,
+                gva,
+                end,
+                spec.hp,
+                spec.shared,
+                |a, b| self.mirror_fd_win0(a, b, spec.at_delta(a - gva)),
+            )
+        } else {
+            self.mirror_fd_win0(gva, end, spec)
+        }
+    }
+
+    fn mirror_fd_win0(&self, gva: u64, end: u64, spec: FdMirror) -> ArenaOpResult {
+        let len = end - gva;
         let target = (self.base + gva) as *mut libc::c_void;
-        if shared {
+        if spec.shared {
             let is_hit = self
                 .retained
                 .borrow()
                 .get(&gva)
-                .is_some_and(|e| e.len == len && e.fd == fd && e.fd_offset == fd_offset);
+                .is_some_and(|e| e.len == len && e.fd == spec.fd && e.fd_offset == spec.offset);
             if is_hit {
                 // Keep the entry tracked in `retained` until `mprotect` succeeds; on failure we
                 // fall through to `evict_retained_overlapping` so the mapping is never left
                 // untracked in the arena.
                 // SAFETY: `[target, target + len)` is a live retained `MAP_SHARED` mapping inside
-                // this lease's usable interior and `hp` never grants EXEC.
-                let rc = unsafe { libc::mprotect(target, len as usize, hp) };
+                // this lease's usable interior and `spec.hp` never grants EXEC.
+                let rc = unsafe { libc::mprotect(target, len as usize, spec.hp) };
                 if rc == 0 {
                     let removed = self.retained.borrow_mut().remove(&gva).unwrap();
                     *self.retained_bytes.borrow_mut() -= removed.len;
                     drop(removed.owner);
-                    self.mirrored.note(gva, end, hp);
+                    self.mirrored.note(gva, end, spec.hp);
                     return ArenaOpResult::Ok;
                 }
             }
@@ -1778,27 +1936,22 @@ impl ArenaLease {
         if take_injected_enomem() {
             return ArenaOpResult::OutOfMemory;
         }
-        let flags = if shared {
-            libc::MAP_SHARED | libc::MAP_FIXED
-        } else {
-            libc::MAP_PRIVATE | libc::MAP_FIXED
-        };
         // SAFETY: `[self.base + gva, self.base + end)` lies within this lease's usable interior,
-        // `fd` is a valid descriptor supplied by the caller, and `hp` never grants EXEC.
+        // `spec.fd` is a valid descriptor supplied by the caller, and `spec.hp` never grants EXEC.
         let ptr = unsafe {
             libc::mmap(
                 target,
                 len as usize,
-                hp,
-                flags,
-                fd,
-                fd_offset as libc::off_t,
+                spec.hp,
+                spec.mmap_flags(),
+                spec.fd,
+                spec.offset as libc::off_t,
             )
         };
         if ptr == libc::MAP_FAILED {
             return arena_err_from_os();
         }
-        self.mirrored.note(gva, end, hp);
+        self.mirrored.note(gva, end, spec.hp);
         ArenaOpResult::Ok
     }
 
@@ -1806,10 +1959,8 @@ impl ArenaLease {
         &self,
         gva: u64,
         end: u64,
-        fd: i32,
-        fd_offset: u64,
-        hp: libc::c_int,
-        shared: bool,
+        spec: FdMirror,
+        incremental: bool,
     ) -> ArenaOpResult {
         let segs = self.sparse_segs.borrow();
         if segs.is_empty() {
@@ -1824,14 +1975,12 @@ impl ArenaLease {
             let chunk_end = end.min(seg_base.saturating_add(ARENA_SEG_SIZE));
             let idx = ArenaSegTable::hash_index(seg_tag);
             if let Some(seg) = segs.get(&idx).filter(|s| s.guest_seg == seg_tag) {
-                let res = seg.mirror_fd_rel(
-                    cur - seg_base,
-                    chunk_end - cur,
-                    fd,
-                    fd_offset + (cur - gva),
-                    hp,
-                    shared,
-                );
+                let sub = spec.at_delta(cur - gva);
+                let res = if incremental {
+                    seg.ensure_mirrored_fd_rel(cur - seg_base, chunk_end - cur, sub)
+                } else {
+                    seg.mirror_fd_rel(cur - seg_base, chunk_end - cur, sub)
+                };
                 if res == ArenaOpResult::Ok {
                     any = true;
                 } else {
@@ -2270,6 +2419,48 @@ pub(crate) enum AcquirePolicy {
     /// Prefers sleeping victims idle `>= EVICT_MIN_IDLE_MS`, falling back to the coldest sleeping
     /// owner overall before giving up.
     Grow,
+}
+
+/// Minimum forked child Tier 2 promotions (with zero `fork + exec` children) before a Tier 2
+/// parent is recognized as a Zygote / ForkServer and fast-tracks subsequent children directly into
+/// `direct_arena_eligible`.
+const FORK_FAST_TRACK_MIN_PROMOTES: u32 = 2;
+
+/// Per-parent tracker distinguishing pure Zygote / ForkServer parents (whose forked children
+/// promote to Tier 2 without `execve`) from `fork + exec` parents (`sh`, `make`). Once a Tier 2
+/// parent has promoted at least [`FORK_FAST_TRACK_MIN_PROMOTES`] forked children and observed zero
+/// `fork + exec` children, new non-`vfork` children fast-track directly into
+/// `direct_arena_eligible` when pool headroom is available—joining the parent's warm Tier 2
+/// `CodeGroup` without a Tier 1 bridge.
+pub(crate) struct ForkArenaStats {
+    promoted: AtomicU32,
+    execed: AtomicU32,
+}
+
+impl ForkArenaStats {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            promoted: AtomicU32::new(0),
+            execed: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_promoted(&self) {
+        self.promoted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn note_execed(&self) {
+        self.execed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn should_fast_track(&self) -> bool {
+        self.promoted.load(Ordering::Relaxed) >= FORK_FAST_TRACK_MIN_PROMOTES
+            && self.execed.load(Ordering::Relaxed) == 0
+    }
 }
 
 /// Per-`Kernel` (BKL-only) tracker of live `Mm`s currently holding Direct Arena leases, enabling
@@ -8087,7 +8278,8 @@ mod tests {
         assert!(mm.direct_arena_seg_table_ptr().is_null());
 
         // 2. Eager activation: mprotect(RW) on <= 1 MiB (256 KiB) slice immediately activates
-        //    sparse segment and mirrors it RO (untouched anon), upgrading to RW on write fault.
+        //    sparse segment and mirrors it RW eagerly via `probe_writes` (eliminating first-write
+        //    traps while keeping untouched anon merge parity via `finish_write_probe`).
         let eager_addr = BASE_SANDBOX;
         let eager_len = 256 << 10;
         let gen_before = mm.arena_generation_for_test();
@@ -8100,10 +8292,14 @@ mod tests {
             "first sparse segment must bump arena_generation"
         );
         assert!(
-            mm.arena_is_mirrored_with_prot_for_test(eager_addr, eager_len, prot::READ),
-            "eager <= 1 MiB high-VA slice must be mirrored RO"
+            mm.arena_is_mirrored_with_prot_for_test(
+                eager_addr,
+                eager_len,
+                prot::READ | prot::WRITE
+            ),
+            "eager <= 1 MiB high-VA slice must be mirrored RW via probe_writes"
         );
-        // Write fault upgrades the sparse segment mirror to RW.
+        // Subsequent try_fault_in / ensure_arena_mirrored stay idempotent.
         assert!(mm.try_fault_in(eager_addr, prot::WRITE).unwrap());
         assert_eq!(
             mm.ensure_arena_mirrored(eager_addr, prot::WRITE),
@@ -8473,5 +8669,351 @@ mod tests {
         drop(machine);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(st, crate::ExitStatus::Exited(0), "guest failed: {st:?}");
+    }
+
+    #[test]
+    fn ensure_mirrored_fd_skips_covered_upgrades_via_mprotect_and_preserves_rw() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !host_page_eligible() {
+            return;
+        }
+        let rw = prot::READ | prot::WRITE;
+        let mut lease = ArenaLease::try_acquire(MIN_ARENA_SIZE).expect("4 GiB lease");
+
+        // Exercise both Window 0 and a Layer 2 high-VA sparse segment.
+        let seg_gva = 0x50_0000_0000u64;
+        assert_eq!(
+            lease.attach_sparse_seg(seg_gva >> ARENA_SEG_SHIFT),
+            Some(true)
+        );
+        let seg_host = unsafe {
+            let tbl = &*lease.seg_table_ptr();
+            let idx = ArenaSegTable::hash_index(seg_gva >> ARENA_SEG_SHIFT);
+            seg_gva.wrapping_add(tbl.slots[idx].delta)
+        };
+
+        for (base_gva, host_ptr) in [
+            (0x2000_0000u64, lease.base() + 0x2000_0000),
+            (seg_gva, seg_host),
+        ] {
+            let f = filled_memfd(c"da-ensure-mirror", 0x3c, 4);
+            let raw = f.as_raw_fd();
+            // 1. Mirror pages 0..2 RO via ensure_mirrored_fd.
+            assert_eq!(
+                lease.ensure_mirrored_fd(base_gva, 2 * PAGE_SIZE, raw, 0, prot::READ, true),
+                ArenaOpResult::Ok
+            );
+            assert!(lease.is_mirrored_with_prot(base_gva, 2 * PAGE_SIZE, prot::READ));
+            assert!(!lease.is_mirrored_with_prot(base_gva, PAGE_SIZE, rw));
+            assert_eq!(unsafe { (host_ptr as *const u8).read_volatile() }, 0x3c);
+
+            // 2. Extend over pages 0..4 with RW: pages 0..2 upgrade in-place via mprotect (no
+            //    mmap), pages 2..4 map the unmirrored gap.
+            assert_eq!(
+                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, rw, true),
+                ArenaOpResult::Ok
+            );
+            assert!(lease.is_mirrored_with_prot(base_gva, 4 * PAGE_SIZE, rw));
+            unsafe {
+                (host_ptr as *mut u8).write_volatile(0x77);
+                ((host_ptr + 3 * PAGE_SIZE) as *mut u8).write_volatile(0x88);
+            }
+
+            // 3. A subsequent read-only ensure_mirrored_fd over the already-RW range MUST NOT
+            //    downgrade existing RW mirrors to RO!
+            assert_eq!(
+                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, prot::READ, true),
+                ArenaOpResult::Ok
+            );
+            assert!(
+                lease.is_mirrored_with_prot(base_gva, 4 * PAGE_SIZE, rw),
+                "read ensure_mirrored_fd at {base_gva:#x} must not downgrade existing RW mirrors"
+            );
+            unsafe {
+                (host_ptr as *mut u8).write_volatile(0x99);
+            }
+            assert_eq!(unsafe { (host_ptr as *const u8).read_volatile() }, 0x99);
+
+            // 4. Unmirror middle page 1 and re-ensure pages 0..4 RW: fills only the hole cleanly.
+            assert_eq!(
+                lease.unmirror(base_gva + PAGE_SIZE, PAGE_SIZE),
+                ArenaOpResult::Ok
+            );
+            assert!(!lease.is_mirrored(base_gva + PAGE_SIZE, PAGE_SIZE));
+            assert_eq!(
+                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, rw, true),
+                ArenaOpResult::Ok
+            );
+            assert!(lease.is_mirrored_with_prot(base_gva, 4 * PAGE_SIZE, rw));
+            assert_eq!(
+                unsafe { ((host_ptr + PAGE_SIZE) as *const u8).read_volatile() },
+                0x3c
+            );
+        }
+
+        drop(lease);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn mprotect_prot_none_to_rw_arms_probe_writes_without_write_fault() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        let owners = new_owners();
+        let (mm_rc, _space) = new_arena_mm_sized(&owners, MIN_ARENA_SIZE);
+        let rw = prot::READ | prot::WRITE;
+        let base = mm_rc.borrow().direct_arena_base();
+
+        // 1. Window 0 PROT_NONE reservation -> mprotect(RW) of <= EAGER_MAX slice arms
+        //    `probe_writes` and mirrors RW immediately (zero first-write trap!).
+        let win0_res = 0x2400_0000u64;
+        let small_len = 64 << 10;
+        let large_len = 2 << 20; // > EAGER_MAX (1 MiB)
+        {
+            let mut mm = mm_rc.borrow_mut();
+            mm.mmap(
+                win0_res,
+                8 << 20,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED | flags::MAP_NORESERVE,
+                None,
+            )
+            .unwrap();
+            mm.mprotect(win0_res, small_len, rw).unwrap();
+            assert!(
+                mm.vma_probe_writes_for_test(win0_res),
+                "isolated <= EAGER_MAX PROT_NONE->RW commit must arm probe_writes"
+            );
+            assert!(
+                mm.arena_is_mirrored_with_prot_for_test(win0_res, small_len, rw),
+                "probed PROT_NONE->RW commit must be eagerly mirrored RW"
+            );
+            // Direct arena write succeeds without calling try_fault_in!
+            unsafe {
+                ((base + win0_res) as *mut u64).write_volatile(0x1234_5678_9abc_def0);
+            }
+
+            // 2. > EAGER_MAX must NOT arm probe_writes and must NOT eagerly mirror RO!
+            let big_addr = win0_res + (2 << 20);
+            mm.mprotect(big_addr, large_len, rw).unwrap();
+            assert!(
+                !mm.vma_probe_writes_for_test(big_addr),
+                "> EAGER_MAX PROT_NONE->RW commit must not arm probe_writes"
+            );
+            assert!(
+                !mm.arena_is_mirrored_for_test(big_addr, PAGE_SIZE),
+                "non-probed writable anon commit must skip eager RO mirroring"
+            );
+
+            // 3. Two adjacent isolated commits where the first is untouched: the second sees an
+            //    unwritten mergeable neighbor, so it must NOT arm probe_writes (preserving Linux
+            //    anon_vma merge parity) and skips eager RO mirroring.
+            let adj_a = win0_res + (5 << 20);
+            let adj_b = adj_a + small_len;
+            mm.mprotect(adj_a, small_len, rw).unwrap();
+            assert!(mm.vma_probe_writes_for_test(adj_a));
+            mm.mprotect(adj_b, small_len, rw).unwrap();
+            assert!(
+                !mm.vma_probe_writes_for_test(adj_b),
+                "commit adjacent to unwritten mergeable anon VMA must not arm probe_writes"
+            );
+        }
+
+        // 4. Fork CoW isolation: the direct-written `win0_res` slice is detected via
+        //    `host_write_observed()` and demoted to RO on fork; child write isolates parent.
+        let child_rc = mm_rc.borrow_mut().fork().expect("fork");
+        {
+            let mm = mm_rc.borrow();
+            assert!(
+                !mm.arena_is_mirrored_with_prot_for_test(win0_res, PAGE_SIZE, rw),
+                "direct-written probed commit must demote to RO in parent on fork"
+            );
+            let mut pbuf = [0u8; 8];
+            mm.read(UserSlice::new(win0_res, 8), &mut pbuf).unwrap();
+            assert_eq!(u64::from_le_bytes(pbuf), 0x1234_5678_9abc_def0);
+        }
+        {
+            let child = child_rc.borrow_mut();
+            let mut cbuf = [0u8; 8];
+            child.read(UserSlice::new(win0_res, 8), &mut cbuf).unwrap();
+            assert_eq!(u64::from_le_bytes(cbuf), 0x1234_5678_9abc_def0);
+            assert!(child.cow_break(win0_res));
+            child
+                .write(
+                    UserSlice::new(win0_res, 8),
+                    &0xdead_beef_cafe_babeu64.to_le_bytes(),
+                )
+                .unwrap();
+        }
+        {
+            let mm = mm_rc.borrow();
+            let mut pbuf = [0u8; 8];
+            mm.read(UserSlice::new(win0_res, 8), &mut pbuf).unwrap();
+            assert_eq!(
+                u64::from_le_bytes(pbuf),
+                0x1234_5678_9abc_def0,
+                "parent page must remain isolated after child CoW break"
+            );
+        }
+
+        drop(child_rc);
+        drop(mm_rc);
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn fork_promotable_skips_tier1_dbt_and_zygote_fast_tracks() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        // Build a 1-page executable memfd with a trivial `svc #0` block.
+        let code_f = filled_memfd(c"da-fork-dbt-code", 0, 1);
+        let svc_word = 0xd400_0001u32.to_le_bytes();
+        let wrote = unsafe {
+            libc::pwrite(
+                code_f.as_raw_fd(),
+                svc_word.as_ptr() as *const libc::c_void,
+                svc_word.len(),
+                0,
+            )
+        };
+        assert_eq!(wrote, 4);
+
+        let dir =
+            std::env::temp_dir().join(format!("appine-da-fork-dbt-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(crate::dbt_cache::DbtDiskCache::new(dir.clone()));
+
+        let owners = new_owners();
+        let groups: crate::mm::CodeGroups = crate::cell::RefCell::new(Vec::new());
+        let parent_rc = Rc::new(RefCell::new(Mm::new()));
+        let code_va = 0x1000_0000u64;
+        {
+            let mut p = parent_rc.borrow_mut();
+            p.enable_direct_arena_layout();
+            p.set_layout(8 << 20);
+            p.mmap(
+                code_va,
+                PAGE_SIZE,
+                prot::READ | prot::EXEC,
+                flags::MAP_PRIVATE | flags::MAP_FIXED,
+                Some((code_f.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            p.set_vma_trust_for_test(code_va, (77, 1001, 0), (0x55aa, PAGE_SIZE));
+            let pcs = p
+                .code_space_with_arenas(&groups, Some(&cache), Some(&owners))
+                .expect("parent Tier 2 space");
+            assert!(pcs.space.uses_arena());
+            // Drain parent's Tier 2 disk loads (no files on disk yet).
+            assert_eq!(p.take_disk_loads().map(|d| d.sources.len()), Some(1));
+        }
+
+        // 1. Unpromoted `arena_promotable` fork child #1: skips Tier 1 `.dbt` disk loads AND
+        //    live/teardown Tier 1 `.dbt` persistence!
+        let child0 = parent_rc.borrow_mut().fork().expect("fork child 0");
+        {
+            let mut c = child0.borrow_mut();
+            assert!(c.is_arena_promotable());
+            assert!(!c.is_direct_arena_eligible());
+            assert!(c.is_fork_promotion_pending());
+            let cs = c
+                .code_space_with_arenas(&groups, Some(&cache), Some(&owners))
+                .expect("child 0 transient Tier 1 space");
+            assert!(!cs.space.uses_arena());
+            assert!(
+                c.take_disk_loads().is_none(),
+                "fork-promotable child must skip Tier 1 .dbt disk loads"
+            );
+            assert!(
+                c.live_disk_persist_snapshot().is_none(),
+                "fork-promotable child must skip Tier 1 .dbt live persistence"
+            );
+            // Translate + run one block in the transient Tier 1 space so it would have persisted
+            // if not suppressed.
+            let mut cpu = unsafe { appine_engine::Cpu::new(c.mmu()) };
+            let mut dbt = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            cpu.state_mut().pc = code_va;
+            assert_eq!(dbt.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+        }
+        drop(child0);
+        // Zero Tier 1 `.dbt` files written on child 0 exit!
+        let dbt_count = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("dbt"))
+            .count();
+        assert_eq!(
+            dbt_count, 0,
+            "exiting unpromoted fork-promotable child must persist 0 Tier 1 .dbt files"
+        );
+
+        // 2. Promote two forked children (#1 and #2): parent's ForkArenaStats reaches
+        //    `promoted == 2 && execed == 0`, enabling Zygote/ForkServer fast-track for child #3!
+        let child1 = parent_rc.borrow_mut().fork().expect("fork child 1");
+        {
+            let mut c = child1.borrow_mut();
+            assert!(c.is_arena_promotable());
+            let _ = c
+                .code_space_with_arenas(&groups, Some(&cache), Some(&owners))
+                .unwrap();
+            let now = monotonic_ms();
+            c.set_arena_activity_for_test(FORK_PROMOTE_EXITS, now, 1);
+            assert!(c.try_promote_direct_arena(&owners, None, now));
+        }
+        let child2 = parent_rc.borrow_mut().fork().expect("fork child 2");
+        {
+            let mut c = child2.borrow_mut();
+            // After only 1 promotion, threshold (2) is not yet reached -> still lazy promotable.
+            assert!(c.is_arena_promotable());
+            let _ = c
+                .code_space_with_arenas(&groups, Some(&cache), Some(&owners))
+                .unwrap();
+            let now = monotonic_ms();
+            c.set_arena_activity_for_test(FORK_PROMOTE_EXITS, now, 1);
+            assert!(c.try_promote_direct_arena(&owners, None, now));
+        }
+
+        // Child #3 must fast-track directly into Tier 2 (`direct_arena_eligible`, NOT lazy)!
+        let child3 = parent_rc.borrow_mut().fork().expect("fork child 3");
+        {
+            let mut c = child3.borrow_mut();
+            assert!(
+                c.is_direct_arena_eligible(),
+                "third Zygote/ForkServer child must fast-track directly to Tier 2"
+            );
+            assert!(!c.is_arena_promotable());
+            assert!(!c.is_fork_promotion_pending());
+            let cs = c
+                .code_space_with_arenas(&groups, Some(&cache), Some(&owners))
+                .expect("fast-tracked child Tier 2 space");
+            assert!(cs.space.uses_arena());
+        }
+
+        // 3. Once any child calls `note_fork_exec()` (simulating `fork + exec`), fast-tracking
+        //    disables immediately and child #4 reverts to normal lazy `arena_promotable`.
+        child3.borrow().note_fork_exec();
+        let child4 = parent_rc.borrow_mut().fork().expect("fork child 4");
+        {
+            let c = child4.borrow();
+            assert!(
+                !c.is_direct_arena_eligible(),
+                "parent that saw fork+exec must disable Zygote fast-track"
+            );
+            assert!(c.is_arena_promotable());
+        }
+
+        drop(child4);
+        drop(child3);
+        drop(child2);
+        drop(child1);
+        drop(parent_rc);
+        let _ = std::fs::remove_dir_all(&dir);
+        trim_idle_superblocks();
     }
 }

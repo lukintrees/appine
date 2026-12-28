@@ -1842,6 +1842,11 @@ pub struct Mm {
     /// Whether this address space has previously held a Direct Arena lease (reversibly evicted
     /// owners count as warm immediately upon waking).
     arena_ever_attached: bool,
+    /// Shared per-parent fork-vs-exec tracker for Zygote / ForkServer Tier 2 fast-tracking.
+    fork_arena_stats: Option<Arc<direct_arena::ForkArenaStats>>,
+    /// Parent's [`direct_arena::ForkArenaStats`] inherited across `Mm::fork` so child promotion or
+    /// `execve` feeds back into the parent's fast-track decision.
+    parent_fork_stats: Option<Arc<direct_arena::ForkArenaStats>>,
     /// Whether this address space may contain any Direct Arena `memfd`-backed `PrivateFile` VMAs.
     has_private_file_memfds: bool,
     /// Host helper PID when this address space runs under the Native Execution Backend.
@@ -1959,12 +1964,23 @@ impl Mm {
             arena_created_ms: 0,
             arena_next_promote_ms: 0,
             arena_ever_attached: false,
+            fork_arena_stats: None,
+            parent_fork_stats: None,
             has_private_file_memfds: false,
             native_pid: None,
             native_maps: BTreeMap::new(),
             native_unmap_tombstones: std::collections::VecDeque::new(),
             native_ovl_holds: HashMap::new(),
             native_next_hold_id: 0,
+        }
+    }
+
+    /// Records that this forked address space executed `execve` (non-`vfork`), disabling
+    /// Zygote/ForkServer Direct Arena fast-tracking on its parent so `fork + exec` workloads
+    /// (`sh`, `make`) stay zero-overhead.
+    pub(crate) fn note_fork_exec(&self) {
+        if let Some(stats) = &self.parent_fork_stats {
+            stats.note_execed();
         }
     }
 
@@ -3325,6 +3341,9 @@ impl Mm {
         if self.direct_arena.is_none() {
             return false;
         }
+        if from_fork && let Some(stats) = &self.parent_fork_stats {
+            stats.note_promoted();
+        }
         #[cfg(test)]
         if from_fork {
             direct_arena::note_fork_promotion_for_test();
@@ -3729,7 +3748,7 @@ impl Mm {
             for op in ops {
                 let step_ok = match op.prot {
                     Some(p) => match self.arena_op_with_relief(|a| {
-                        a.mirror_fd(
+                        a.ensure_mirrored_fd(
                             op.start,
                             op.len,
                             fd,
@@ -3763,7 +3782,7 @@ impl Mm {
             };
         }
         ArenaMirrorStatus::from_op(self.arena_op_with_relief(|a| {
-            a.mirror_fd(lo, hi - lo, fd, base_fd_off, guest_prot, shared)
+            a.ensure_mirrored_fd(lo, hi - lo, fd, base_fd_off, guest_prot, shared)
         }))
     }
 
@@ -4040,9 +4059,9 @@ impl Mm {
                     run_end += PAGE_SIZE;
                 }
                 let fd_off = base_fd_off + (p - b_gva);
-                match self
-                    .arena_op_with_relief(|a| a.mirror_fd(p, run_end - p, fd, fd_off, ro, true))
-                {
+                match self.arena_op_with_relief(|a| {
+                    a.ensure_mirrored_fd(p, run_end - p, fd, fd_off, ro, true)
+                }) {
                     ArenaOpResult::Ok => ok = true,
                     ArenaOpResult::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
                     ArenaOpResult::OutOfBounds | ArenaOpResult::HostError => {}
@@ -4506,12 +4525,22 @@ impl Mm {
             .collect()
     }
 
+    /// Whether a Tier 1 space should skip `.dbt` disk loads and persistence because this address
+    /// space is a transient fork child awaiting promotion into its parent's Tier 2 `CodeGroup`.
+    #[inline]
+    fn skips_tier1_disk_cache(&self, uses_arena: bool) -> bool {
+        !uses_arena && self.is_fork_promotion_pending()
+    }
+
     fn persist_after_unlock(
         &self,
         space: &Arc<appine_engine::DbtSpace>,
         regs: appine_engine::DbtRegs,
         final_sources: impl Iterator<Item = DiskSource>,
     ) {
+        if self.skips_tier1_disk_cache(regs.uses_arena()) {
+            return;
+        }
         if let Some(cache) = &self.disk_cache
             && cache.enqueue_persist(space, regs, final_sources)
             && !with_deferred(|u| u.disk_cache = Some(cache.clone()))
@@ -4525,6 +4554,9 @@ impl Mm {
     pub(crate) fn live_disk_persist_snapshot(&self) -> Option<crate::dbt_cache::LiveSpaceSnapshot> {
         let _ = self.disk_cache.as_ref()?;
         if let Some(group) = &self.code_group {
+            if self.skips_tier1_disk_cache(group.regs.uses_arena()) {
+                return None;
+            }
             let sources: Vec<DiskSource> = group.disk_sources.borrow().iter().copied().collect();
             if sources.is_empty() {
                 return None;
@@ -4535,6 +4567,9 @@ impl Mm {
                 sources,
             })
         } else if let Some(cs) = &self.code_space {
+            if self.skips_tier1_disk_cache(cs.space.uses_arena()) {
+                return None;
+            }
             let sources: Vec<DiskSource> = self.disk_code_sources().collect();
             if sources.is_empty() {
                 return None;
@@ -4632,6 +4667,13 @@ impl Mm {
         let (Some(cs), Some(cache)) = (&self.code_space, &self.disk_cache) else {
             return;
         };
+        // Unpromoted fork children (`arena_promotable`) only stay on Tier 1 briefly before
+        // `execve`ing away or promoting into the parent's Tier 2 `CodeGroup`. Skip Tier 1 `.dbt`
+        // registration and disk loading so they never map a duplicate Tier 1 `.dbt` image or
+        // pollute the store with transient Tier 1 cache files.
+        if self.skips_tier1_disk_cache(cs.space.uses_arena()) {
+            return;
+        }
         if let Some(group) = &self.code_group {
             let has_rwx_file = self.vmas.values().any(Vma::is_rwx_private_file);
             let ranges = group.ranges.borrow();
@@ -5709,8 +5751,14 @@ impl Mm {
                     return Ok(false);
                 }
             }
-            if write && (present || len > PAGE_SIZE) {
-                return Ok(self.mmu.protect_shared(page, len, flags).is_ok());
+            if write
+                && (present || len > PAGE_SIZE)
+                && self.mmu.protect_shared(page, len, flags).is_err()
+            {
+                return Ok(false);
+            }
+            if self.direct_arena.is_some() && v.backing == Backing::Shared && t.tmpfs.is_some() {
+                self.arena_mirror_vma_range(s, v, page, page + len, flags);
             }
             return Ok(true);
         }
@@ -8403,6 +8451,58 @@ impl Mm {
         error.map_or(Ok(()), Err)
     }
 
+    /// Arms `probe_writes` on a single-VMA `mprotect(PROT_NONE -> RW)` commit of an unwritten,
+    /// non-growsdown, non-CoW anonymous span `<= EAGER_MAX` using the same neighbor rule as
+    /// `Mm::map`, so soft-MMU PTEs and Direct Arena mirrors install writable in one shot without
+    /// a first-write `SIGSEGV` + second `mmap(MAP_FIXED)`.
+    fn maybe_arm_mprotect_write_probe(&self, addr: u64, end: u64, prot: u32) {
+        if mmu_prot(prot) & prot::WRITE == 0 {
+            return;
+        }
+        let mut iter = self.vmas.range(addr..end);
+        let Some((&s, v)) = iter.next() else {
+            return;
+        };
+        let can_observe_write = if v.region.is_memfd() {
+            !v.droppable
+        } else {
+            anon_pagemap().is_some()
+        };
+        if iter.next().is_some()
+            || mmu_prot(v.prot) != 0
+            || v.backing != Backing::Anonymous
+            || v.written.get()
+            || v.growsdown
+            || v.len > EAGER_MAX
+            || !can_observe_write
+            || !self.cow.borrow().cow_ranges(s, s + v.len).is_empty()
+        {
+            return;
+        }
+        let neighbor_may_merge = |n: &Vma| {
+            n.backing == Backing::Anonymous && mmu_prot(n.prot) == mmu_prot(prot) && n.prot == prot
+        };
+        let left = self
+            .vmas
+            .range(..s)
+            .next_back()
+            .filter(|&(&ls, l)| ls + l.len == s && neighbor_may_merge(l))
+            .map(|(_, l)| l);
+        let right = self
+            .vmas
+            .get(&(s + v.len))
+            .filter(|r| neighbor_may_merge(r));
+        let inherits_anon_vma = v.has_anon_vma.get()
+            || left.is_some_and(|l| l.has_anon_vma.get() || l.was_written())
+            || right.is_some_and(|r| r.has_anon_vma.get() || r.was_written());
+        if inherits_anon_vma || (left.is_none() && right.is_none()) {
+            if inherits_anon_vma {
+                v.has_anon_vma.set(true);
+            }
+            v.probe_writes.set(true);
+        }
+    }
+
     /// Gives `[addr, end)`, which is fully mapped, permissions `prot`.
     fn set_protection(&mut self, addr: u64, end: u64, prot: u32) -> Result<(), Errno> {
         self.room_for(self.splits(&[addr, end]))?;
@@ -8443,6 +8543,7 @@ impl Mm {
         if demote {
             self.demote_direct_arena();
         }
+        self.maybe_arm_mprotect_write_probe(addr, end, prot);
         let vdso = self.vdso_range();
         let grouped = self.code_group.is_some();
         let track_arena =
@@ -8490,7 +8591,9 @@ impl Mm {
                     loop_err = Some(e);
                     break;
                 }
-                let effective = if (v.backing == Backing::Anonymous && !v.written.get())
+                let effective = if (v.backing == Backing::Anonymous
+                    && !v.written.get()
+                    && !v.probe_writes.get())
                     || v.tracks_memfd_private_write()
                 {
                     new & !prot::WRITE
@@ -8575,9 +8678,12 @@ impl Mm {
                 if self.direct_arena.is_none() {
                     break;
                 }
-                let (len, eff, eager) = {
+                let (len, eff, eager, skip_eager_ro_anon) = {
                     let v = &self.vmas[&s];
-                    let eff = if (v.backing == Backing::Anonymous && !v.written.get())
+                    let defer_anon_write = v.backing == Backing::Anonymous
+                        && !v.written.get()
+                        && !v.probe_writes.get();
+                    let eff = if defer_anon_write
                         || v.tracks_memfd_private_write()
                         || v.pages.is_some()
                     {
@@ -8585,14 +8691,15 @@ impl Mm {
                     } else {
                         new_p
                     };
-                    (v.len, eff, v.arena_eager_len(eff))
+                    let skip_ro = defer_anon_write && new_p & prot::WRITE != 0;
+                    (v.len, eff, v.arena_eager_len(eff), skip_ro)
                 };
                 if new_p == 0 {
                     self.arena_unmirror(s, len);
                     continue;
                 }
                 if was_none {
-                    if eager != 0 {
+                    if eager != 0 && !skip_eager_ro_anon {
                         self.maybe_ensure_sparse_for_eager(s, s, s + eager);
                         self.arena_mirror_present_range_or_demote(s, s, s + eager, eff);
                     }
@@ -10305,9 +10412,21 @@ impl Mm {
             && self.mmap_top <= direct_arena::max_arena_size()
         {
             let now_ms = direct_arena::monotonic_ms();
-            child.arena_promotable = true;
+            let parent_stats = self
+                .fork_arena_stats
+                .get_or_insert_with(|| Arc::new(direct_arena::ForkArenaStats::new()))
+                .clone();
+            child.parent_fork_stats = Some(parent_stats.clone());
             child.arena_created_ms = now_ms;
             child.arena_activity = Some(Arc::new(ArenaActivity::new(now_ms)));
+            if self.direct_arena.is_some()
+                && parent_stats.should_fast_track()
+                && direct_arena::has_newborn_headroom(self.target_arena_size())
+            {
+                child.direct_arena_eligible = true;
+            } else {
+                child.arena_promotable = true;
+            }
         }
         child.fills = self.fills;
         child.has_private_file_memfds = self.has_private_file_memfds;
@@ -14429,10 +14548,15 @@ impl LendingPlan {
                 .map_err(|_| Errno::ENOMEM)?;
         }
         let runs = &self.parent_runs.runs;
+        let has_arena = parent.direct_arena.is_some();
+        let mut pending_prot: Option<(u64, u64, u32)> = None;
         for (i, &(s, page, host, len)) in runs.iter().enumerate() {
             let ro = Mm::read_only(&parent.vmas[&s]);
             // SAFETY: these runs contain only pages owned by the parent VMA.
             if unsafe { cow_map_shared(&parent.mmu, page, host, len, ro) }.is_err() {
+                if let Some((plo, phi, pro)) = pending_prot.take() {
+                    parent.arena_protect(plo, phi - plo, pro);
+                }
                 // The failed run may have changed a prefix before reaching the next leaf.
                 for &(s, page, _, len) in &runs[..=i] {
                     let full = mmu_prot(parent.vmas[&s].prot);
@@ -14442,7 +14566,21 @@ impl LendingPlan {
                 }
                 return Err(Errno::ENOMEM);
             }
-            parent.arena_protect(page, len, ro);
+            if has_arena {
+                match pending_prot {
+                    Some((plo, phi, pro)) if phi == page && pro == ro => {
+                        pending_prot = Some((plo, page + len, pro));
+                    }
+                    Some((plo, phi, pro)) => {
+                        parent.arena_protect(plo, phi - plo, pro);
+                        pending_prot = Some((page, page + len, ro));
+                    }
+                    None => pending_prot = Some((page, page + len, ro)),
+                }
+            }
+        }
+        if let Some((plo, phi, pro)) = pending_prot {
+            parent.arena_protect(plo, phi - plo, pro);
         }
         Ok(())
     }
@@ -16452,6 +16590,13 @@ impl Mm {
             .range(..=addr)
             .next_back()
             .is_some_and(|(&s, v)| addr < s + v.len && v.region.is_memfd())
+    }
+
+    pub(crate) fn vma_probe_writes_for_test(&self, addr: u64) -> bool {
+        self.vmas
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(&s, v)| addr < s + v.len && v.probe_writes.get())
     }
 
     pub(crate) fn enable_file_pages_for_test(&mut self, addr: u64) {
