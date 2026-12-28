@@ -8664,6 +8664,22 @@ mod tests {
         );
         mm.munmap(mapped, len).unwrap();
 
+        // Small (< 2 MiB) advisory hints inside `[1 GiB, 3.5 GiB)` (such as LTP's
+        // `remap_file_pages02` 4 KiB hint at `0x4800_0000`) are honored directly when free, while
+        // large (`>= 2 MiB`) advisory hints remain shielded.
+        let small_hint = 0x4800_0000u64;
+        let small_mapped = mm
+            .mmap(
+                small_hint,
+                PAGE_SIZE,
+                prot::READ | prot::WRITE,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS,
+                None,
+            )
+            .unwrap();
+        assert_eq!(small_mapped, small_hint);
+        mm.munmap(small_mapped, PAGE_SIZE).unwrap();
+
         // After demotion to Tier 1 (`compact_layout` still true), advisory hints must remain
         // shielded from `[1 GiB, 3.5 GiB)` while `MAP_FIXED_NOREPLACE` continues to honor exact
         // dynamic-linker segment overlays inside the window.

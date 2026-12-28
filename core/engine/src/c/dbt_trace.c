@@ -441,7 +441,7 @@ bool dbt_trace_enabled(void)
  *   [1..6]   counter ++ & tbnz     (per-thread halfword counter at t->rs + ctr_off)
  *   [7]      b orig_target         (TRACE_TRAMP_ORIG_IDX)
  *   [8]      strh wzr, [T1, off]   (TRACE_TRAMP_SITE_OFF; d->exit_stub subtracts 4 from [9])
- *   [9..12]  adr T1, . ; b exit_stub ; .quad (R_KICK | TRACE_HOT_DELTA | LINK_SHARED) << 48 | pc
+ *   [9..12]  adr T1, . ; b exit_stub ; .quad (R_KICK | TRACE_HOT_DELTA | (found_tag ? 0 : LINK_SHARED)) << 48 | pc
  *   [13..15] nop padding to 64 B so trampoline allocation never shifts subsequent block alignment
  */
 static void emit_prof_trampoline_at(struct appine_dbt *d, uint32_t *tramp, size_t ctr_off,
@@ -636,13 +636,22 @@ static inline bool prof_target_eligible_locked(const struct appine_dbt *d, uint6
     return b && b->code == orig_target && !b->trace && !b->fast_loop;
 }
 
+static inline bool trace_allow_tag_locked(const struct appine_dbt *d,
+                                          const struct appine_dbt_thread *t,
+                                          unsigned found_tag)
+{
+    if (!found_tag)
+        return true;
+    return dbt_uses_arena(d) && t && !t->private_only && t->tag == found_tag;
+}
+
 uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_thread *t,
                                       uint64_t head_pc, uint32_t *orig_target, uint32_t *site,
                                       uint32_t *branch, unsigned found_tag, bool fresh,
                                       bool verified_live, bool defer_sync,
                                       struct staged_profs *staged_profs)
 {
-    if (!dbt_trace_enabled() || found_tag != 0)
+    if (!dbt_trace_enabled() || !trace_allow_tag_locked(d, t, found_tag))
         return orig_target;
     if (!site || !orig_target || (head_pc & (3 | ~PC_MASK)) || head_pc == 0)
         return orig_target;
@@ -652,7 +661,7 @@ uint32_t *dbt_trace_trampoline_locked(struct appine_dbt *d, struct appine_dbt_th
         return orig_target;
     if (!found_tag && find_memop(d, head_pc) != APPINE_MEMOP_NONE)
         return orig_target;
-    if (!dbt_mapped_trace_hint_allows(d, head_pc))
+    if (!found_tag && !dbt_mapped_trace_hint_allows(d, head_pc))
         return orig_target;
     uint64_t key = tagged(head_pc, found_tag);
     if (trace_is_rejected(d, key))
@@ -735,9 +744,11 @@ uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_
                                      uint32_t *orig_target, uint32_t *site, uint32_t *branch,
                                      unsigned found_tag)
 {
-    if (!dbt_trace_enabled() || found_tag != 0)
+    if (!dbt_trace_enabled())
         return orig_target;
     struct appine_dbt *d = t->d;
+    if (!trace_allow_tag_locked(d, t, found_tag))
+        return orig_target;
     /* Keep the lock-free existing-link path lock-free and sync-free when peers are attached. */
     if (__atomic_load_n(&d->nthreads, __ATOMIC_RELAXED) > 1)
         return orig_target;
@@ -748,7 +759,7 @@ uint32_t *dbt_trace_maybe_trampoline(struct appine_dbt_thread *t, uint64_t head_
     if (atomic_load_explicit(&d->trace_live, memory_order_relaxed) >= TRACE_MAX ||
         atomic_load_explicit(&d->prof_tramps, memory_order_relaxed) >= TRACE_TRAMP_MAX)
         return orig_target;
-    if (!dbt_mapped_trace_hint_allows(d, head_pc))
+    if (!found_tag && !dbt_mapped_trace_hint_allows(d, head_pc))
         return orig_target;
 
     dbt_lock(d, &t->stats);
@@ -2039,7 +2050,8 @@ static bool trace_compile(struct appine_dbt_thread *t, struct appine_dbt *d,
 
     uint32_t da_extra_ok = 0;
     trace_plan_hoist(d, x, tb, &tb->hoist, dbt_uses_arena(d) ? &da_extra_ok : NULL);
-    if (!worthwhile && tb->hoist.ngroups == 0 && da_extra_ok == 0) {
+    if ((!worthwhile && tb->hoist.ngroups == 0 && da_extra_ok == 0) ||
+        (tb->tag && tb->hoist.ngroups == 0)) {
         x->trace = NULL;
         return false;
     }
@@ -2400,6 +2412,7 @@ enum appine_exit dbt_trace_handle_hot(struct appine_dbt_thread *t, struct appine
     }
     orig_target = live->code;
     if (live->trace || live->fast_loop || c->nwatch != 0 || c->ivau_page != 0 ||
+        !trace_allow_tag_locked(d, t, tag) ||
         atomic_load_explicit(&d->trace_live, memory_order_relaxed) >= TRACE_MAX ||
         (!tag && find_memop(d, head_pc) != APPINE_MEMOP_NONE) ||
         trace_is_rejected(d, tagged(head_pc, tag))) {

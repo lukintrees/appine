@@ -2671,7 +2671,11 @@ int appine_dbt_set_ro_sources(struct appine_dbt *d, const struct appine_dbt_sour
     dbt_advance_inval_seq(d);
     int rc = 0;
     if (d->has_ro_folded && !superset) {
-        if (d->ro_pool_stale || !retire_dropped_ro_locked(d, old, dropped)) {
+        /* Pooled spaces keep `d->ro_immutable` (`old`) intact across `appine_dbt_free`: retire
+         * only folded blocks whose sources were dropped instead of forcing a whole-space flush.
+         * Callers that reuse a pooled space without calling `set_ro_sources` still hit
+         * `dbt_recheck`'s `ro_pool_stale` safety flush. */
+        if (!retire_dropped_ro_locked(d, old, dropped)) {
             dbt_request_flush(d);
             rc = 1;
         }

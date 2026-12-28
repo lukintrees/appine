@@ -13355,6 +13355,224 @@ fn rodata_fold_propagates_konst_and_relro_revocation() {
 }
 
 #[test]
+fn pooled_ro_fold_execve_partial_subset_avoids_flush() {
+    use appine_engine::{UnshareResult, trim_dbt_pool};
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+
+    const EXE_RO_VA: u64 = 0x1000_0000;
+    const EXE_TEXT_VA: u64 = 0x1002_0000;
+    const EXE_PLAIN_VA: u64 = 0x1002_1000;
+    const SO_RO_VA: u64 = 0x2000_0000;
+    const SO_TEXT_VA: u64 = 0x2002_0000;
+    const SO_RELRO_VA: u64 = 0x2003_0000;
+
+    let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+        let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+        let imm = (delta as u32) & 0x1f_ffff;
+        0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+    };
+
+    const EXE_TEXT_SRC: DbtSource = DbtSource {
+        start: EXE_TEXT_VA,
+        len: 0x2000,
+        id: [81, 801, 0x20000, 111, 0x30000],
+    };
+    const SO_TEXT_SRC: DbtSource = DbtSource {
+        start: SO_TEXT_VA,
+        len: 0x1000,
+        id: [81, 802, 0x20000, 222, 0x40000],
+    };
+    const EXE_RO_SRC: DbtSource = DbtSource {
+        start: EXE_RO_VA,
+        len: 4096,
+        id: [81, 801, 0, 111, 0x30000],
+    };
+    const SO_RO_SRC: DbtSource = DbtSource {
+        start: SO_RO_VA,
+        len: 4096,
+        id: [81, 802, 0, 222, 0x40000],
+    };
+    const SO_RELRO_SRC: DbtSource = DbtSource {
+        start: SO_RELRO_VA,
+        len: 4096,
+        id: [
+            81,
+            802,
+            DbtSpace::RO_RELRO_FLAG,
+            0xdead_beef_0000_1111,
+            4096,
+        ],
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+
+        let mut exe_ro = Box::new(Page([0; 4096]));
+        let mut exe_text = Box::new(Page([0; 4096]));
+        let mut exe_plain = Box::new(Page([0; 4096]));
+        let mut so_ro = Box::new(Page([0; 4096]));
+        let mut so_text = Box::new(Page([0; 4096]));
+        let mut so_relro = Box::new(Page([0; 4096]));
+
+        exe_ro.0[0x10..0x18].copy_from_slice(&0x1111_2222_3333_4444_u64.to_le_bytes());
+        so_ro.0[0x10..0x18].copy_from_slice(&0x5555_6666_7777_8888_u64.to_le_bytes());
+        so_relro.0[0x10..0x18].copy_from_slice(&0x9999_aaaa_bbbb_cccc_u64.to_le_bytes());
+
+        // EXE_TEXT_VA: adrp x8, EXE_RO_VA; ldr x1, [x8, #0x10]; svc #0
+        let exe_prog = [adrp(8, EXE_TEXT_VA, EXE_RO_VA), 0xf940_0901_u32, SVC];
+        for (i, w) in exe_prog.iter().enumerate() {
+            exe_text.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // EXE_PLAIN_VA (non-ro_folded): add x3, x3, #1; svc #0
+        let plain_prog = [0x9100_0463_u32, SVC];
+        for (i, w) in plain_prog.iter().enumerate() {
+            exe_plain.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // SO_TEXT_VA: adrp x8, SO_RO_VA; ldr x2, [x8, #0x10]; adrp x9, SO_RELRO_VA; ldr x4, [x9, #0x10]; svc #0
+        let so_prog = [
+            adrp(8, SO_TEXT_VA, SO_RO_VA),
+            0xf940_0902_u32,
+            adrp(9, SO_TEXT_VA + 8, SO_RELRO_VA),
+            0xf940_0924_u32,
+            SVC,
+        ];
+        for (i, w) in so_prog.iter().enumerate() {
+            so_text.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            for (va, ptr, p) in [
+                (EXE_RO_VA, exe_ro.0.as_mut_ptr(), prot::READ),
+                (
+                    EXE_TEXT_VA,
+                    exe_text.0.as_mut_ptr(),
+                    prot::READ | prot::EXEC,
+                ),
+                (
+                    EXE_PLAIN_VA,
+                    exe_plain.0.as_mut_ptr(),
+                    prot::READ | prot::EXEC,
+                ),
+                (SO_RO_VA, so_ro.0.as_mut_ptr(), prot::READ),
+                (SO_TEXT_VA, so_text.0.as_mut_ptr(), prot::READ | prot::EXEC),
+                (SO_RELRO_VA, so_relro.0.as_mut_ptr(), prot::READ),
+            ] {
+                mmu.map(va, NonNull::new(ptr).unwrap(), 4096, p).unwrap();
+            }
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let pool_key = 0x8100_0000 + regs as u64;
+
+        // 1. Cold run: fold EXE .rodata, SO .rodata, and SO GNU_RELRO, then return to pool.
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.set_immutable_sources(&[EXE_TEXT_SRC, SO_TEXT_SRC]);
+            assert_eq!(
+                sp.set_ro_sources(&[EXE_RO_SRC, SO_RO_SRC, SO_RELRO_SRC]),
+                UnshareResult::Ok
+            );
+            let mut dbt = Dbt::attach(&sp, 0).unwrap();
+            cpu.state_mut().x[3] = 0;
+            cpu.state_mut().pc = EXE_PLAIN_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = EXE_TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = SO_TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 0x1111_2222_3333_4444, "{regs:?}");
+            assert_eq!(cpu.state().x[2], 0x5555_6666_7777_8888, "{regs:?}");
+            assert_eq!(cpu.state().x[4], 0x9999_aaaa_bbbb_cccc, "{regs:?}");
+            assert_eq!(cpu.state().x[3], 1, "{regs:?}");
+            sp.set_sources(&[EXE_TEXT_SRC, SO_TEXT_SRC]);
+        }
+
+        // 2. Pooled execve reuse with partial subset (only EXE_RO_SRC present; SO_RO_SRC and
+        //    SO_RELRO_SRC dropped and mutated, with d->immutable not populated yet): must
+        //    yield 0 flushes, keep EXE_PLAIN_VA warm without retranslation, and retire stale
+        //    SO folded blocks so updated SO bytes are observed.
+        so_ro.0[0x10..0x18].copy_from_slice(&0xaaaa_bbbb_cccc_dddd_u64.to_le_bytes());
+        so_relro.0[0x10..0x18].copy_from_slice(&0xeeee_ffff_0000_1111_u64.to_le_bytes());
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.trust(&[EXE_TEXT_SRC]);
+            assert_eq!(sp.set_ro_sources(&[EXE_RO_SRC]), UnshareResult::Ok);
+            let mut dbt = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().x[3] = 0;
+            cpu.state_mut().pc = EXE_PLAIN_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(
+                dbt.stats().flushes,
+                0,
+                "{regs:?}: partial ro_sources subset on pooled reuse must not flush"
+            );
+            assert_eq!(
+                dbt.stats().blocks,
+                0,
+                "{regs:?}: non-ro_folded EXE block must stay warm in pool"
+            );
+            assert_eq!(cpu.state().x[3], 1, "{regs:?}");
+
+            cpu.state_mut().pc = EXE_TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 0x1111_2222_3333_4444, "{regs:?}");
+
+            cpu.state_mut().pc = SO_TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(dbt.stats().flushes, 0, "{regs:?}");
+            assert_eq!(
+                cpu.state().x[2],
+                0xaaaa_bbbb_cccc_dddd,
+                "{regs:?}: dropped SO .rodata must not serve stale folded constant"
+            );
+            assert_eq!(
+                cpu.state().x[4],
+                0xeeee_ffff_0000_1111,
+                "{regs:?}: dropped SO GNU_RELRO must not serve stale folded constant"
+            );
+            sp.set_sources(&[EXE_TEXT_SRC, SO_TEXT_SRC]);
+        }
+
+        // 3. Pooled reuse with empty ro_sources (all .rodata dropped, e.g. writable RELRO at
+        //    execve with no RO segments) and mutated EXE_RO_VA: must still clear ro_pool_stale
+        //    with 0 flushes while retiring EXE_TEXT_VA so the mutated .rodata is observed.
+        exe_ro.0[0x10..0x18].copy_from_slice(&0x1234_5678_9abc_def0_u64.to_le_bytes());
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.trust(&[EXE_TEXT_SRC]);
+            assert_eq!(sp.set_ro_sources(&[]), UnshareResult::Ok);
+            let mut dbt = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().x[3] = 0;
+            cpu.state_mut().pc = EXE_PLAIN_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(dbt.stats().flushes, 0, "{regs:?}");
+            assert_eq!(
+                dbt.stats().blocks,
+                0,
+                "{regs:?}: non-ro_folded EXE block must stay warm even when ro_sources is empty"
+            );
+            assert_eq!(cpu.state().x[3], 1, "{regs:?}");
+
+            cpu.state_mut().pc = EXE_TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(dbt.stats().flushes, 0, "{regs:?}");
+            assert_eq!(
+                cpu.state().x[1],
+                0x1234_5678_9abc_def0,
+                "{regs:?}: empty ro_sources must retire stale folded EXE block"
+            );
+        }
+    }
+    trim_dbt_pool();
+}
+
+#[test]
 fn folded_forward_branch_join_preserves_matching_konst_and_affine() {
     let _guard = lock_pool();
     if !Dbt::is_supported() {
@@ -20474,6 +20692,355 @@ fn long_unrolled_group_cascade_ungroups_without_evicting_strikes() {
         s.exits_interp,
         s.ungrouped
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_low_va_static_elision_and_guard_recovery() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    appine_engine::install_fault_guard();
+
+    unsafe extern "C" {
+        fn appine_dbt_code_words_for_test(dbt: *const core::ffi::c_void) -> usize;
+    }
+    let code_words = |space: &DbtSpace| -> usize {
+        unsafe { appine_dbt_code_words_for_test(space.as_raw_ptr()) }
+    };
+
+    // 4 GiB arena: [4 GiB - 64 KiB, 4 GiB) is the inner upper guard band and [4 GiB, 4 GiB + 64 KiB)
+    // is the outer guard band. Neither is mirrored, so 0xffff_f000 + 0x2000 = 0x1_0000_1000 lands
+    // in the outer +64 KiB PROT_NONE guard band and must recover via guard.c STEP_TIER0.
+    let arena = DirectArenaReservation::reserve_sized(4 << 30);
+    let memfd = SharedMemfd::new(c"da-low-va-elision", 4);
+
+    const LOW_GVA: u64 = 0x10_0000;
+    const HIGH_BOUNDARY_OK_GVA: u64 = 0x1_0000_1000; // 0xffff_f000 + 0x2000 (mapped in soft-MMU only)
+    const HIGH_BOUNDARY_UNMAPPED_GVA: u64 = 0x1_0000_2000; // 0xffff_f000 + 0x3000 (unmapped)
+    const HIGH_SEG_GVA: u64 = 0x2_0000_0000; // 8 GiB, mapped in soft-MMU only
+
+    unsafe {
+        memfd
+            .page_ptr(0)
+            .cast::<u64>()
+            .write_volatile(0x1122_3344_5566_7788);
+        memfd
+            .page_ptr(0)
+            .add(0x10)
+            .cast::<u64>()
+            .write_volatile(0xaaaa_bbbb_cccc_dddd);
+        memfd
+            .page_ptr(1)
+            .cast::<u64>()
+            .write_volatile(0xfeed_cafe_1234_5678);
+        memfd
+            .page_ptr(2)
+            .cast::<u64>()
+            .write_volatile(0x5555_6666_7777_8888);
+        memfd
+            .page_ptr(3)
+            .cast::<u64>()
+            .write_volatile(0x9999_0000_1111_2222);
+    }
+
+    memfd.mirror_pages(&arena, LOW_GVA, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
+    // Page 3 at low VA 0x20_0000 for MOV X0, XZR / MOVZ+ORR low-VA load/elision checks.
+    memfd.mirror_pages(&arena, 0x20_0000, 3, 1, libc::PROT_READ | libc::PROT_WRITE);
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let space = DbtSpace::new(0, regs).expect("space");
+        let mut dbt = arena.attach(&space);
+        let mut g = Guest::new();
+        unsafe {
+            g.mmu
+                .map(
+                    LOW_GVA,
+                    memfd.page_non_null(0),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    0x20_0000,
+                    memfd.page_non_null(3),
+                    PAGE_SIZE,
+                    prot::READ | prot::WRITE,
+                )
+                .unwrap();
+            g.mmu
+                .map(
+                    HIGH_BOUNDARY_OK_GVA,
+                    memfd.page_non_null(1),
+                    PAGE_SIZE,
+                    prot::READ,
+                )
+                .unwrap();
+            g.mmu
+                .map(HIGH_SEG_GVA, memfd.page_non_null(2), PAGE_SIZE, prot::READ)
+                .unwrap();
+            g.mmu
+                .map(0x1_0010_0000, memfd.page_non_null(2), PAGE_SIZE, prot::READ)
+                .unwrap();
+        }
+
+        // 1. Measure baseline unchecked (MOVZ X0, #0x10, LSL #16 -> arena_ok_mask[0] = 1) vs
+        //    checked (unknown entry X0 -> bic + cbnz + STUB_ARENA_TLB).
+        let pc_checked = CODE;
+        g.code(pc_checked, &[0xf940_0001, SVC]); // ldr x1, [x0]
+        g.cpu.state_mut().x[0] = LOW_GVA;
+        let w0 = code_words(&space);
+        g.run_at(&mut dbt, pc_checked);
+        let checked_words = code_words(&space) - w0;
+        assert_eq!(g.cpu.state().x[1], 0x1122_3344_5566_7788, "{regs:?}");
+
+        // Checked block must be substantially larger than elided blocks due to bic+cbnz+stub (>= 14 words).
+        let mut pc = CODE + 0x20;
+        let measure_block = |name: &str,
+                             g: &mut Guest,
+                             dbt: &mut Dbt,
+                             pc: &mut u64,
+                             insns: &[u32],
+                             x1_init: u64|
+         -> (usize, u64) {
+            let cur = *pc;
+            *pc += 0x20;
+            g.code(cur, insns);
+            {
+                let s = g.cpu.state_mut();
+                s.x[0] = 0xffff_ffff_0000_0000;
+                s.x[1] = x1_init;
+                s.x[2] = 0x10;
+                s.x[3] = 0;
+                s.pc = cur;
+            }
+            let before = code_words(&space);
+            let ex = dbt.run(&mut g.cpu);
+            assert_eq!(ex, Exit::Svc { imm: 0 }, "{regs:?} {name} exit mismatch");
+            (code_words(&space) - before, g.cpu.state().x[3])
+        };
+
+        let adrp = |rd: u32, pc_va: u64, target: u64| -> u32 {
+            let delta = ((target & !0xfff) as i64 - (pc_va & !0xfff) as i64) >> 12;
+            let imm = (delta as u32) & 0x1f_ffff;
+            0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+        };
+        let adrp_low_pc = pc + 0x20 * 5;
+        let adrp_low_insn = adrp(0, adrp_low_pc, LOW_GVA);
+        let movk_after_adrp_insns = [adrp_low_insn, 0xf2c0_0000, 0xf940_0003, SVC];
+
+        // Elided cases: bic + cbnz + STUB_ARENA_TLB omitted (save >= 12 words vs checked_words).
+        let elided_cases: &[(&str, &[u32], u64, u64)] = &[
+            (
+                "MOVZ W0 LSL #16",
+                &[0x52a0_0200, 0xf940_0003, SVC], // movz w0, #0x10, lsl #16 (0x10_0000); ldr x3, [x0]
+                0,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "ADD W0, W1, #0x10",
+                &[0x1100_4020, 0xf940_0003, SVC], // add w0, w1, #0x10; ldr x3, [x0]
+                LOW_GVA - 0x10,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "DP-reg 32-bit ADD W0, W1, W2",
+                &[0x0b02_0020, 0xf940_0003, SVC], // add w0, w1, w2; ldr x3, [x0]
+                LOW_GVA - 0x10,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "MOVZ X0 LSL #16",
+                &[0xd2a0_0200, 0xf940_0003, SVC], // movz x0, #0x10, lsl #16; ldr x3, [x0]
+                0,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "MOVK X0 LSL #0 after MOVZ X0 LSL #16",
+                &[0xd2a0_0200, 0xf280_0200, 0xf940_0003, SVC], // movz x0,#0x10,lsl#16; movk x0,#0x10; ldr x3,[x0]
+                0,
+                0xaaaa_bbbb_cccc_dddd,
+            ),
+            (
+                "MOVK X0 LSL #32 after ADRP < 4 GiB",
+                &movk_after_adrp_insns,
+                0,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "UBFM X0 (UXTW)",
+                &[0xd340_7c20, 0xf940_0003, SVC], // uxtw x0, w1; ldr x3, [x0]
+                0xffff_0000_0000_0000 | LOW_GVA,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "UBFM X0 (LSR #32)",
+                &[0xd360_fc20, 0xf940_0003, SVC], // lsr x0, x1, #32; ldr x3, [x0]
+                LOW_GVA << 32,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "AND X0, X1, #0xffff0000",
+                &[0x9270_3c20, 0xf940_0003, SVC], // and x0, x1, #0xffff0000; ldr x3, [x0]
+                0xabcd_0000_0000_0000 | LOW_GVA,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "ANDS X0, X1, #0xffffffff",
+                &[0xf240_7c20, 0xf940_0003, SVC], // ands x0, x1, #0xffffffff; ldr x3, [x0]
+                0xabcd_0000_0000_0000 | LOW_GVA,
+                0x1122_3344_5566_7788,
+            ),
+            (
+                "MOV X0, XZR + MOVK X0, #0x20, LSL #16",
+                &[0xaa1f_03e0, 0xf2a0_0400, 0xf940_0003, SVC],
+                0,
+                0x9999_0000_1111_2222,
+            ),
+        ];
+
+        for &(name, insns, x1_init, expected) in elided_cases {
+            let (w, val) = measure_block(name, &mut g, &mut dbt, &mut pc, insns, x1_init);
+            assert_eq!(val, expected, "{regs:?} {name} value mismatch");
+            assert!(
+                w + 10 <= checked_words,
+                "{regs:?} {name} expected bic+cbnz+stub elision (words={w}, checked={checked_words})"
+            );
+        }
+
+        // Directly check non-elided high-VA accesses succeed (proving bic+cbnz+STUB_ARENA_TLB
+        // stayed intact and did not falsely mark arena_ok_mask):
+        let non_elided_high_va: &[(&str, &[u32], u64, u64)] = &[
+            (
+                "MOVZ X0 LSL #32",
+                &[0xd2c0_0040, 0xf940_0003, SVC], // movz x0, #2, lsl #32 (0x2_0000_0000); ldr x3, [x0]
+                0,
+                0x5555_6666_7777_8888,
+            ),
+            (
+                "MOVK X0 LSL #32 after MOVZ X0 LSL #16",
+                &[0xd2a0_0000, 0xf2c0_0040, 0xf940_0003, SVC], // movz x0,#0,lsl#16; movk x0,#2,lsl#32; ldr x3,[x0]
+                0,
+                0x5555_6666_7777_8888,
+            ),
+            (
+                "MOVK X0 LSL #0 without prior ok",
+                &[0xf280_0000, 0xf940_0003, SVC], // movk x0, #0 (upper bits from entry!); ldr x3, [x0]
+                0,
+                0x5555_6666_7777_8888,
+            ),
+            (
+                "UBFM X0 LSR #31 (imms - immr = 32)",
+                &[0xd35f_fc20, 0xf940_0003, SVC], // lsr x0, x1, #31; ldr x3, [x0]
+                0x1_0010_0000u64 << 31,
+                0x5555_6666_7777_8888,
+            ),
+            (
+                "UBFM X0 LSL #1 (imms < immr)",
+                &[0xd37f_f820, 0xf940_0003, SVC], // lsl x0, x1, #1; ldr x3, [x0]
+                HIGH_SEG_GVA >> 1,
+                0x5555_6666_7777_8888,
+            ),
+            (
+                "AND X0, X1, #0x1_ffffffff",
+                &[0x9240_8020, 0xf940_0003, SVC], // and x0, x1, #0x1_ffffffff; ldr x3, [x0]
+                0x1_0010_0000,
+                0x5555_6666_7777_8888,
+            ),
+            (
+                "AND X0, X1, #0x7fffffff_7fffffff",
+                &[0x9200_7820, 0xf940_0003, SVC], // and x0, x1, #0x7fffffff_7fffffff; ldr x3, [x0]
+                HIGH_SEG_GVA,
+                0x5555_6666_7777_8888,
+            ),
+        ];
+
+        for &(name, insns, x1_init, expected) in non_elided_high_va {
+            let cur = pc;
+            pc += 0x20;
+            g.code(cur, insns);
+            {
+                let s = g.cpu.state_mut();
+                s.x[0] = HIGH_SEG_GVA;
+                s.x[1] = x1_init;
+                s.x[3] = 0;
+            }
+            let before = code_words(&space);
+            g.cpu.state_mut().pc = cur;
+            assert_eq!(
+                dbt.run(&mut g.cpu),
+                Exit::Svc { imm: 0 },
+                "{regs:?} {name} exit mismatch"
+            );
+            let w = code_words(&space) - before;
+            assert!(
+                w >= checked_words,
+                "{regs:?} {name} must NOT elide bic+cbnz (words={w}, checked={checked_words})"
+            );
+            assert_eq!(g.cpu.state().x[3], expected, "{regs:?} {name}");
+        }
+
+        // Explicitly verify 64-bit MOVN X0 does NOT set arena_ok_mask and faults cleanly at ~0
+        // (and emits full checked stub).
+        let movn64_pc = pc;
+        pc += 0x20;
+        g.code(movn64_pc, &[0x9280_0000, 0xf940_0003, SVC]); // movn x0, #0; ldr x3, [x0]
+        let before_movn64 = code_words(&space);
+        g.cpu.state_mut().pc = movn64_pc;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: 0x00ff_ffff_ffff_ffff,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} MOVN X0 must fault cleanly"
+        );
+        let movn64_words = code_words(&space) - before_movn64;
+        assert!(
+            movn64_words >= checked_words,
+            "{regs:?} MOVN X0 must NOT elide bic+cbnz (words={movn64_words}, checked={checked_words})"
+        );
+
+        // 2. Guard-band boundary recovery with elided check:
+        //    MOVN W0, #0xfff -> X0 = 0x0000_0000_ffff_f000 (arena_ok_mask[0] = 1, bic+cbnz elided).
+        //    LDR X3, [X0, #0x2000] accesses 0x1_0000_1000 (in outer +64 KiB guard band of 4 GiB
+        //    arena): must fault into guard.c STEP_TIER0 and read 0xfeed_cafe_1234_5678 from g.mmu!
+        let guard_ok_pc = pc;
+        pc += 0x20;
+        g.code(guard_ok_pc, &[0x1281_ffe0, 0xf950_0003, SVC]); // movn w0, #0xfff; ldr x3, [x0, #0x2000]
+        // Pre-translate the resume block at guard_ok_pc + 8 (`SVC`) so `guard_words` measures
+        // only the `MOVN W0 + LDR` block itself (STEP_TIER0 resumes at `guard_ok_pc + 8`).
+        g.run_at(&mut dbt, guard_ok_pc + 8);
+        let before_guard = code_words(&space);
+        g.cpu.state_mut().x[3] = 0;
+        g.run_at(&mut dbt, guard_ok_pc);
+        let guard_words = code_words(&space) - before_guard;
+        assert!(
+            guard_words + 10 <= checked_words,
+            "{regs:?} MOVN W0 must elide bic+cbnz (words={guard_words}, checked={checked_words})"
+        );
+        assert_eq!(
+            g.cpu.state().x[3],
+            0xfeed_cafe_1234_5678,
+            "{regs:?} 0xffff_f000 + 0x2000 must recover via guard.c STEP_TIER0"
+        );
+
+        //    LDR X3, [X0, #0x3000] accesses unmapped 0x1_0000_2000: must still fault cleanly!
+        let guard_fault_pc = pc;
+        g.code(guard_fault_pc, &[0x1281_ffe0, 0xf958_0003, SVC]); // movn w0, #0xfff; ldr x3, [x0, #0x3000]
+        g.cpu.state_mut().pc = guard_fault_pc;
+        assert_eq!(
+            dbt.run(&mut g.cpu),
+            Exit::Fault {
+                addr: HIGH_BOUNDARY_UNMAPPED_GVA,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            },
+            "{regs:?} 0xffff_f000 + 0x3000 must report exact unmapped fault via guard.c"
+        );
+    }
 }
 
 #[path = "dbt/disk.rs"]

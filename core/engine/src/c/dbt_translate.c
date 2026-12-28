@@ -2568,8 +2568,37 @@ static __attribute__((noinline)) bool translate_dp_reg_d(struct xlate *x, uint32
     }
     if (!emit_operands(x, insn, &o))
         return fallback(x, pc);
-    if (o.writes_rd)
-        kill_gpr_state(x, insn & 31);
+    if (o.writes_rd) {
+        unsigned rd = insn & 31;
+        kill_gpr_state(x, rd);
+        if (rd < 31 && !BIT(insn, 31))
+            x->arena_ok_mask |= UINT32_C(1) << rd;
+    }
+    return true;
+}
+
+/* Decode a 64-bit ARM64 logical bitmask immediate from `insn` (`N = insn[22]`, `immr = insn[21:16]`,
+ * `imms = insn[15:10]`). Returns false if `(N, imms)` is unallocated. */
+static inline bool dbt_decode_bitmask64(uint32_t insn, uint64_t *out_imm)
+{
+    unsigned n = BIT(insn, 22);
+    unsigned immr = FIELD(insn, 21, 16);
+    unsigned imms = FIELD(insn, 15, 10);
+    unsigned c = (n << 6) | (~imms & 0x3fu);
+    if (c == 0 || (c & (c - 1)) == 0)
+        return false;
+    unsigned len = 31u - (unsigned)__builtin_clz(c);
+    unsigned esize = 1u << len;
+    unsigned levels = esize - 1u;
+    unsigned ones = (imms & levels) + 1u;
+    unsigned r = immr & levels;
+    uint64_t mask = esize == 64 ? ~UINT64_C(0) : (UINT64_C(1) << esize) - 1u;
+    uint64_t welem = (UINT64_C(1) << ones) - 1u;
+    uint64_t elem = r ? ((welem >> r) | ((welem << (esize - r)) & mask)) : welem;
+    uint64_t imm = elem;
+    for (unsigned s = esize; s < 64; s <<= 1)
+        imm |= imm << s;
+    *out_imm = imm;
     return true;
 }
 
@@ -2755,6 +2784,8 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
                 }
             } else { /* 32-bit */
                 kill_rd_state(x, rd, writes_sp);
+                if (rd < 31 || writes_sp)
+                    x->arena_ok_mask |= UINT32_C(1) << rd;
             }
             return true;
         }
@@ -2797,7 +2828,47 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
         }
         if (!emit_operands(x, insn, &o))
             return fallback(x, pc);
+        bool was_ok = rd < 31 && ((x->arena_ok_mask >> rd) & 1u) != 0;
+        bool was_konst = rd < 31 && ((x->konst >> rd) & 1u) != 0;
+        uint64_t prev_kval = was_konst ? x->kval[rd] : 0;
         kill_rd_state(x, rd, o.sp[0]);
+        if (rd < 31 || o.sp[0]) {
+            if (!BIT(insn, 31)) {
+                /* 32-bit Wd writes (including MOVN Wd) zero-extend [63:32] into [0, 4 GiB). */
+                x->arena_ok_mask |= UINT32_C(1) << rd;
+            } else if (g == 5 && rd < 31) {
+                unsigned opc = FIELD(insn, 30, 29);
+                unsigned hw = FIELD(insn, 22, 21);
+                if (opc == 2 && hw <= 1) { /* MOVZ Xd with shift 0 or 16 */
+                    x->arena_ok_mask |= UINT32_C(1) << rd;
+                } else if (opc == 3) { /* MOVK Xd (MOVN Xd opc == 0 explicitly excluded) */
+                    if (hw <= 1) {
+                        if (was_ok || (was_konst && prev_kval < APPINE_DIRECT_ARENA_MIN_SIZE))
+                            x->arena_ok_mask |= UINT32_C(1) << rd;
+                    } else if (was_konst) {
+                        unsigned shift = hw * 16u;
+                        uint64_t v = (prev_kval & ~(UINT64_C(0xffff) << shift)) |
+                                     ((uint64_t)FIELD(insn, 20, 5) << shift);
+                        if (v < APPINE_DIRECT_ARENA_MIN_SIZE)
+                            x->arena_ok_mask |= UINT32_C(1) << rd;
+                    }
+                }
+            } else if (g == 6 && rd < 31) { /* UBFM Xd (excluding UBFIZ/LSL where imms < immr) */
+                unsigned opc = FIELD(insn, 30, 29);
+                unsigned immr = FIELD(insn, 21, 16);
+                unsigned imms = FIELD(insn, 15, 10);
+                if (opc == 2 && imms >= immr && (imms - immr) < 32)
+                    x->arena_ok_mask |= UINT32_C(1) << rd;
+            } else if (g == 4) {
+                unsigned opc = FIELD(insn, 30, 29);
+                if (opc == 0 || opc == 3 || (opc == 1 && FIELD(insn, 9, 5) == 31)) {
+                    uint64_t imm = 0;
+                    if (dbt_decode_bitmask64(insn, &imm) &&
+                        (imm & ~UINT64_C(0xffffffff)) == 0)
+                        x->arena_ok_mask |= UINT32_C(1) << rd;
+                }
+            }
+        }
         return true;
     }
     if ((top & 0xeu) == 0xau) /* 0xa/0xb: Branches and system instructions */
@@ -2841,6 +2912,7 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
                         affine_set(x, rd, rm, 0);
                 } else {
                     dbt_arena_kill_reg(x, rd);
+                    x->arena_ok_mask |= UINT32_C(1) << rd; /* MOV Xd, XZR -> 0 < 4 GiB */
                     if (x->affine_valid)
                         dbt_affine_kill(x, rd);
                 }
@@ -2848,6 +2920,8 @@ bool dbt_translate_insn(struct xlate *x, uint32_t insn, uint64_t pc)
             return true;
         }
         kill_rd_state(x, rd, writes_sp);
+        if ((rd < 31 || writes_sp) && !BIT(insn, 31))
+            x->arena_ok_mask |= UINT32_C(1) << rd;
         return true;
     }
     if (top == 0xd)

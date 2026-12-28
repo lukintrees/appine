@@ -1674,35 +1674,44 @@ fn rlimit_stack_at_execve_sets_the_stack_and_layout() {
     // of the stack size limit (at least 128 KB); with an unlimited stack size the mmap area leaves
     // MAX_GAP free (ld-musl falls back below 0x1555_5555_5000), while with the default stack size
     // [vdso] sits near mmap_top (> 0x7f00_0000_0000) and ld-musl lands in its canonical Build-ID
-    // slot ([0x6000_0000_0000, 0x7e00_0000_0000)).
+    // slot ([0x6000_0000_0000, 0x7e00_0000_0000)). Under Tier 2 Direct Arena, [vvar] + [vdso]
+    // sit at VDSO_TOP_DIRECT = (1 << 47) - 16 MiB when host vDSO is active, or in
+    // [0xe000_0000, stack_top) on built svc vDSO fallback.
     let script = "grep stack /proc/self/maps; \
                   (ulimit -s 1024; /bin/busybox true $(seq 20000) 2>/dev/null || echo E2BIG; \
                    /bin/busybox true $(seq 10000) && echo small ok); \
                   /bin/busybox true $(seq 20000) && echo default ok; \
                   (ulimit -s unlimited; grep -m1 ld-musl /proc/self/maps); \
                   grep -m1 ld-musl /proc/self/maps; \
-                  grep -m1 '\\[vdso\\]' /proc/self/maps";
-    let start_of = |line: &str| u64::from_str_radix(line.split('-').next().unwrap(), 16).unwrap();
+                  grep -m1 '\\[vdso\\]' /proc/self/maps; \
+                  (grep -m1 '\\[vvar\\]' /proc/self/maps || echo no-vvar)";
+    let range_of = |line: &str| {
+        let (lo, hi) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+        (
+            u64::from_str_radix(lo, 16).unwrap(),
+            u64::from_str_radix(hi, 16).unwrap(),
+        )
+    };
+    let start_of = |line: &str| range_of(line).0;
     for (tier, out) in run(&["/bin/sh", "-c", script]) {
         let text = shell(tier, &out);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 7, "tier {tier}: {text}");
-        let (lo, hi) = lines[0].split_once(' ').unwrap().0.split_once('-').unwrap();
-        let (lo, hi) = (
-            u64::from_str_radix(lo, 16).unwrap(),
-            u64::from_str_radix(hi, 16).unwrap(),
-        );
+        assert_eq!(lines.len(), 8, "tier {tier}: {text}");
+        let (lo, hi) = range_of(lines[0]);
         assert!(lines[0].ends_with("[stack]"), "tier {tier}: {text}");
         assert_eq!(
             &lines[1..4],
             ["E2BIG", "small ok", "default ok"],
             "tier {tier}"
         );
+        let (vdso_lo, vdso_hi) = range_of(lines[6]);
         if tier == "2" {
             // Compact 4 GiB Direct Arena layout: stack top at 4 GiB - 64 KiB, canonical .so window
             // [1 GiB, 3.5 GiB) stays below mmap_top even under RLIMIT_STACK == unlimited, and
-            // [vdso] sits in (3.5 GiB, 4 GiB - 64 KiB).
+            // [vvar] + [vdso] sit at VDSO_TOP_DIRECT = (1 << 47) - 16 MiB when host vDSO is active
+            // or in (3.5 GiB, 4 GiB - 64 KiB) on built svc vDSO fallback.
             let stack_top = (4u64 << 30) - (64 << 10);
+            let vdso_top_direct = (1u64 << 47) - (16 << 20);
             assert!(
                 hi == stack_top && hi - lo <= 256 << 10,
                 "tier {tier}: {text}"
@@ -1715,10 +1724,21 @@ fn rlimit_stack_at_execve_sets_the_stack_and_layout() {
                 (1u64 << 30..0xe000_0000).contains(&start_of(lines[5])),
                 "tier {tier}: {text}"
             );
-            assert!(
-                (0xe000_0000..stack_top).contains(&start_of(lines[6])),
-                "tier {tier}: {text}"
-            );
+            if lines[7] != "no-vvar" {
+                let (vvar_lo, vvar_hi) = range_of(lines[7]);
+                assert!(
+                    vdso_hi == vdso_top_direct
+                        && vdso_lo > 0x7f00_0000_0000
+                        && vvar_hi == vdso_lo
+                        && vvar_lo >= vdso_top_direct - (16 << 20),
+                    "tier {tier}: {text}"
+                );
+            } else {
+                assert!(
+                    (0xe000_0000..stack_top).contains(&vdso_lo) && vdso_hi <= stack_top,
+                    "tier {tier}: {text}"
+                );
+            }
         } else {
             assert!(hi == 1 << 47 && hi - lo <= 256 << 10, "tier {tier}: {text}");
             assert!(start_of(lines[4]) < 0x1555_5555_5000, "tier {tier}: {text}");
@@ -1726,7 +1746,14 @@ fn rlimit_stack_at_execve_sets_the_stack_and_layout() {
                 (0x6000_0000_0000..0x7e00_0000_0000).contains(&start_of(lines[5])),
                 "tier {tier}: {text}"
             );
-            assert!(start_of(lines[6]) > 0x7f00_0000_0000, "tier {tier}: {text}");
+            assert!(vdso_lo > 0x7f00_0000_0000, "tier {tier}: {text}");
+            if lines[7] != "no-vvar" {
+                let (vvar_lo, vvar_hi) = range_of(lines[7]);
+                assert!(
+                    vvar_hi == vdso_lo && vvar_lo > 0x7f00_0000_0000,
+                    "tier {tier}: {text}"
+                );
+            }
         }
     }
 }

@@ -5400,6 +5400,31 @@ impl Mm {
                 .iter()
                 .any(|&(s, e)| self.has_writable_private_file_overlap(s, e));
             if still_writable {
+                // While `private_only` defers `GNU_RELRO` sharing on a sole-member or ungrouped
+                // pooled `DbtSpace`, still publish current `.rodata` sources so `ro_pool_stale`
+                // clears before `dbt_recheck` runs on first guest entry.
+                if self
+                    .code_group
+                    .as_ref()
+                    .is_none_or(|g| g.members.get() <= 1)
+                {
+                    let ro = self.ro_sources();
+                    self.prefill_ro_sources(&ro);
+                    let res = if let Some(group) = &self.code_group {
+                        let mut group_ro = group.ro_ranges.borrow_mut();
+                        *group_ro = ro;
+                        cs.space.set_ro_sources(&group_ro)
+                    } else {
+                        cs.space.set_ro_sources(&ro)
+                    };
+                    if matches!(
+                        res,
+                        appine_engine::UnshareResult::FlushPending
+                            | appine_engine::UnshareResult::OutOfMemory
+                    ) {
+                        self.dirty = true;
+                    }
+                }
                 return;
             }
             // All deferred RELRO segments are now read-only: check if our CodeGroup added any
@@ -5434,7 +5459,7 @@ impl Mm {
                 let ro = self.ro_sources();
                 self.prefill_ro_sources(&ro);
                 let mut group_ro = group.ro_ranges.borrow_mut();
-                if *group_ro != ro {
+                if *group_ro != ro || ro.is_empty() {
                     *group_ro = ro;
                     cs.space.set_ro_sources(&group_ro)
                 } else {
@@ -11821,14 +11846,14 @@ impl Mm {
     /// Whether an mmap hint can be used as it is: free below the top of the mmap area and clear of
     /// the guard gap below any grows-down mapping above it.
     fn hint_fits(&self, hint: u64, len: u64) -> bool {
-        if self.compact_layout {
+        if self.compact_layout && len >= LEAF_SPAN {
             let Some(end) = hint.checked_add(len) else {
                 return false;
             };
-            // Keep advisory non-fixed hints (e.g., V8's 256 MiB `CodeRange` hint near the main
-            // PIE) out of the compact canonical `.so` window `[1 GiB, 3.5 GiB)` so they cannot
-            // collide with shared libraries across `CodeGroup` members; `MAP_FIXED*` bypasses
-            // `hint_fits` and remains unaffected.
+            // Keep large advisory non-fixed hints (e.g., V8's 256 MiB `CodeRange` hint near the
+            // main PIE) out of the compact canonical `.so` window `[1 GiB, 3.5 GiB)` so they
+            // cannot collide with shared libraries across `CodeGroup` members; small (`< 2 MiB`)
+            // advisory hints and `MAP_FIXED*` remain unaffected.
             if hint < CANONICAL_LIB_END_DIRECT && end > CANONICAL_LIB_START_DIRECT {
                 return false;
             }
@@ -21192,6 +21217,16 @@ pub(crate) mod tests {
             .write(UserSlice::new(base, bytes.len()), &bytes)
             .unwrap();
         let child = parent.borrow_mut().fork().unwrap();
+        // Prevent THP=[always] from backing child's 4 MiB host buffer with a 2 MiB hugepage on
+        // the first 4 KiB CoW materialization (otherwise rolling back one 4 KiB page leaves 511
+        // resident pages instead of 1).
+        let _ = unsafe {
+            appine_hal::advise(
+                child.borrow().vmas[&base].host,
+                len as usize,
+                libc::MADV_NOHUGEPAGE,
+            )
+        };
         for (recall, leaf) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
             let result = with_cow_map_failure(leaf, || {
                 if recall {

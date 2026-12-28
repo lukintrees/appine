@@ -61,6 +61,10 @@ class MachineTest {
         machines.forEach(Native::stop)
     }
 
+    private fun supportedTiers(): IntArray = if (Settings.isTier2Supported()) intArrayOf(0, 1, 2) else intArrayOf(0, 1)
+
+    private fun assumeTier2() = assumeTrue(Settings.isTier2Supported())
+
     private fun start(tier: Int) = Native.start(Rootfs.store(context).path, tier, false).also { machines.add(it) }
 
     private fun withTempStore(name: String, test: (File) -> Unit) {
@@ -78,12 +82,23 @@ class MachineTest {
         test(store.path)
     }
 
-    private fun <T> withMachine(store: String, test: (Long) -> T): T {
-        val machine = Native.start(store, 1, false)
+    private fun <T> withMachine(
+        store: String,
+        tier: Int = 1,
+        shutdown: Boolean = false,
+        test: (Long) -> T,
+    ): T {
+        var machine = Native.start(store, tier, false)
         return try {
-            test(machine)
+            val result = test(machine)
+            if (shutdown) {
+                val handle = machine
+                machine = 0L
+                Native.shutdown(handle)
+            }
+            result
         } finally {
-            Native.stop(machine)
+            if (machine != 0L) Native.stop(machine)
         }
     }
 
@@ -195,7 +210,7 @@ class MachineTest {
 
     @Test
     fun busyboxRunsUnderBothTiers() {
-        for (tier in 0..1) {
+        for (tier in supportedTiers()) {
             val (out, code) = sh(
                 start(tier),
                 "echo hello; getconf PAGESIZE; cat /etc/alpine-release; " +
@@ -214,7 +229,7 @@ class MachineTest {
 
     @Test
     fun guestCpuTimeTracksRunningAndExitedThreads() {
-        for (tier in 0..1) {
+        for (tier in supportedTiers()) {
             val machine = start(tier)
             val before = Native.guestCpuTime(machine)
             assertTrue(before >= 0)
@@ -2268,7 +2283,7 @@ class MachineTest {
         Os.setenv("APPINE_TEST_HOOKS", "1", true)
         val store = Rootfs.store(context).path
         for ((name, code) in GUESTS) Native.writeFile(store, "/tmp/$name", elf(code), 0x1ed, true)
-        for (tier in 0..1) {
+        for (tier in supportedTiers()) {
             val machine = start(tier)
             assertEquals("tier $tier", -SIGSEGV, run(machine, "/tmp/engine-fault", "engine-fault").second)
             assertEquals("tier $tier", -SIGSEGV, run(machine, "/tmp/kernel-panic", "kernel-panic").second)
@@ -2345,20 +2360,172 @@ class MachineTest {
     /** Releasing caches (onTrimMemory) leaves running processes alone; new ones start as usual. */
     @Test
     fun trimMemoryKeepsTheMachineWorking() {
-        val machine = start(1)
-        assertEquals("ok\n" to 0, sh(machine, "echo ok"))
-        var result = "" to -1
-        val running = thread {
-            result = sh(machine, "for n in 1 2 3 4 5; do sha256sum /bin/busybox >/dev/null; sleep 0.05; done; echo done")
-        }
-        repeat(5) {
+        for (tier in if (Settings.isTier2Supported()) intArrayOf(1, 2) else intArrayOf(1)) {
+            val machine = start(tier)
+            assertEquals("ok\n" to 0, sh(machine, "echo ok"))
+            var result = "" to -1
+            val running = thread {
+                result = sh(machine, "for n in 1 2 3 4 5; do sha256sum /bin/busybox >/dev/null; sleep 0.05; done; echo done")
+            }
+            repeat(5) {
+                Native.trimMemory(machine)
+                Thread.sleep(50)
+            }
+            running.join(30_000)
+            assertEquals("tier $tier", "done\n" to 0, result)
             Native.trimMemory(machine)
-            Thread.sleep(50)
+            assertEquals("tier $tier", "ok\n" to 0, sh(machine, "echo ok"))
+            Native.stop(machine)
         }
-        running.join(30_000)
-        assertEquals("done\n" to 0, result)
-        Native.trimMemory(machine)
-        assertEquals("ok\n" to 0, sh(machine, "echo ok"))
+    }
+
+    /**
+     * Direct Arena (Tier 2) places `[stack]` below 4 GiB (`0xffff_0000`), keeps `ld-musl` in the
+     * `[1 GiB, 3.5 GiB)` canonical window even under `ulimit -s unlimited`, and places `[vdso]`
+     * in `VDSO_TOP_DIRECT` or the Tier 2 fallback range.
+     */
+    @Test
+    fun tier2CompactLayoutPlacesStackAndLibsBelow4GiB() {
+        assumeTier2()
+        val machine = start(2)
+        val out = checkedShell(
+            machine,
+            "grep '\\[stack\\]' /proc/self/maps; " +
+                "(ulimit -s unlimited; exec /bin/busybox grep -m1 ld-musl /proc/self/maps); " +
+                "grep -m1 ld-musl /proc/self/maps; " +
+                "grep -m1 '\\[vdso\\]' /proc/self/maps",
+        )
+        val lines = out.trimEnd('\n').lines()
+        assertEquals(out, 4, lines.size)
+        fun rangeOf(line: String): Pair<Long, Long> {
+            val (lo, hi) = line.trim().split(Regex("\\s+")).first().split('-')
+            return lo.toLong(16) to hi.toLong(16)
+        }
+        assertTrue(out, lines[0].endsWith("[stack]"))
+        assertEquals(out, 0xffff_0000L, rangeOf(lines[0]).second)
+        val unlimitedLibStart = rangeOf(lines[1]).first
+        val defaultLibStart = rangeOf(lines[2]).first
+        assertTrue(out, unlimitedLibStart in 0x4000_0000L until 0xe000_0000L)
+        assertTrue(out, defaultLibStart in 0x4000_0000L until 0xe000_0000L)
+        assertTrue(out, lines[3].endsWith("[vdso]"))
+        val vdsoStart = rangeOf(lines[3]).first
+        assertTrue(
+            out,
+            vdsoStart in 0x7f00_0000_0000L until 0x8000_0000_0000L ||
+                vdsoStart in 0xe000_0000L until 0xffff_0000L,
+        )
+    }
+
+    /**
+     * A forked Tier 2 child starts on Tier 1, promotes lazily into Tier 2 after exceeding
+     * `FORK_PROMOTE_EXITS` (256 syscalls), breaks CoW on its inherited page, and leaves the
+     * parent's copy isolated.
+     */
+    @Test
+    fun tier2ForkChildPromotesAndPreservesCowIsolation() {
+        assumeTier2()
+        val store = Rootfs.store(context).path
+        Native.writeFile(store, "/tmp/t2-fork-cow", elf(T2_FORK_COW), 0x1ed, true)
+        val machine = start(2)
+        try {
+            assertEquals("" to 0, run(machine, "/tmp/t2-fork-cow", "t2-fork-cow"))
+            assertEquals("cow-ok\n" to 0, sh(machine, "echo cow-ok"))
+            assertTrue(Native.takeKills(machine).isNullOrEmpty())
+        } finally {
+            sh(machine, "rm -f /tmp/t2-fork-cow")
+        }
+    }
+
+    /**
+     * Sleeping Tier 2 processes survive `reclaim_all_sleeping` via `Native.trimMemory` and wake
+     * cleanly when signalled over a FIFO without holding PTY descriptors open.
+     */
+    @Test
+    fun tier2ProcessesWakeCleanlyAfterTrimMemory() {
+        assumeTier2()
+        val machine = start(2)
+        assertEquals("" to 0, sh(machine, "rm -f /tmp/t2-wake /tmp/t2-wake.out && mkfifo /tmp/t2-wake"))
+        val workerPid = Native.spawn(
+            machine,
+            -1,
+            "/bin/sh",
+            arrayOf("sh", "-c", "read line < /tmp/t2-wake && echo \"woke:\$line\" > /tmp/t2-wake.out"),
+            ConsolePty.ENVIRONMENT,
+        )
+        try {
+            Thread.sleep(200)
+            repeat(3) {
+                Native.trimMemory(machine)
+                Thread.sleep(50)
+            }
+            assertEquals("" to 0, sh(machine, "printf 'tier2-ok\\n' > /tmp/t2-wake"))
+            assertEquals(0, Native.waitFor(machine, workerPid))
+            assertEquals("woke:tier2-ok\n" to 0, sh(machine, "cat /tmp/t2-wake.out"))
+        } finally {
+            sh(machine, "rm -f /tmp/t2-wake /tmp/t2-wake.out")
+        }
+    }
+
+    /**
+     * Real Direct Arena demand faults, `[0, 64 KiB)` guard-band reads, and read-only page stores
+     * coexist cleanly with ART's `libsigchain`, delivering architectural `SIGSEGV` without killing
+     * the kernel or breaking ART GC/`StackOverflowError`.
+     */
+    @Test
+    fun tier2FaultIsolationUnderArtLibsigchain() {
+        assumeTier2()
+        val store = Rootfs.store(context).path
+        Native.writeFile(store, "/tmp/t2-demand-and-null", elf(T2_DEMAND_AND_NULL), 0x1ed, true)
+        Native.writeFile(store, "/tmp/t2-guard-ro", elf(T2_GUARD_RO), 0x1ed, true)
+        val machine = start(2)
+        try {
+            assertEquals(-SIGSEGV, run(machine, "/tmp/t2-demand-and-null", "t2-demand-and-null").second)
+            assertEquals(-SIGSEGV, run(machine, "/tmp/t2-guard-ro", "t2-guard-ro").second)
+            assertTrue(Native.takeKills(machine).isNullOrEmpty())
+            Runtime.getRuntime().gc()
+            assertTrue(runCatching { depth(0) }.exceptionOrNull() is StackOverflowError)
+            assertEquals("art-ok\n" to 0, sh(machine, "echo art-ok"))
+        } finally {
+            sh(machine, "rm -f /tmp/t2-demand-and-null /tmp/t2-guard-ro")
+        }
+    }
+
+    /**
+     * Tier 2 persists `.dbt` templates on synchronous `Native.shutdown` with `"APPDBTC1"` magic
+     * and `DISK_VERSION = 4`, and produces identical guest output on a warm restart.
+     */
+    @Test
+    fun tier2DbtCachePersistsAndReloadsAcrossRestarts() = withAlpineStore("store-tier2-dbt") { store ->
+        assumeTier2()
+        val script = "i=0; while [ \$i -lt 300 ]; do i=\$((i+1)); echo \"\$i\"; done | sha256sum; " +
+            "awk 'BEGIN { s=0; for (i=0; i<2000; i++) s+=i; print s }'"
+        val coldOut = withMachine(store, tier = 2, shutdown = true) { m1 ->
+            checkedShell(m1, script)
+        }
+        val cacheDir = File(store, "dbt-cache")
+        val dbtFiles = cacheDir.listFiles { f -> f.isFile && f.extension == "dbt" }.orEmpty()
+        assertTrue("expected persisted .dbt files in $cacheDir", dbtFiles.isNotEmpty())
+        val verified = dbtFiles.any { file ->
+            if (file.length() < 160L) return@any false
+            val header = ByteArray(12)
+            file.inputStream().use { input ->
+                var read = 0
+                while (read < header.size) {
+                    val n = input.read(header, read, header.size - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                if (read < header.size) return@any false
+            }
+            val magicOk = header.copyOfRange(0, 8).contentEquals("APPDBTC1".toByteArray(Charsets.US_ASCII))
+            val version = ByteBuffer.wrap(header, 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            magicOk && version == 4
+        }
+        assertTrue("expected valid APPDBTC1 v4 .dbt file", verified)
+        val warmOut = withMachine(store, tier = 2, shutdown = true) { m2 ->
+            checkedShell(m2, script)
+        }
+        assertEquals(coldOut, warmOut)
     }
 
     /**
@@ -2412,6 +2579,148 @@ class MachineTest {
                 movz(0, 0), 0xd10043e1L.toInt() /* sub x1, sp, #16 */, movz(2, 1), movz(8, 63), SVC,
                 movz(0, 0),
             ) + EXIT,
+        )
+
+        /**
+         * Static AArch64 guest verifying Tier 2 fork promotion (> 256 syscalls) and CoW isolation:
+         * mmap RW page, store 0x11, clone(SIGCHLD, 0); child loops 300 close(-1) syscalls, checks
+         * byte == 0x11, stores 0x22, exits 0; parent waits for child status == 0 and verifies its
+         * page still reads 0x11.
+         */
+        val T2_FORK_COW = intArrayOf(
+            0xd2800000L.toInt(), // movz x0, #0
+            0xd2820001L.toInt(), // movz x1, #0x1000
+            0xd2800062L.toInt(), // movz x2, #3 (PROT_READ | PROT_WRITE)
+            0xd2800443L.toInt(), // movz x3, #0x22 (MAP_PRIVATE | MAP_ANONYMOUS)
+            0x92800004L.toInt(), // movn x4, #0 (-1)
+            0xd2800005L.toInt(), // movz x5, #0
+            0xd2801bc8L.toInt(), // movz x8, #222 (__NR_mmap)
+            SVC,
+            0xb13ffc1fL.toInt(), // cmn x0, #0xfff
+            0x540005a2L.toInt(), // b.hs fc_fail1
+            0xaa0003f3L.toInt(), // mov x19, x0
+            0x52800221L.toInt(), // movz w1, #0x11
+            0x39000261L.toInt(), // strb w1, [x19]
+            0xd2800220L.toInt(), // movz x0, #17 (SIGCHLD)
+            0xd2800001L.toInt(), // movz x1, #0
+            0xd2800002L.toInt(), // movz x2, #0
+            0xd2800003L.toInt(), // movz x3, #0
+            0xd2800004L.toInt(), // movz x4, #0
+            0xd2801b88L.toInt(), // movz x8, #220 (__NR_clone)
+            SVC,
+            0xb13ffc1fL.toInt(), // cmn x0, #0xfff
+            0x54000462L.toInt(), // b.hs fc_fail2
+            0xb4000200L.toInt(), // cbz x0, fc_child
+            // Parent
+            0x92800000L.toInt(), // movn x0, #0 (-1)
+            0x91002261L.toInt(), // add x1, x19, #8
+            0xd2800002L.toInt(), // movz x2, #0
+            0xd2800003L.toInt(), // movz x3, #0
+            0xd2802088L.toInt(), // movz x8, #260 (__NR_wait4)
+            SVC,
+            0xb13ffc1fL.toInt(), // cmn x0, #0xfff
+            0x54000382L.toInt(), // b.hs fc_fail3
+            0xb9400a61L.toInt(), // ldr w1, [x19, #8]
+            0x35000381L.toInt(), // cbnz w1, fc_fail4
+            0x39400262L.toInt(), // ldrb w2, [x19]
+            0x7100445fL.toInt(), // cmp w2, #0x11
+            0x54000361L.toInt(), // b.ne fc_fail5
+            0xd2800000L.toInt(), // movz x0, #0
+            0x1400001eL.toInt(), // b fc_exit
+            // fc_child:
+            0xd2802594L.toInt(), // movz x20, #300
+            // fc_loop:
+            0x92800000L.toInt(), // movn x0, #0 (-1)
+            0xd2800728L.toInt(), // movz x8, #57 (__NR_close)
+            SVC,
+            0xf1000694L.toInt(), // subs x20, x20, #1
+            0x54ffff81L.toInt(), // b.ne fc_loop
+            0x39400261L.toInt(), // ldrb w1, [x19]
+            0x7100443fL.toInt(), // cmp w1, #0x11
+            0x54000241L.toInt(), // b.ne fc_fail6
+            0x52800441L.toInt(), // movz w1, #0x22
+            0x39000261L.toInt(), // strb w1, [x19]
+            0x39400262L.toInt(), // ldrb w2, [x19]
+            0x7100885fL.toInt(), // cmp w2, #0x22
+            0x540001e1L.toInt(), // b.ne fc_fail7
+            0xd2800000L.toInt(), // movz x0, #0
+            0x1400000eL.toInt(), // b fc_exit
+            // fc_fail1..7:
+            0xd2800020L.toInt(), 0x1400000cL.toInt(),
+            0xd2800040L.toInt(), 0x1400000aL.toInt(),
+            0xd2800060L.toInt(), 0x14000008L.toInt(),
+            0xd2800080L.toInt(), 0x14000006L.toInt(),
+            0xd28000a0L.toInt(), 0x14000004L.toInt(),
+            0xd28000c0L.toInt(), 0x14000002L.toInt(),
+            0xd28000e0L.toInt(),
+            // fc_exit:
+            0xd2800bc8L.toInt(), // movz x8, #94 (__NR_exit_group)
+            SVC,
+        )
+
+        /**
+         * Static AArch64 guest that demand-faults two 4 KiB anonymous RW pages, verifies marker
+         * bytes across both pages, then reads `0x1000` inside the `[0, 64 KiB)` guard band.
+         */
+        val T2_DEMAND_AND_NULL = intArrayOf(
+            0xd2800000L.toInt(), // movz x0, #0
+            0xd2840001L.toInt(), // movz x1, #0x2000
+            0xd2800062L.toInt(), // movz x2, #3 (PROT_READ | PROT_WRITE)
+            0xd2800443L.toInt(), // movz x3, #0x22 (MAP_PRIVATE | MAP_ANONYMOUS)
+            0x92800004L.toInt(), // movn x4, #0 (-1)
+            0xd2800005L.toInt(), // movz x5, #0
+            0xd2801bc8L.toInt(), // movz x8, #222 (__NR_mmap)
+            SVC,
+            0xb13ffc1fL.toInt(), // cmn x0, #0xfff
+            0x54000222L.toInt(), // b.hs dn_fail1
+            0xaa0003f3L.toInt(), // mov x19, x0
+            0x91400674L.toInt(), // add x20, x19, #0x1000
+            0x52800b41L.toInt(), // movz w1, #0x5a
+            0x39000261L.toInt(), // strb w1, [x19]
+            0x528014a2L.toInt(), // movz w2, #0xa5
+            0x39000282L.toInt(), // strb w2, [x20]
+            0x39400263L.toInt(), // ldrb w3, [x19]
+            0x7101687fL.toInt(), // cmp w3, #0x5a
+            0x54000141L.toInt(), // b.ne dn_fail2
+            0x39400284L.toInt(), // ldrb w4, [x20]
+            0x7102949fL.toInt(), // cmp w4, #0xa5
+            0x540000e1L.toInt(), // b.ne dn_fail2
+            0xd2820000L.toInt(), // movz x0, #0x1000
+            0x39400000L.toInt(), // ldrb w0, [x0] -> SIGSEGV
+            0xd2800060L.toInt(), // movz x0, #3
+            0x14000004L.toInt(), // b dn_exit
+            // dn_fail1..2:
+            0xd2800020L.toInt(), 0x14000002L.toInt(),
+            0xd2800040L.toInt(),
+            // dn_exit:
+            0xd2800bc8L.toInt(), // movz x8, #94 (__NR_exit_group)
+            SVC,
+        )
+
+        /**
+         * Static AArch64 guest that maps a `PROT_READ` page and attempts a byte store to trigger
+         * architectural `SIGSEGV`.
+         */
+        val T2_GUARD_RO = intArrayOf(
+            0xd2800000L.toInt(), // movz x0, #0
+            0xd2820001L.toInt(), // movz x1, #0x1000
+            0xd2800022L.toInt(), // movz x2, #1 (PROT_READ)
+            0xd2800443L.toInt(), // movz x3, #0x22 (MAP_PRIVATE | MAP_ANONYMOUS)
+            0x92800004L.toInt(), // movn x4, #0 (-1)
+            0xd2800005L.toInt(), // movz x5, #0
+            0xd2801bc8L.toInt(), // movz x8, #222 (__NR_mmap)
+            SVC,
+            0xb13ffc1fL.toInt(), // cmn x0, #0xfff
+            0x540000a2L.toInt(), // b.hs gr_fail1
+            0x52800841L.toInt(), // movz w1, #0x42
+            0x39000001L.toInt(), // strb w1, [x0] -> SIGSEGV
+            0xd2800040L.toInt(), // movz x0, #2
+            0x14000002L.toInt(), // b gr_exit
+            // gr_fail1:
+            0xd2800020L.toInt(),
+            // gr_exit:
+            0xd2800bc8L.toInt(), // movz x8, #94 (__NR_exit_group)
+            SVC,
         )
 
         /**
