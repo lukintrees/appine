@@ -304,7 +304,8 @@ void appine_dbt_cache_fingerprint(enum appine_dbt_regs regs, uint64_t out[4])
         OFF(nwatch), OFF(dbt_jump_cache), OFF(dbt_rs), OFF(ivau_page), OFF(dbt_groups), OFF(tlb),
         OFF(stlb), OFF(dit), JC_OFF, JC_BITS, RS_SHIFT, APPINE_TLB_ENTRIES, APPINE_STLB_ENTRIES,
         APPINE_ARENA_SEG_SHIFT, APPINE_ARENA_SEG_BITS, APPINE_ARENA_SEG_HASH_SHIFT,
-        ARENA_TLB_STUB_MAX_WORDS, ARENA_TLB_SP_STUB_MAX_WORDS, ARENA_GROUP_SPAN, MAX_BLOCK_INSNS,
+        sizeof(struct appine_arena_fast_fixup), ARENA_TLB_STUB_MAX_WORDS,
+        ARENA_TLB_SP_STUB_MAX_WORDS, ARENA_GROUP_SPAN, MAX_BLOCK_INSNS,
         MAX_BLOCK_WORDS, ENTRY_CHECK_WORDS, LINK_FP_LIVE, TO_COUNT, GROUP_SPAN,
         GROUP_SLOTS, appine_guest_hwcap(), appine_guest_hwcap2(), appine_guest_midr(),
         appine_fpcr_write_mask(), appine_native_available(), regs, r->ctx, r->t0, r->t1, r->t2,
@@ -706,6 +707,15 @@ static bool valid_arena_meta(const struct record *e, const uint8_t *words, unsig
         for (unsigned j = fx.npin; j < ARENA_FAST_FIXUP_MAX_PINS; j++) {
             if (fx.pin_reg[j] || fx.pin_host[j])
                 return false;
+        }
+        for (unsigned reg = 0; reg < 32; reg++) {
+            unsigned slot = arena_fast_fixup_slot(&fx, reg);
+            if ((fx.shifted_mask >> reg) & 1u) {
+                if (slot >= ARENA_FAST_FIXUP_MAX_SLOTS)
+                    return false;
+            } else if (slot != 0) {
+                return false;
+            }
         }
     }
     return true;

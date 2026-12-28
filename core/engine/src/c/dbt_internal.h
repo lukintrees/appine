@@ -4045,7 +4045,8 @@ struct dbt_disk_arena_fault {
 _Static_assert(sizeof(struct dbt_disk_arena_fault) == 8, "compact disk arena fault layout");
 _Static_assert(MAX_BLOCK_WORDS <= (1u << ARENA_DISK_FAULT_OFF_BITS),
                "block host word offset fits in dbt_disk_arena_fault");
-_Static_assert(sizeof(struct appine_arena_fast_fixup) == 24,
+_Static_assert(sizeof(struct appine_arena_fast_fixup) == 40 &&
+                   offsetof(struct appine_arena_fast_fixup, shift_slot) == 24,
                "appine_arena_fast_fixup wire layout");
 
 struct dbt_disk_record {

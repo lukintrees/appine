@@ -382,6 +382,8 @@ _Static_assert(APPINE_DIRECT_ARENA_MIN_SIZE > APPINE_DIRECT_ARENA_GUARD &&
 #define ARENA_FAULT_WRITE (1u << 0)
 #define ARENA_FAULT_FAST_LOOP (1u << 1)
 #define ARENA_FAST_FIXUP_MAX_PINS 6u
+#define ARENA_FAST_FIXUP_MAX_SLOTS 7u /* matches FAST_LOOP_MAX_PTRS (cpu->dbt_groups[0..6]) */
+#define ARENA_FAST_FIXUP_SHIFT_BYTES 16u /* 32 guest regs (x0..x30 + SP) * 4-bit slot */
 
 enum appine_arena_recover {
     APPINE_ARENA_RECOVER_NONE = 0,
@@ -399,12 +401,27 @@ struct appine_arena_fault_entry {
 
 struct appine_arena_fast_fixup {
     uint32_t borrow_mask;  /* host x0..x30 borrowed by fast_loop (skip u->regs[r]) */
-    uint32_t shifted_mask; /* guest x0..x30 (bit 31 = SP) shifted by +arena_base at fault site */
+    uint32_t shifted_mask; /* guest x0..x30 (bit 31 = SP) shifted by +dbt_groups[slot] at fault site */
     uint8_t npin;          /* 0..6 pinned stolen guest regs */
     uint8_t pin_reg[ARENA_FAST_FIXUP_MAX_PINS];
     uint8_t pin_host[ARENA_FAST_FIXUP_MAX_PINS];
     uint8_t pad[3];
+    uint8_t shift_slot[ARENA_FAST_FIXUP_SHIFT_BYTES]; /* 4-bit dbt_groups[0..6] slot per reg 0..31 (0 when unshifted) */
 };
+
+static inline unsigned arena_fast_fixup_slot(const struct appine_arena_fast_fixup *fx,
+                                             unsigned reg)
+{
+    return (unsigned)((fx->shift_slot[reg >> 1] >> ((reg & 1u) * 4u)) & 0xfu);
+}
+
+static inline void arena_fast_fixup_set_slot(uint8_t shift_slot[ARENA_FAST_FIXUP_SHIFT_BYTES],
+                                             unsigned reg, unsigned slot)
+{
+    unsigned sh = (reg & 1u) * 4u;
+    shift_slot[reg >> 1] =
+        (uint8_t)((shift_slot[reg >> 1] & ~(0xfu << sh)) | ((slot & 0xfu) << sh));
+}
 
 #define ARENA_MEMOP_MAX_RANGES 8u
 

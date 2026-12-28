@@ -61,6 +61,8 @@ static inline bool fetch_guest_fast(struct xlate *x, unsigned idx, uint32_t *out
 #define FAST_LOOP_MAX_WORDS 1600
 #define FAST_LOOP_MAX_DA_MEMS 64
 _Static_assert(FAST_LOOP_MAX_PTRS < GROUP_SLOTS, "dbt_groups[7] holds safe_iters during prologue");
+_Static_assert(FAST_LOOP_MAX_PTRS <= ARENA_FAST_FIXUP_MAX_SLOTS,
+               "FAST_LOOP_MAX_PTRS must fit in appine_arena_fast_fixup::shift_slot");
 _Static_assert(FAST_LOOP_MAX_PINS <= ARENA_FAST_FIXUP_MAX_PINS,
                "FAST_LOOP_MAX_PINS must fit in appine_arena_fast_fixup::pin_reg");
 
@@ -215,11 +217,15 @@ struct fast_loop {
     uint64_t lit_addr[FAST_LOOP_MAX_LITS];
     uint8_t lit_host[FAST_LOOP_MAX_LITS];
     uint8_t unshift_add_p1[FAST_LOOP_MAX_INSNS]; /* 0 = normal; >0 = 1 + borrowed addend host reg */
-    uint32_t da_shifted_mask[FAST_LOOP_MAX_INSNS]; /* Direct Arena: shifted regs before insn i */
+    struct {
+        uint32_t sm;
+        uint8_t slot[ARENA_FAST_FIXUP_SHIFT_BYTES];
+    } da_uniq[MAX_BLOCK_FAST_FIXUPS]; /* Direct Arena: deduplicated (shifted_mask, shift_slot) */
+    uint8_t da_nuniq;
     uint32_t da_mem_bits[(FAST_LOOP_MAX_INSNS + 31) / 32]; /* Direct Arena: faulting memop insns */
     uint32_t da_borrow_mask; /* Direct Arena: borrowed host regs 0..30 */
-    uint8_t da_shifted_bound; /* Direct Arena: non-stolen CMP bound_reg shifted by ARENA_BASE, or 31 */
-    uint8_t da_fixup_idx[FAST_LOOP_MAX_INSNS]; /* Direct Arena: local x->fast_fixups[] index */
+    uint8_t da_shifted_bound; /* Direct Arena: non-stolen CMP bound_reg shifted by dbt_groups[cnt_pi], or 31 */
+    uint8_t da_fixup_idx[FAST_LOOP_MAX_INSNS]; /* Direct Arena: local fixup index (remapped in register_fast_da_fixups) */
     struct fast_ptr ptrs[FAST_LOOP_MAX_PTRS];
     struct fast_stream streams[FAST_LOOP_MAX_STREAMS];
     struct fast_side_exit side_exits[FAST_LOOP_MAX_SIDE_EXITS + 1];
@@ -2120,7 +2126,6 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
         for (unsigned b = 0; b < fl->nborrow; b++)
             bmask |= 1u << fl->borrow_host[b];
         fl->da_borrow_mask = bmask;
-        uint32_t uniq_sm[MAX_BLOCK_FAST_FIXUPS];
         unsigned nuniq = 0;
         for (unsigned i = 0; i < back_idx; i++) {
             if (!mem_snap_idx[i])
@@ -2130,24 +2135,38 @@ static bool analyze_fast_loop(struct xlate *x, struct fast_loop *fl)
              * written before this memory access (its shiftedness would differ on iter 0 vs 1+). */
             if ((all_aliases & ~snap_written[si]) != 0)
                 return false;
-            uint32_t sm = shifted_ptrs & UINT32_C(0x80000000);
-            if (fl->da_shifted_bound < 31)
-                sm |= 1u << fl->da_shifted_bound;
-            for (unsigned r = 0; r < 31; r++) {
-                if (snap_root[si][r] >= 0 && ((shifted_ptrs >> (unsigned)snap_root[si][r]) & 1u))
-                    sm |= 1u << r;
+            uint32_t sm = 0;
+            uint8_t slots[ARENA_FAST_FIXUP_SHIFT_BYTES] = {0};
+            if (shifted_ptrs & UINT32_C(0x80000000)) {
+                sm |= UINT32_C(0x80000000);
+                arena_fast_fixup_set_slot(slots, 31, (unsigned)ptr_map[31]);
             }
-            fl->da_shifted_mask[i] = sm;
+            for (unsigned r = 0; r < 31; r++) {
+                if (snap_root[si][r] >= 0 && ((shifted_ptrs >> (unsigned)snap_root[si][r]) & 1u)) {
+                    sm |= 1u << r;
+                    arena_fast_fixup_set_slot(slots, r, (unsigned)ptr_map[(unsigned)snap_root[si][r]]);
+                }
+            }
+            if (fl->da_shifted_bound < 31) {
+                sm |= 1u << fl->da_shifted_bound;
+                arena_fast_fixup_set_slot(slots, fl->da_shifted_bound,
+                                          (unsigned)ptr_map[fl->cnt_reg]);
+            }
             fl->da_mem_bits[i / 32] |= 1u << (i % 32);
             unsigned k = 0;
-            while (k < nuniq && uniq_sm[k] != sm)
+            while (k < nuniq &&
+                   (fl->da_uniq[k].sm != sm || memcmp(fl->da_uniq[k].slot, slots, sizeof(slots)) != 0))
                 k++;
             if (k == nuniq) {
                 if (x->nfast_fixups + nuniq >= MAX_BLOCK_FAST_FIXUPS)
                     return false;
-                uniq_sm[nuniq++] = sm;
+                fl->da_uniq[nuniq].sm = sm;
+                memcpy(fl->da_uniq[nuniq].slot, slots, sizeof(slots));
+                nuniq++;
             }
+            fl->da_fixup_idx[i] = (uint8_t)k;
         }
+        fl->da_nuniq = (uint8_t)nuniq;
     }
 
     /* Worst-case host words for prologue + fast body + epilogues must leave room for slow_loop */
@@ -2727,22 +2746,27 @@ static void emit_fast_body(struct xlate *x, const struct fast_loop *fl, bool spl
 
 static void register_fast_da_fixups(struct xlate *x, struct fast_loop *fl)
 {
-    for (unsigned i = 0; i < fl->back_idx; i++) {
-        if (!((fl->da_mem_bits[i / 32] >> (i % 32)) & 1u))
-            continue;
+    uint8_t map[MAX_BLOCK_FAST_FIXUPS];
+    for (unsigned u = 0; u < fl->da_nuniq; u++) {
         struct appine_arena_fast_fixup fx = {
             .borrow_mask = fl->da_borrow_mask,
-            .shifted_mask = fl->da_shifted_mask[i],
+            .shifted_mask = fl->da_uniq[u].sm,
             .npin = (uint8_t)fl->npin,
         };
         for (unsigned k = 0; k < fl->npin; k++) {
             fx.pin_reg[k] = fl->pin_reg[k];
             fx.pin_host[k] = fl->pin_host[k];
         }
+        memcpy(fx.shift_slot, fl->da_uniq[u].slot, sizeof(fx.shift_slot));
         int idx = dbt_add_arena_fast_fixup(x, &fx);
         if (idx < 0)
             appine_guard_fail();
-        fl->da_fixup_idx[i] = (uint8_t)idx;
+        map[u] = (uint8_t)idx;
+    }
+    for (unsigned i = 0; i < fl->back_idx; i++) {
+        if (!((fl->da_mem_bits[i / 32] >> (i % 32)) & 1u))
+            continue;
+        fl->da_fixup_idx[i] = map[fl->da_fixup_idx[i]];
     }
 }
 
@@ -2791,7 +2815,7 @@ static void emit_fast_da_resolve_endpoints(struct xlate *x, struct fast_bails *b
 /* Direct Arena stream range check: validates that all `safe_iters` iterations of stream `s` lie
  * inside either Window 0 (`ARENA_BASE`) or one mirrored `128 MiB` sparse high-VA segment
  * (`seg.delta`), leaving the resolved host addend in `T2`. Any demand-page, CoW, or unmapped fault
- * traps precisely via guard.c (which unshifts each register from Window 0 or `rev[]`).
+ * traps precisely via guard.c (which unshifts each shifted register via `cpu->dbt_groups[slot]`).
  * Expects `T0 = first = G_eff + lo`; clobbers `T0`, `T1`, `T2`. */
 static void emit_fast_da_range_check(struct xlate *x, const struct fast_stream *s, uint32_t span,
                                      size_t iters_off, struct fast_bails *bails)

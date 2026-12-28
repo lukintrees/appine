@@ -276,24 +276,6 @@ static const struct appine_arena_seg_rev *find_arena_seg_rev(
     return NULL;
 }
 
-/* Resolve the unique host-to-guest shift delta (`arena_base` for Window 0, or `seg->delta` for an
- * active sparse segment) covering a fast-loop shifted pointer value `host_val`. */
-static bool find_arena_unshift_delta(const struct guard *g, uint64_t host_val, uint64_t guard_bytes,
-                                     uint64_t *out_delta)
-{
-    if (host_val >= g->arena_base - guard_bytes &&
-        host_val < g->arena_base + g->arena_size + guard_bytes) {
-        *out_delta = g->arena_base;
-        return true;
-    }
-    const struct appine_arena_seg_rev *seg = find_arena_seg_rev(g->arena_segs, host_val, guard_bytes);
-    if (seg) {
-        *out_delta = seg->delta;
-        return true;
-    }
-    return false;
-}
-
 /* Attempt to recover a synchronous SIGSEGV/SIGBUS from a direct-arena Tier 1 memory instruction.
  * Returns APPINE_ARENA_RECOVER_FAULT (fault fields populated for APPINE_EXIT_FAULT),
  * APPINE_ARENA_RECOVER_STEP_TIER0 (step one instruction in Tier 0), or APPINE_ARENA_RECOVER_NONE
@@ -367,16 +349,16 @@ static enum appine_arena_recover try_recover_arena_sigsegv(struct guard *g, int 
         uint32_t sh = fx->shifted_mask;
         for (uint32_t bits = sh & UINT32_C(0x7fffffff); bits; bits &= bits - 1) {
             unsigned r = (unsigned)__builtin_ctz(bits);
-            uint64_t d;
-            if (!find_arena_unshift_delta(g, cpu->x[r], a->guard_bytes, &d))
+            unsigned slot = arena_fast_fixup_slot(fx, r);
+            if (slot >= ARENA_FAST_FIXUP_MAX_SLOTS)
                 return APPINE_ARENA_RECOVER_NONE;
-            cpu->x[r] -= d;
+            cpu->x[r] -= cpu->dbt_groups[slot];
         }
         if (sh & UINT32_C(0x80000000)) {
-            uint64_t d;
-            if (!find_arena_unshift_delta(g, cpu->sp, a->guard_bytes, &d))
+            unsigned slot = arena_fast_fixup_slot(fx, 31);
+            if (slot >= ARENA_FAST_FIXUP_MAX_SLOTS)
                 return APPINE_ARENA_RECOVER_NONE;
-            cpu->sp -= d;
+            cpu->sp -= cpu->dbt_groups[slot];
         }
     }
 

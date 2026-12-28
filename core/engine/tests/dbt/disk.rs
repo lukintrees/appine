@@ -5494,6 +5494,8 @@ fn direct_arena_templates_disk_export_validate_merge_and_fault_recovery() {
                         b[faults_off + 8..faults_off + 10].copy_from_slice(&first.to_le_bytes());
                     });
                 }
+                const FAST_FIXUP_BYTES: usize = 40;
+                const SHIFT_SLOT_OFF: usize = 24;
                 if nfixups >= 1 {
                     checked_fast_fixup = true;
                     // Fault referencing out-of-range fast_fixup index.
@@ -5510,9 +5512,28 @@ fn direct_arena_templates_disk_export_validate_merge_and_fault_recovery() {
                     mutate_and_reject(&|b| b[fixups_off + 8] = 7);
                     // fast_fixup non-zero pad byte.
                     mutate_and_reject(&|b| b[fixups_off + 21] = 1);
+                    // fast_fixup shift_slot out-of-range (>= 7) for a shifted reg, and non-zero
+                    // for an unshifted reg.
+                    let shifted_mask = word(raw, fixups_off + 4);
+                    let sr = (0..32u32)
+                        .find(|&r| ((shifted_mask >> r) & 1) != 0)
+                        .expect("fast_loop fixup must have at least one shifted reg");
+                    let sr_byte = fixups_off + SHIFT_SLOT_OFF + (sr as usize >> 1);
+                    let sr_sh = ((sr & 1) * 4) as u8;
+                    mutate_and_reject(&|b| {
+                        b[sr_byte] = (b[sr_byte] & !(0x0fu8 << sr_sh)) | (7u8 << sr_sh);
+                    });
+                    let ur = (0..32u32)
+                        .find(|&r| ((shifted_mask >> r) & 1) == 0)
+                        .expect("fast_loop fixup must have at least one unshifted reg");
+                    let ur_byte = fixups_off + SHIFT_SLOT_OFF + (ur as usize >> 1);
+                    let ur_sh = ((ur & 1) * 4) as u8;
+                    mutate_and_reject(&|b| {
+                        b[ur_byte] = (b[ur_byte] & !(0x0fu8 << ur_sh)) | (1u8 << ur_sh);
+                    });
                 }
 
-                off = fixups_off + 24 * nfixups;
+                off = fixups_off + FAST_FIXUP_BYTES * nfixups;
             }
             assert_eq!(off, raw.len());
             assert!(checked_fault && checked_multi_fault && checked_fast_fixup && checked_leaf_ro);
