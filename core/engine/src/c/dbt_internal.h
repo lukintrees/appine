@@ -556,6 +556,7 @@ static inline uint64_t block_key(const struct block *b)
  * before overwriting FIFO so alternating leaders never collide). */
 #define NOGROUP_MAX 64
 #define NOGROUP_SPAN 256 /* bytes after a failed leader where grouping stays disabled */
+#define STRIKE_CASCADE_LIMIT 8 /* cascading hits in NOGROUP_SPAN before ungrouping earliest leader */
 #define STRIKES 64
 
 /* Capacity of d->words (guest words kept for recheck/invalidation); kept fixed at 96 MiB so
@@ -761,6 +762,7 @@ struct appine_dbt {
     _Atomic unsigned nogroup_count; /* bounded so lock-free scans never run past the FIFO */
     unsigned nogroup_next;
     uint64_t strikes[STRIKES];
+    uint8_t strike_hits[STRIKES];
     unsigned strikes_next;
     /* The mappings the translations are in, recorded before returning to the pool
      * (appine_dbt_set_sources) */

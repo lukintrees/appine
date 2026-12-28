@@ -58,8 +58,8 @@ use crate::direct_arena::{
     ArenaMirrorOutcome, ArenaOpResult, ArenaOwners, CANONICAL_LARGE_START_DIRECT,
     CANONICAL_LIB_END_DIRECT, CANONICAL_LIB_START_DIRECT, CANONICAL_MEDIUM_LIB_MAX,
     CANONICAL_MEDIUM_START_DIRECT, CANONICAL_SMALL_LIB_MAX, ET_DYN_BASE_DIRECT, GUARD_BYTES,
-    MAX_GAP_DIRECT, MIN_ARENA_SIZE, MIN_GAP_DIRECT, MemfdAlloc, MemfdSlabLease,
-    RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, WRITABLE_FILE_MEMFD_MAX,
+    MAX_GAP_DIRECT, MIN_ARENA_SIZE, MIN_GAP_DIRECT, MemfdAlloc, MemfdBackingOwner,
+    RETAINED_MAX_ENTRY_LEN, STACK_TOP_DIRECT, SegMemfd, WRITABLE_FILE_MEMFD_MAX,
 };
 use crate::errno::Errno;
 use crate::loader::{STACK_SIZE, STACK_TOP};
@@ -1916,6 +1916,9 @@ pub struct Mm {
     parent_fork_stats: Option<Arc<direct_arena::ForkArenaStats>>,
     /// Whether this address space may contain any Direct Arena `memfd`-backed `PrivateFile` VMAs.
     has_private_file_memfds: bool,
+    /// Per-`128 MiB` high-VA guest segment unified backing `memfd`s (weakly held so each `128 MiB`
+    /// mapping unmaps automatically off-BKL once the last `HostRegion` in that segment drops).
+    seg_memfds: RefCell<HashMap<u64, std::sync::Weak<SegMemfd>>>,
     /// Host helper PID when this address space runs under the Native Execution Backend.
     native_pid: Option<i32>,
     /// Lightweight guest metadata & pinned GPU/audio mappings for native processes (keyed by start VA).
@@ -1949,6 +1952,13 @@ struct ArenaCowInterval {
     len: u64,
     prot: Option<u32>,
     borrowed: bool,
+}
+
+struct ArenaVmaFd<'a> {
+    fd: i32,
+    offset: u64,
+    shared: bool,
+    unified: Option<(u64, &'a Arc<OwnedFd>)>,
 }
 
 struct PrivateFile {
@@ -2034,6 +2044,7 @@ impl Mm {
             fork_arena_stats: None,
             parent_fork_stats: None,
             has_private_file_memfds: false,
+            seg_memfds: RefCell::new(HashMap::new()),
             native_pid: None,
             native_maps: BTreeMap::new(),
             native_unmap_tombstones: std::collections::VecDeque::new(),
@@ -3656,9 +3667,11 @@ impl Mm {
         self.arena_op_or_demote(|a| a.protect(gva, len, guest_prot));
     }
 
-    /// Resolves the backing `(raw_fd, fd_offset_at_lo, shared)` for mirroring `[lo, hi)` of VMA
+    /// Resolves the backing `(fd, offset, shared, unified)` for mirroring `[lo, hi)` of VMA
     /// `(s, v)` with `guest_prot`. Returns `None` if this VMA cannot be coherently mirrored.
-    fn arena_vma_fd(v: &Vma, s: u64, lo: u64, guest_prot: u32) -> Option<(i32, u64, bool)> {
+    /// `unified` is `Some((seg_id, &fd))` when backed by a per-segment `128 MiB` [`SegMemfd`] at
+    /// exact 1:1 guest segment offset.
+    fn arena_vma_fd(v: &Vma, s: u64, lo: u64, guest_prot: u32) -> Option<ArenaVmaFd<'_>> {
         use std::os::fd::AsRawFd;
         if v.reserved()
             || v.foreign()
@@ -3672,16 +3685,40 @@ impl Mm {
             let region_delta =
                 (v.host.as_ptr() as usize).checked_sub(v.region.base.as_ptr() as usize)? as u64;
             let fd_off = backing.base_offset + region_delta + (lo - s);
-            return Some((backing.fd.as_raw_fd(), fd_off, backing.shared));
+            let unified = match &backing.owner {
+                Some(MemfdBackingOwner::Seg(lease)) => {
+                    let seg_tag = lo >> direct_arena::ARENA_SEG_SHIFT;
+                    let seg_rel = lo & (direct_arena::ARENA_SEG_SIZE - 1);
+                    (lease.guest_seg() == seg_tag && fd_off == seg_rel)
+                        .then_some((lease.seg_id(), &backing.fd))
+                }
+                _ => None,
+            };
+            return Some(ArenaVmaFd {
+                fd: backing.fd.as_raw_fd(),
+                offset: fd_off,
+                shared: backing.shared,
+                unified,
+            });
         }
         if v.backing == Backing::Shared {
             let (fd, file_off) = v.file.as_ref()?;
-            return Some((fd.as_raw_fd(), file_off + (lo - s), true));
+            return Some(ArenaVmaFd {
+                fd: fd.as_raw_fd(),
+                offset: file_off + (lo - s),
+                shared: true,
+                unified: None,
+            });
         }
         if v.backing == Backing::PrivateFile && !v.written.get() && (guest_prot & prot::WRITE == 0)
         {
             let (fd, file_off) = v.file.as_ref()?;
-            return Some((fd.as_raw_fd(), file_off + (lo - s), false));
+            return Some(ArenaVmaFd {
+                fd: fd.as_raw_fd(),
+                offset: file_off + (lo - s),
+                shared: false,
+                unified: None,
+            });
         }
         None
     }
@@ -3804,7 +3841,13 @@ impl Mm {
                 self.arena_op_with_relief(|a| a.unmirror(lo, hi - lo)),
             );
         }
-        let Some((fd, base_fd_off, shared)) = Self::arena_vma_fd(v, s, lo, guest_prot) else {
+        let Some(ArenaVmaFd {
+            fd,
+            offset: base_fd_off,
+            shared,
+            unified,
+        }) = Self::arena_vma_fd(v, s, lo, guest_prot)
+        else {
             return ArenaMirrorStatus::Skipped;
         };
         if v.backing == Backing::Anonymous
@@ -3822,6 +3865,7 @@ impl Mm {
                             base_fd_off + (op.start - lo),
                             p,
                             shared,
+                            unified,
                         )
                     }) {
                         ArenaOpResult::Ok => true,
@@ -3849,7 +3893,7 @@ impl Mm {
             };
         }
         ArenaMirrorStatus::from_op(self.arena_op_with_relief(|a| {
-            a.ensure_mirrored_fd(lo, hi - lo, fd, base_fd_off, guest_prot, shared)
+            a.ensure_mirrored_fd(lo, hi - lo, fd, base_fd_off, guest_prot, shared, unified)
         }))
     }
 
@@ -4127,7 +4171,7 @@ impl Mm {
                 }
                 let fd_off = base_fd_off + (p - b_gva);
                 match self.arena_op_with_relief(|a| {
-                    a.ensure_mirrored_fd(p, run_end - p, fd, fd_off, ro, true)
+                    a.ensure_mirrored_fd(p, run_end - p, fd, fd_off, ro, true, None)
                 }) {
                     ArenaOpResult::Ok => ok = true,
                     ArenaOpResult::OutOfMemory => return ArenaMirrorStatus::OutOfMemory,
@@ -4230,7 +4274,10 @@ impl Mm {
         // untouched `borrowed` pages pointing at their original owner until written.
         self.recall_range(s, s + len)?;
         let host_len = usize::try_from(len).map_err(|_| Errno::ENOMEM)?;
-        let alloc = direct_arena::alloc_memfd_region_pooled(host_len).map_err(|_| Errno::ENOMEM)?;
+        let alloc = match self.alloc_seg_memfd_at(s, host_len) {
+            Some(a) => a,
+            None => direct_arena::alloc_memfd_region_pooled(host_len).map_err(|_| Errno::ENOMEM)?,
+        };
         let new_host = alloc.base();
         let new_region = HostRegion::memfd_alloc(alloc, host_len, true);
 
@@ -7621,7 +7668,8 @@ impl Mm {
                     return Err(Errno::EAGAIN);
                 }
                 let offset = old_end - start;
-                Some(self.extension(tail, offset, grow, Some(dst))?)
+                let ext_start = dst.checked_add(kept).ok_or(Errno::ENOMEM)?;
+                Some(self.extension(tail, offset, grow, Some(dst), Some(ext_start))?)
             } else {
                 None
             };
@@ -7650,7 +7698,7 @@ impl Mm {
             if self.grow_tail(start, grow)? {
                 return Ok(old);
             }
-            let ext = self.extension(&self.vmas[&start], offset, grow, None)?;
+            let ext = self.extension(&self.vmas[&start], offset, grow, None, Some(old_end))?;
             self.insert_extension(old_end, ext)?;
             return Ok(old);
         }
@@ -7658,7 +7706,8 @@ impl Mm {
             return Err(Errno::ENOMEM);
         }
         let dst = self.find_free(new_len).ok_or(Errno::ENOMEM)?;
-        let ext = self.extension(tail, offset, grow, Some(dst))?;
+        let ext_start = dst.checked_add(old_len).ok_or(Errno::ENOMEM)?;
+        let ext = self.extension(tail, offset, grow, Some(dst), Some(ext_start))?;
         self.move_room(0)?;
         self.move_and_extend(old, old_len, dst, Some(ext))?;
         Ok(dst)
@@ -7869,7 +7918,7 @@ impl Mm {
         if v.locked && !self.can_lock(new_len, memlock_limit) {
             return Err(Errno::EAGAIN);
         }
-        let copy = self.extension(&v, old - s, new_len, Some(dst))?;
+        let copy = self.extension(&v, old - s, new_len, Some(dst), Some(dst))?;
         self.insert_vma(dst, copy)?;
         Ok(dst)
     }
@@ -7883,6 +7932,7 @@ impl Mm {
         offset: u64,
         len: u64,
         destination: Option<u64>,
+        target_start: Option<u64>,
     ) -> Result<Vma, Errno> {
         if template.foreign() || template.region.gpu.is_some() {
             return Err(Errno::EFAULT);
@@ -7933,6 +7983,8 @@ impl Mm {
                     let region = HostRegion::reserved();
                     let host = region.base;
                     (region, host)
+                } else if let Some(at) = target_start {
+                    self.new_anonymous_for_mm_at(at, len, reserve)?
                 } else {
                     self.new_anonymous_for_mm(len, reserve)?
                 };
@@ -12399,13 +12451,75 @@ impl Mm {
         self.new_anonymous_for_mm_at(start, len, reserve)
     }
 
+    /// Whether an accessible (`prot != 0`) high-VA anonymous mapping `[start, start + len)` should
+    /// claim a 1:1 offset-aligned slice of a per-segment unified `128 MiB` [`SegMemfd`].
+    #[inline]
+    fn arena_prefers_seg_memfd(&self, start: u64, len: u64) -> bool {
+        let win0_end = self
+            .direct_arena
+            .as_ref()
+            .map_or(MIN_ARENA_SIZE, direct_arena::ArenaLease::size);
+        if !self.direct_arena_eligible
+            || start < win0_end
+            || Self::is_high_vdso_zone(start)
+            || len < PAGE_SIZE
+            || !start.is_multiple_of(PAGE_SIZE)
+            || !len.is_multiple_of(PAGE_SIZE)
+        {
+            return false;
+        }
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        if !self.arena_sparse_high_va && direct_arena::arena_size_for_end(end).is_some() {
+            return false;
+        }
+        (start >> direct_arena::ARENA_SEG_SHIFT) == ((end - 1) >> direct_arena::ARENA_SEG_SHIFT)
+    }
+
+    /// Claims `[rel, rel + len)` from this `Mm`'s unified `128 MiB` [`SegMemfd`] for `start`'s
+    /// high-VA segment, lazily creating the `SegMemfd` if needed. Returns `None` if ineligible,
+    /// the global `SegMemfd` cap is reached, or `[rel, rel + len)` is still occupied by a live
+    /// CoW/graveyard/in-flight teardown extent (caller falls back to `MEMFD_SLAB_POOL`).
+    fn alloc_seg_memfd_at(&self, start: u64, len: usize) -> Option<MemfdAlloc> {
+        if !self.arena_prefers_seg_memfd(start, len as u64) {
+            return None;
+        }
+        let seg = start >> direct_arena::ARENA_SEG_SHIFT;
+        let rel = (start & (direct_arena::ARENA_SEG_SIZE - 1)) as usize;
+        let existing = self
+            .seg_memfds
+            .borrow()
+            .get(&seg)
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(sm) = existing {
+            return sm.try_claim(rel, len).map(MemfdAlloc::Seg);
+        }
+        let sm = SegMemfd::new(seg)?;
+        let lease = sm.try_claim(rel, len)?;
+        {
+            let mut map = self.seg_memfds.borrow_mut();
+            if map.len() >= 64 {
+                map.retain(|_, w| w.strong_count() > 0);
+            }
+            map.insert(seg, Arc::downgrade(&sm));
+        }
+        Some(MemfdAlloc::Seg(lease))
+    }
+
     fn new_anonymous_for_mm_at(
         &self,
         start: u64,
         len: u64,
         reserve: bool,
     ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
-        self.new_anonymous_with_for_mm(len, reserve, true, self.arena_prefers_memfd(start))
+        self.new_anonymous_with_for_mm(
+            Some(start),
+            len,
+            reserve,
+            true,
+            self.arena_prefers_memfd(start),
+        )
     }
 
     fn new_anonymous_for_mm(
@@ -12413,7 +12527,7 @@ impl Mm {
         len: u64,
         reserve: bool,
     ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
-        self.new_anonymous_with_for_mm(len, reserve, true, self.direct_arena_eligible)
+        self.new_anonymous_with_for_mm(None, len, reserve, true, self.direct_arena_eligible)
     }
 
     /// Like [`Mm::new_anonymous_for_mm`] with `MAP_NORESERVE`, for oversized address-space
@@ -12423,11 +12537,12 @@ impl Mm {
         &self,
         len: u64,
     ) -> Result<(Arc<HostRegion>, NonNull<u8>), Errno> {
-        self.new_anonymous_with_for_mm(len, false, false, self.direct_arena_eligible)
+        self.new_anonymous_with_for_mm(None, len, false, false, self.direct_arena_eligible)
     }
 
     fn new_anonymous_with_for_mm(
         &self,
+        start: Option<u64>,
         len: u64,
         reserve: bool,
         full: bool,
@@ -12443,12 +12558,17 @@ impl Mm {
                 return Err(Errno::ENOMEM);
             }
         }
-        if use_memfd
-            && let Ok(host_len) = usize::try_from(len)
-            && let Ok(alloc) = direct_arena::alloc_memfd_region_pooled(host_len)
-        {
-            let base = alloc.base();
-            return Ok((HostRegion::memfd_alloc(alloc, host_len, full), base));
+        if use_memfd && let Ok(host_len) = usize::try_from(len) {
+            if let Some(at) = start
+                && let Some(alloc) = self.alloc_seg_memfd_at(at, host_len)
+            {
+                let base = alloc.base();
+                return Ok((HostRegion::memfd_alloc(alloc, host_len, full), base));
+            }
+            if let Ok(alloc) = direct_arena::alloc_memfd_region_pooled(host_len) {
+                let base = alloc.base();
+                return Ok((HostRegion::memfd_alloc(alloc, host_len, full), base));
+            }
         }
         Self::new_anonymous_with(len, reserve, full)
     }
@@ -15554,7 +15674,15 @@ impl HostRegion {
     fn is_slab_memfd(&self) -> bool {
         self.arena_backing
             .as_ref()
-            .is_some_and(|b| b.is_memfd && b.slab.is_some())
+            .is_some_and(|b| b.is_memfd && matches!(b.owner, Some(MemfdBackingOwner::Slab(_))))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_seg_memfd(&self) -> bool {
+        self.arena_backing
+            .as_ref()
+            .is_some_and(|b| b.is_memfd && matches!(b.owner, Some(MemfdBackingOwner::Seg(_))))
     }
 
     #[inline]
@@ -15609,12 +15737,18 @@ impl HostRegion {
 
     fn memfd_alloc(alloc: MemfdAlloc, len: usize, full: bool) -> Arc<HostRegion> {
         let (used_start, used_end) = if full { (0, len) } else { (len, 0) };
-        let (base, fd, base_offset, slab) = match alloc {
+        let (base, fd, base_offset, owner) = match alloc {
             MemfdAlloc::Slab(lease) => {
                 let base = lease.base();
                 let fd = lease.fd();
                 let off = lease.offset();
-                (base, fd, off, Some(lease))
+                (base, fd, off, Some(MemfdBackingOwner::Slab(lease)))
+            }
+            MemfdAlloc::Seg(lease) => {
+                let base = lease.base();
+                let fd = lease.fd();
+                let off = lease.offset();
+                (base, fd, off, Some(MemfdBackingOwner::Seg(lease)))
             }
             MemfdAlloc::Dedicated { fd, base } => (base, fd, 0, None),
         };
@@ -15635,7 +15769,7 @@ impl HostRegion {
                 base_offset,
                 shared: true,
                 is_memfd: true,
-                slab,
+                owner,
             }),
         })
     }
@@ -15714,17 +15848,17 @@ impl Drop for HostRegion {
         if self.reserved || self.foreign || self.gpu.is_some() {
             return;
         }
-        if let Some(slab) = self.arena_backing.as_mut().and_then(|b| b.slab.take()) {
+        if let Some(owner) = self.arena_backing.as_mut().and_then(|b| b.owner.take()) {
             let (used_start, used_end) = self.used_range();
-            let slab_len = slab.len();
-            let mut slab = Some(slab);
+            let extent_len = owner.len();
+            let mut owner = Some(owner);
             if with_deferred(|u| {
-                u.memfd_slabs
-                    .push((slab.take().unwrap(), used_start, used_end));
+                u.memfd_extents
+                    .push((owner.take().unwrap(), used_start, used_end));
             }) {
-                UNMAPPING.fetch_add(slab_len, Ordering::Relaxed);
-            } else if let Some(slab) = slab {
-                direct_arena::release_memfd_slab(slab, used_start, used_end);
+                UNMAPPING.fetch_add(extent_len, Ordering::Relaxed);
+            } else if let Some(owner) = owner {
+                owner.release(used_start, used_end);
             }
             return;
         }
@@ -16167,8 +16301,9 @@ struct Unmapped {
     /// Private anonymous host memory kept for reuse ([`recycled`]): (start, length,
     /// commit-accounted, used start, used end).
     anonymous: Vec<(NonNull<u8>, usize, bool, usize, usize)>,
-    /// Pooled Direct Arena `memfd` slab extents to hole-punch and return outside the BKL.
-    memfd_slabs: Vec<(MemfdSlabLease, usize, usize)>,
+    /// Pooled slab and per-segment unified Direct Arena `memfd` extents to hole-punch and return
+    /// outside the BKL.
+    memfd_extents: Vec<(MemfdBackingOwner, usize, usize)>,
     /// Released child private file views kept for the next fork: (start, length, target slot).
     file_views: Vec<(NonNull<u8>, usize, Arc<ForkFileView>)>,
     /// Page tables of destroyed address spaces: freeing the intermediate tables one by one takes
@@ -16247,7 +16382,7 @@ pub(crate) fn release_unmapped() {
         disk_cache,
         regions: mut list,
         anonymous,
-        memfd_slabs,
+        memfd_extents,
         file_views,
         mmus,
         audio_streams,
@@ -16257,13 +16392,13 @@ pub(crate) fn release_unmapped() {
     };
     // Free the page tables first, then return the host memory they point at
     drop(mmus);
-    if !memfd_slabs.is_empty() {
-        let slab_total: usize = memfd_slabs.iter().map(|(s, _, _)| s.len()).sum();
-        for (slab, used_start, used_end) in memfd_slabs {
-            direct_arena::release_memfd_slab(slab, used_start, used_end);
+    if !memfd_extents.is_empty() {
+        let total: usize = memfd_extents.iter().map(|(o, _, _)| o.len()).sum();
+        for (owner, used_start, used_end) in memfd_extents {
+            owner.release(used_start, used_end);
         }
-        if slab_total != 0 {
-            UNMAPPING.fetch_sub(slab_total, Ordering::Release);
+        if total != 0 {
+            UNMAPPING.fetch_sub(total, Ordering::Release);
         }
     }
     if !anonymous.is_empty() {
@@ -16765,6 +16900,14 @@ impl Mm {
 
     pub(crate) fn is_arena_sparse_high_va_for_test(&self) -> bool {
         self.arena_sparse_high_va
+    }
+
+    pub(crate) fn vma_is_seg_memfd_for_test(&self, addr: u64) -> bool {
+        self.vmas
+            .range(..=addr)
+            .next_back()
+            .filter(|&(&s, v)| addr < s + v.len)
+            .is_some_and(|(_, v)| v.region.is_seg_memfd())
     }
 }
 

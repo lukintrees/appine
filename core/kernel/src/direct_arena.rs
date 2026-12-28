@@ -320,6 +320,32 @@ pub(crate) fn arena_size_for_end(end: u64) -> Option<u64> {
     (size <= max).then_some(size)
 }
 
+/// Backing ownership for a pooled/unified anonymous `memfd` [`HostRegion`].
+pub(crate) enum MemfdBackingOwner {
+    /// Sub-allocated extent inside a process-global `16 MiB` [`SlabChunk`].
+    Slab(MemfdSlabLease),
+    /// 1:1 guest-offset extent inside a per-`(Mm, guest_seg)` `128 MiB` [`SegMemfd`].
+    Seg(SegMemfdLease),
+}
+
+impl MemfdBackingOwner {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Slab(lease) => lease.len(),
+            Self::Seg(lease) => lease.len(),
+        }
+    }
+
+    /// Hole-punches `[used_start, used_end)` and returns the extent to its slab pool or segment.
+    pub(crate) fn release(self, used_start: usize, used_end: usize) {
+        match self {
+            Self::Slab(lease) => release_memfd_slab(lease, used_start, used_end),
+            Self::Seg(lease) => release_seg_memfd_lease(lease, used_start, used_end),
+        }
+    }
+}
+
 /// Backing file descriptor + base offset carried by a mirrorable `HostRegion`.
 pub(crate) struct ArenaBacking {
     pub(crate) fd: Arc<OwnedFd>,
@@ -331,8 +357,159 @@ pub(crate) struct ArenaBacking {
     /// `memfd_touched_pages` for fork/CoW touched-page checks, and `mincore` via
     /// `memfd_resident_pages` for RSS accounting).
     pub(crate) is_memfd: bool,
-    /// Present when backed by a sub-allocated extent inside a pooled [`SlabChunk`].
-    pub(crate) slab: Option<MemfdSlabLease>,
+    /// Present when backed by a sub-allocated extent inside a pooled [`SlabChunk`] or unified
+    /// `128 MiB` [`SegMemfd`].
+    pub(crate) owner: Option<MemfdBackingOwner>,
+}
+
+/// Maximum number of concurrent `128 MiB` per-segment unified [`SegMemfd`]s (`32 GiB` host VA
+/// cap on 39-bit hosts, `128 GiB` on 48-bit hosts). Above this cap, high-VA anonymous allocations
+/// fall back seamlessly to [`MEMFD_SLAB_POOL`] / dedicated `memfd`s.
+const SEG_MEMFD_MAX_39BIT: usize = 256;
+const SEG_MEMFD_MAX_48BIT: usize = 1024;
+
+#[inline]
+fn seg_memfd_max() -> usize {
+    if host_is_39bit() {
+        SEG_MEMFD_MAX_39BIT
+    } else {
+        SEG_MEMFD_MAX_48BIT
+    }
+}
+
+static NEXT_SEG_MEMFD_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SEG_MEMFDS: AtomicUsize = AtomicUsize::new(0);
+
+/// One `128 MiB` sparse anonymous `memfd` backing guest anonymous VMAs inside a single high-VA
+/// `128 MiB` segment `[guest_seg << 27, (guest_seg + 1) << 27)` of one [`Mm`] at exact 1:1 file
+/// offsets (`fd_offset == gva - seg_base`).
+///
+/// Adjacent anonymous commits inside the same segment share the same `(fd, contiguous_offset)`
+/// so Linux merges them into one host VMA inside [`SparseSegLease`] and mirrors/unmirrors run
+/// via pure `mprotect(2)` instead of `mmap(MAP_FIXED)`.
+pub(crate) struct SegMemfd {
+    id: u64,
+    guest_seg: u64,
+    fd: Arc<OwnedFd>,
+    base: NonNull<u8>,
+    /// Disjoint live `[offset, offset + len)` leases inside `[0, ARENA_SEG_SIZE)`. An extent is
+    /// removed only after off-BKL `FALLOC_FL_PUNCH_HOLE` completes, guaranteeing zero aliasing
+    /// across CoW borrows, `graveyard`, deferred unmaps, and `mremap`.
+    occupied: Mutex<BTreeMap<usize, usize>>,
+}
+
+// SAFETY: `SegMemfd` owns a live `128 MiB` `MAP_SHARED` `memfd` mapping until `Drop` unmaps it
+// once all `SegMemfdLease`s and `HostRegion`s have dropped.
+unsafe impl Send for SegMemfd {}
+unsafe impl Sync for SegMemfd {}
+
+impl Drop for SegMemfd {
+    fn drop(&mut self) {
+        // SAFETY: `self.base..self.base + ARENA_SEG_SIZE` was mapped by `alloc_memfd_region` and
+        // no `SegMemfdLease` or `HostRegion` references remain.
+        unsafe { appine_hal::unmap(self.base, ARENA_SEG_SIZE as usize) };
+        ACTIVE_SEG_MEMFDS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl SegMemfd {
+    pub(crate) fn new(guest_seg: u64) -> Option<Arc<Self>> {
+        let cap = seg_memfd_max();
+        ACTIVE_SEG_MEMFDS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < cap).then_some(n + 1)
+            })
+            .ok()?;
+        let Ok((fd, base)) = alloc_memfd_region(ARENA_SEG_SIZE as usize) else {
+            ACTIVE_SEG_MEMFDS.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        };
+        let id = NEXT_SEG_MEMFD_ID.fetch_add(1, Ordering::Relaxed);
+        LAYER2_SEG_MEMFDS_CREATED.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::new(Self {
+            id,
+            guest_seg,
+            fd,
+            base,
+            occupied: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    /// Atomically claims `[offset, offset + len)` inside `[0, ARENA_SEG_SIZE)` if no live
+    /// [`SegMemfdLease`] currently overlaps it. Returns `None` on overlap so the caller can fall
+    /// back safely to [`MEMFD_SLAB_POOL`] without aliasing CoW or in-flight teardown extents.
+    pub(crate) fn try_claim(self: &Arc<Self>, offset: usize, len: usize) -> Option<SegMemfdLease> {
+        let end = offset.checked_add(len)?;
+        if len == 0 || end > ARENA_SEG_SIZE as usize {
+            return None;
+        }
+        let mut occ = self.occupied.lock().unwrap_or_else(|e| e.into_inner());
+        if occ
+            .range(..=offset)
+            .next_back()
+            .is_some_and(|(_, &prev_end)| prev_end > offset)
+            || occ.range(offset..end).next().is_some()
+        {
+            return None;
+        }
+        occ.insert(offset, end);
+        Some(SegMemfdLease {
+            seg: Arc::clone(self),
+            offset,
+            len,
+        })
+    }
+
+    fn release_extent(&self, offset: usize, len: usize) {
+        let mut occ = self.occupied.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = occ.remove(&offset);
+        debug_assert_eq!(removed, Some(offset + len));
+    }
+}
+
+/// Ownership token for a 1:1 offset-aligned extent `[offset, offset + len)` inside a [`SegMemfd`].
+pub(crate) struct SegMemfdLease {
+    seg: Arc<SegMemfd>,
+    offset: usize,
+    len: usize,
+}
+
+impl SegMemfdLease {
+    #[inline]
+    pub(crate) fn seg_id(&self) -> u64 {
+        self.seg.id
+    }
+
+    #[inline]
+    pub(crate) fn guest_seg(&self) -> u64 {
+        self.seg.guest_seg
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn fd(&self) -> Arc<OwnedFd> {
+        self.seg.fd.clone()
+    }
+
+    #[inline]
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset as u64
+    }
+
+    #[inline]
+    pub(crate) fn base(&self) -> NonNull<u8> {
+        // SAFETY: `self.offset + self.len <= ARENA_SEG_SIZE`.
+        unsafe { NonNull::new_unchecked(self.seg.base.as_ptr().add(self.offset)) }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn active_seg_memfd_count_for_test() -> usize {
+    ACTIVE_SEG_MEMFDS.load(Ordering::Acquire)
 }
 
 /// Size of each reusable pooled anonymous `memfd` slab chunk (`16 MiB`).
@@ -361,6 +538,9 @@ static LAYER2_SEG_ATTACHES: AtomicU64 = AtomicU64::new(0);
 static LAYER2_SEG_DETACHES: AtomicU64 = AtomicU64::new(0);
 static LAYER2_UNMIRRORABLE_DETACHES: AtomicU64 = AtomicU64::new(0);
 static LAYER2_DEDICATED_MEMFDS: AtomicU64 = AtomicU64::new(0);
+static LAYER2_SEG_MEMFDS_CREATED: AtomicU64 = AtomicU64::new(0);
+static LAYER2_UNIFIED_MPROT: AtomicU64 = AtomicU64::new(0);
+static LAYER2_EXTERNAL_MMAP: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn note_layer2_seg_attach() {
@@ -432,6 +612,7 @@ impl MemfdSlabLease {
 /// Result of allocating anonymous `memfd` backing for a Direct Arena `HostRegion`.
 pub(crate) enum MemfdAlloc {
     Slab(MemfdSlabLease),
+    Seg(SegMemfdLease),
     Dedicated { fd: Arc<OwnedFd>, base: NonNull<u8> },
 }
 
@@ -440,6 +621,7 @@ impl MemfdAlloc {
     pub(crate) fn base(&self) -> NonNull<u8> {
         match self {
             Self::Slab(lease) => lease.base(),
+            Self::Seg(lease) => lease.base(),
             Self::Dedicated { base, .. } => *base,
         }
     }
@@ -1377,6 +1559,17 @@ impl MirrorMap {
     }
 
     fn unmirror_range(&self, host_base: u64, lo_bound: u64, end: u64) -> ArenaOpResult {
+        self.unmirror_with(lo_bound, end, |lo, hi| {
+            reset_prot_none_checked(host_base + lo, hi - lo)
+        })
+    }
+
+    fn unmirror_with(
+        &self,
+        lo_bound: u64,
+        end: u64,
+        mut clear_span: impl FnMut(u64, u64) -> ArenaOpResult,
+    ) -> ArenaOpResult {
         let mut err = ArenaOpResult::Ok;
         let mut map = self.intervals.borrow_mut();
         let first = map
@@ -1392,7 +1585,7 @@ impl MirrorMap {
             let lo = lo_bound.max(s);
             let hi = end.min(e);
             if lo < hi {
-                let res = reset_prot_none_checked(host_base + lo, hi - lo);
+                let res = clear_span(lo, hi);
                 if res != ArenaOpResult::Ok {
                     err = combine_arena_err(err, res);
                     if res == ArenaOpResult::OutOfMemory {
@@ -1488,16 +1681,90 @@ impl MirrorMap {
     }
 }
 
+/// Disjoint coalesced `[lo, hi)` byte-offset intervals inside `[0, ARENA_SEG_SIZE)`.
+#[derive(Default)]
+struct IntervalSet {
+    ranges: BTreeMap<u64, u64>,
+}
+
+impl IntervalSet {
+    #[inline]
+    fn overlaps(&self, lo: u64, hi: u64) -> bool {
+        if self.ranges.is_empty() || lo >= hi {
+            return false;
+        }
+        self.ranges
+            .range(..hi)
+            .next_back()
+            .is_some_and(|(_, &e)| e > lo)
+    }
+
+    fn insert(&mut self, mut lo: u64, mut hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let first = self.ranges.range(..lo).next_back().map_or(lo, |(&s, _)| s);
+        let overlaps: Vec<(u64, u64)> = self
+            .ranges
+            .range(first..=hi)
+            .filter(|&(&s, &e)| e >= lo && s <= hi)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in overlaps {
+            self.ranges.remove(&s);
+            lo = lo.min(s);
+            hi = hi.max(e);
+        }
+        self.ranges.insert(lo, hi);
+    }
+
+    fn remove(&mut self, lo: u64, hi: u64) {
+        if self.ranges.is_empty() || lo >= hi {
+            return;
+        }
+        let first = self.ranges.range(..=lo).next_back().map_or(lo, |(&s, _)| s);
+        let overlaps: Vec<(u64, u64)> = self
+            .ranges
+            .range(first..hi)
+            .filter(|&(&s, &e)| e > lo && s < hi)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in overlaps {
+            self.ranges.remove(&s);
+            if s < lo {
+                self.ranges.insert(s, lo);
+            }
+            if hi < e {
+                self.ranges.insert(hi, e);
+            }
+        }
+    }
+}
+
+/// Unified `128 MiB` `SegMemfd` pre-mapped as `PROT_NONE` across a [`SparseSegLease`], allowing
+/// 1:1 offset-aligned anonymous VMAs to mirror and unmirror via pure `mprotect(2)` and merge
+/// into contiguous host VMAs.
+struct UnifiedSegMap {
+    seg_id: u64,
+    /// Pins the `memfd` inode alive while `[host_base, host_base + ARENA_SEG_SIZE)` is mapped.
+    _fd: Arc<OwnedFd>,
+    /// Sub-intervals currently NOT backed by `(seg_id, rel)` (overwritten by external `mmap`s
+    /// such as CoW borrows, shared files, or `mremap`-shifted VMAs). Empty in the common case.
+    non_unified: IntervalSet,
+}
+
 /// Host fd-mirroring parameters shared across Window 0 and Layer 2 sparse segment helpers.
 #[derive(Clone, Copy)]
-struct FdMirror {
+struct FdMirror<'a> {
     fd: i32,
     offset: u64,
     hp: libc::c_int,
     shared: bool,
+    /// Present when backed by a 1:1 offset-aligned [`SegMemfd`] (`(seg_id, fd)`).
+    unified: Option<(u64, &'a Arc<OwnedFd>)>,
 }
 
-impl FdMirror {
+impl<'a> FdMirror<'a> {
     #[inline]
     fn at_delta(self, delta: u64) -> Self {
         Self {
@@ -1525,27 +1792,98 @@ struct SparseSegLease {
     host_base: u64,
     /// Relative `[0, ARENA_SEG_SIZE)` mirrored sub-intervals.
     mirrored: MirrorMap,
+    /// Optional unified `128 MiB` `SegMemfd` backing mapped over `[host_base, host_base + 128 MiB)`.
+    unified: RefCell<Option<UnifiedSegMap>>,
 }
 
 impl SparseSegLease {
     fn unmirror_all(&self) -> bool {
-        if self.mirrored.is_empty() {
+        if self.mirrored.is_empty() && self.unified.borrow().is_none() {
             return true;
         }
         if !reset_prot_none_raw(self.host_base, ARENA_SEG_SIZE) {
             return false;
         }
         self.mirrored.clear();
+        *self.unified.borrow_mut() = None;
         true
     }
 
-    fn mirror_fd_rel(&self, rel_lo: u64, len: u64, spec: FdMirror) -> ArenaOpResult {
+    /// Lazily maps `fd` across `[host_base, host_base + ARENA_SEG_SIZE)` as `PROT_NONE` once
+    /// when `self.mirrored` is empty, enabling zero-`mmap` `mprotect` mirroring for all 1:1
+    /// anonymous VMAs in this segment.
+    fn bind_unified_if_ready(&self, seg_id: u64, fd: &Arc<OwnedFd>) -> ArenaOpResult {
+        if self
+            .unified
+            .borrow()
+            .as_ref()
+            .is_some_and(|u| u.seg_id == seg_id)
+        {
+            return ArenaOpResult::Ok;
+        }
+        if !self.mirrored.is_empty() {
+            return ArenaOpResult::Ok;
+        }
         if take_injected_enomem() {
             return ArenaOpResult::OutOfMemory;
         }
+        // SAFETY: `[self.host_base, self.host_base + ARENA_SEG_SIZE)` is this leased `128 MiB`
+        // slot, `self.mirrored` is empty, and `fd` is a valid `128 MiB` `SegMemfd`.
+        let ptr = unsafe {
+            libc::mmap(
+                self.host_base as *mut libc::c_void,
+                ARENA_SEG_SIZE as usize,
+                libc::PROT_NONE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return arena_err_from_os();
+        }
+        *self.unified.borrow_mut() = Some(UnifiedSegMap {
+            seg_id,
+            _fd: Arc::clone(fd),
+            non_unified: IntervalSet::default(),
+        });
+        ArenaOpResult::Ok
+    }
+
+    fn mirror_fd_rel(&self, rel_lo: u64, len: u64, spec: FdMirror<'_>) -> ArenaOpResult {
+        let rel_hi = rel_lo + len;
         let target = (self.host_base + rel_lo) as *mut libc::c_void;
-        // SAFETY: `[self.host_base + rel_lo, self.host_base + rel_lo + len)` lies inside this
-        // `128 MiB` segment slot, `spec.fd` is valid, and `spec.hp` never grants EXEC.
+        let mut is_unified_match = false;
+        if spec.shared
+            && let Some((seg_id, ufd)) = spec.unified
+            && spec.offset == rel_lo
+        {
+            let bind_res = self.bind_unified_if_ready(seg_id, ufd);
+            if bind_res != ArenaOpResult::Ok {
+                return bind_res;
+            }
+            let unified = self.unified.borrow();
+            if let Some(u) = unified.as_ref()
+                && u.seg_id == seg_id
+            {
+                if !u.non_unified.overlaps(rel_lo, rel_hi) {
+                    // SAFETY: `[target, target + len)` is mapped 1:1 to `u._fd` at `rel_lo` and
+                    // `spec.hp` never grants EXEC.
+                    let res = unsafe { host_mprotect_checked(target, len as usize, spec.hp) };
+                    if res == ArenaOpResult::Ok {
+                        LAYER2_UNIFIED_MPROT.fetch_add(1, Ordering::Relaxed);
+                        self.mirrored.note(rel_lo, rel_hi, spec.hp);
+                    }
+                    return res;
+                }
+                is_unified_match = true;
+            }
+        }
+        if take_injected_enomem() {
+            return ArenaOpResult::OutOfMemory;
+        }
+        // SAFETY: `[self.host_base + rel_lo, self.host_base + rel_hi)` lies inside this `128 MiB`
+        // segment slot, `spec.fd` is valid, and `spec.hp` never grants EXEC.
         let ptr = unsafe {
             libc::mmap(
                 target,
@@ -1559,11 +1897,20 @@ impl SparseSegLease {
         if ptr == libc::MAP_FAILED {
             return arena_err_from_os();
         }
-        self.mirrored.note(rel_lo, rel_lo + len, spec.hp);
+        if let Some(u) = self.unified.borrow_mut().as_mut() {
+            if is_unified_match {
+                // Restored unified backing over a sub-range previously overwritten externally.
+                u.non_unified.remove(rel_lo, rel_hi);
+            } else {
+                u.non_unified.insert(rel_lo, rel_hi);
+            }
+        }
+        LAYER2_EXTERNAL_MMAP.fetch_add(1, Ordering::Relaxed);
+        self.mirrored.note(rel_lo, rel_hi, spec.hp);
         ArenaOpResult::Ok
     }
 
-    fn ensure_mirrored_fd_rel(&self, rel_lo: u64, len: u64, spec: FdMirror) -> ArenaOpResult {
+    fn ensure_mirrored_fd_rel(&self, rel_lo: u64, len: u64, spec: FdMirror<'_>) -> ArenaOpResult {
         self.mirrored.ensure_mirrored_range(
             self.host_base,
             rel_lo,
@@ -1572,6 +1919,37 @@ impl SparseSegLease {
             spec.shared,
             |a, b| self.mirror_fd_rel(a, b - a, spec.at_delta(a - rel_lo)),
         )
+    }
+
+    fn unmirror_rel(&self, lo_bound: u64, end: u64) -> ArenaOpResult {
+        let mut unified = self.unified.borrow_mut();
+        self.mirrored.unmirror_with(lo_bound, end, |lo, hi| {
+            let use_mprotect = unified
+                .as_ref()
+                .is_some_and(|u| !u.non_unified.overlaps(lo, hi));
+            if use_mprotect {
+                // SAFETY: `[host_base + lo, host_base + hi)` is backed by `u._fd` at `lo`.
+                let r = unsafe {
+                    host_mprotect_checked(
+                        (self.host_base + lo) as *mut libc::c_void,
+                        (hi - lo) as usize,
+                        libc::PROT_NONE,
+                    )
+                };
+                if r == ArenaOpResult::Ok {
+                    LAYER2_UNIFIED_MPROT.fetch_add(1, Ordering::Relaxed);
+                }
+                r
+            } else {
+                let r = reset_prot_none_checked(self.host_base + lo, hi - lo);
+                if r == ArenaOpResult::Ok
+                    && let Some(u) = unified.as_mut()
+                {
+                    u.non_unified.insert(lo, hi);
+                }
+                r
+            }
+        })
     }
 }
 
@@ -1781,6 +2159,7 @@ impl ArenaLease {
                 guest_seg,
                 host_base,
                 mirrored: MirrorMap::default(),
+                unified: RefCell::new(None),
             },
         );
         let first_table = self.seg_table.is_none();
@@ -1896,14 +2275,17 @@ impl ArenaLease {
             offset: fd_offset,
             hp,
             shared,
+            unified: None,
         };
         self.mirror_fd_impl(gva, len, spec, false)
     }
 
     /// Ensures `[gva, gva + len)` of an unchanged VMA backing `(fd, fd_offset)` is mirrored with
     /// at least `guest_prot`: skips sub-intervals already covering `guest_prot`, upgrades `shared`
-    /// mirrors in-place via `mprotect`, and calls `mmap(MAP_FIXED)` only on unmirrored gaps.
-    /// Caller must have already `unmirror`ed any prior backing at `[gva, gva + len)`.
+    /// mirrors in-place via `mprotect`, and calls `mmap(MAP_FIXED)` (or `mprotect` on a unified
+    /// `SegMemfd` segment) only on unmirrored gaps. Caller must have already `unmirror`ed any
+    /// prior backing at `[gva, gva + len)`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_mirrored_fd(
         &self,
         gva: u64,
@@ -1912,6 +2294,7 @@ impl ArenaLease {
         fd_offset: u64,
         guest_prot: u32,
         shared: bool,
+        unified: Option<(u64, &Arc<OwnedFd>)>,
     ) -> ArenaOpResult {
         let hp = Self::host_prot(guest_prot);
         let spec = FdMirror {
@@ -1919,6 +2302,7 @@ impl ArenaLease {
             offset: fd_offset,
             hp,
             shared,
+            unified,
         };
         self.mirror_fd_impl(gva, len, spec, true)
     }
@@ -1927,7 +2311,7 @@ impl ArenaLease {
         &self,
         gva: u64,
         len: u64,
-        spec: FdMirror,
+        spec: FdMirror<'_>,
         incremental: bool,
     ) -> ArenaOpResult {
         if len == 0 || !gva.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
@@ -1959,7 +2343,7 @@ impl ArenaLease {
         }
     }
 
-    fn mirror_fd_win0(&self, gva: u64, end: u64, spec: FdMirror) -> ArenaOpResult {
+    fn mirror_fd_win0(&self, gva: u64, end: u64, spec: FdMirror<'_>) -> ArenaOpResult {
         let len = end - gva;
         let target = (self.base + gva) as *mut libc::c_void;
         if spec.shared {
@@ -2014,7 +2398,7 @@ impl ArenaLease {
         &self,
         gva: u64,
         end: u64,
-        spec: FdMirror,
+        spec: FdMirror<'_>,
         incremental: bool,
     ) -> ArenaOpResult {
         let segs = self.sparse_segs.borrow();
@@ -2339,11 +2723,7 @@ impl ArenaLease {
                     let sub_lo = hi_start.max(seg_base);
                     let sub_hi = raw_end.min(seg_end);
                     if sub_lo < sub_hi {
-                        let r = seg.mirrored.unmirror_range(
-                            seg.host_base,
-                            sub_lo - seg_base,
-                            sub_hi - seg_base,
-                        );
+                        let r = seg.unmirror_rel(sub_lo - seg_base, sub_hi - seg_base);
                         err = combine_arena_err(err, r);
                         if r == ArenaOpResult::OutOfMemory {
                             return ArenaOpResult::OutOfMemory;
@@ -2828,11 +3208,16 @@ pub(crate) fn reclaim_all_sleeping(owners: &Rc<crate::cell::RefCell<ArenaOwners>
     if evicted > 0 {
         crate::debug::log(format_args!(
             "direct_arena: trim_memory evicted {evicted} sleeping owner(s) \
-             (l2_attach={} l2_detach={} l2_unmirrorable={} dedicated_memfd={})",
+             (l2_attach={} l2_detach={} l2_unmirrorable={} dedicated_memfd={} \
+             seg_memfds={} active_seg_memfds={} unified_mprot={} ext_mmap={})",
             LAYER2_SEG_ATTACHES.load(Ordering::Relaxed),
             LAYER2_SEG_DETACHES.load(Ordering::Relaxed),
             LAYER2_UNMIRRORABLE_DETACHES.load(Ordering::Relaxed),
             LAYER2_DEDICATED_MEMFDS.load(Ordering::Relaxed),
+            LAYER2_SEG_MEMFDS_CREATED.load(Ordering::Relaxed),
+            ACTIVE_SEG_MEMFDS.load(Ordering::Relaxed),
+            LAYER2_UNIFIED_MPROT.load(Ordering::Relaxed),
+            LAYER2_EXTERNAL_MMAP.load(Ordering::Relaxed),
         ));
     }
     evicted
@@ -2989,32 +3374,59 @@ pub(crate) fn alloc_memfd_region_pooled(len: usize) -> Result<MemfdAlloc, i32> {
     }))
 }
 
+/// Reclaims pages in `[used_start, used_end)` of an exclusively owned `memfd` extent via
+/// `FALLOC_FL_PUNCH_HOLE` (with `MADV_REMOVE` and zero-fill fallbacks).
+///
+/// # Safety
+/// `[base, base + len)` must map `[file_off_base, file_off_base + len)` of `fd` exclusively with
+/// no concurrent guest or host readers/writers.
+unsafe fn reclaim_memfd_extent(
+    fd: std::os::fd::RawFd,
+    file_off_base: usize,
+    base: NonNull<u8>,
+    len: usize,
+    used_start: usize,
+    used_end: usize,
+) {
+    let page = appine_hal::page_size();
+    if used_start >= used_end {
+        return;
+    }
+    let end = used_end.min(len);
+    let start = used_start.min(end) & !(page - 1);
+    let aligned_end = end.next_multiple_of(page).min(len);
+    if start >= aligned_end {
+        return;
+    }
+    let discard_len = aligned_end - start;
+    let file_off = (file_off_base + start) as u64;
+    let punched = appine_hal::punch_hole(fd, file_off, discard_len as u64).is_ok()
+        // SAFETY: caller guarantees exclusive ownership of `[base, base + len)` and page alignment.
+        || unsafe {
+            let ptr = NonNull::new_unchecked(base.as_ptr().add(start));
+            appine_hal::remove(ptr, discard_len).is_ok()
+        };
+    if !punched {
+        // SAFETY: caller guarantees exclusive ownership of `[base, base + len)`.
+        unsafe {
+            std::ptr::write_bytes(base.as_ptr().add(start), 0, discard_len);
+        }
+    }
+}
+
 /// Reclaims pages in `[used_start, used_end)` of a released slab extent via `FALLOC_FL_PUNCH_HOLE`
 /// (with `MADV_REMOVE` and zero-fill fallbacks) and returns the extent to [`MEMFD_SLAB_POOL`].
-pub(crate) fn release_memfd_slab(lease: MemfdSlabLease, used_start: usize, used_end: usize) {
-    let page = appine_hal::page_size();
-    if used_start < used_end {
-        let end = used_end.min(lease.len);
-        let start = used_start.min(end) & !(page - 1);
-        let aligned_end = end.next_multiple_of(page).min(lease.len);
-        if start < aligned_end {
-            let discard_len = aligned_end - start;
-            let file_off = (lease.offset + start) as u64;
-            let punched = appine_hal::punch_hole(lease.chunk.fd.as_raw_fd(), file_off, discard_len as u64)
-                    .is_ok()
-                    // SAFETY: `lease` owns `[lease.offset, lease.offset + lease.len)` exclusively
-                    // and `[start, start + discard_len)` is page-aligned within it.
-                    || unsafe {
-                        let ptr = NonNull::new_unchecked(lease.base().as_ptr().add(start));
-                        appine_hal::remove(ptr, discard_len).is_ok()
-                    };
-            if !punched {
-                // SAFETY: `lease` owns `[lease.offset, lease.offset + lease.len)` exclusively.
-                unsafe {
-                    std::ptr::write_bytes(lease.base().as_ptr().add(start), 0, discard_len);
-                }
-            }
-        }
+fn release_memfd_slab(lease: MemfdSlabLease, used_start: usize, used_end: usize) {
+    // SAFETY: `lease` owns `[lease.offset, lease.offset + lease.len)` exclusively.
+    unsafe {
+        reclaim_memfd_extent(
+            lease.chunk.fd.as_raw_fd(),
+            lease.offset,
+            lease.base(),
+            lease.len,
+            used_start,
+            used_end,
+        );
     }
 
     let mut dropped_chunks: Vec<Arc<SlabChunk>> = Vec::new();
@@ -3042,6 +3454,26 @@ pub(crate) fn release_memfd_slab(lease: MemfdSlabLease, used_start: usize, used_
     }
     drop(lease);
     drop(dropped_chunks);
+}
+
+/// Reclaims pages in `[used_start, used_end)` of a released [`SegMemfdLease`] via
+/// `FALLOC_FL_PUNCH_HOLE` **before** clearing the extent from [`SegMemfd::occupied`], ensuring
+/// any subsequent reuse of the same guest offset sees guaranteed zeros and never aliases an
+/// in-flight teardown.
+fn release_seg_memfd_lease(lease: SegMemfdLease, used_start: usize, used_end: usize) {
+    // SAFETY: `lease` owns `[lease.offset, lease.offset + lease.len)` exclusively.
+    unsafe {
+        reclaim_memfd_extent(
+            lease.seg.fd.as_raw_fd(),
+            lease.offset,
+            lease.base(),
+            lease.len,
+            used_start,
+            used_end,
+        );
+    }
+    lease.seg.release_extent(lease.offset, lease.len);
+    drop(lease);
 }
 
 #[cfg(test)]
@@ -5158,7 +5590,9 @@ mod tests {
         let alloc1 = alloc_memfd_region_pooled(64 * 1024).expect("slab alloc1");
         let (chunk_id1, off1) = match &alloc1 {
             MemfdAlloc::Slab(l) => (l.chunk.id, l.offset),
-            MemfdAlloc::Dedicated { .. } => panic!("64 KiB should allocate from slab pool"),
+            MemfdAlloc::Seg(_) | MemfdAlloc::Dedicated { .. } => {
+                panic!("64 KiB should allocate from slab pool")
+            }
         };
         unsafe {
             let p = alloc1.base().as_ptr() as *mut u64;
@@ -5172,7 +5606,9 @@ mod tests {
         let alloc2 = alloc_memfd_region_pooled(64 * 1024).expect("slab alloc2");
         let (chunk_id2, off2) = match &alloc2 {
             MemfdAlloc::Slab(l) => (l.chunk.id, l.offset),
-            MemfdAlloc::Dedicated { .. } => panic!("64 KiB should reuse slab pool"),
+            MemfdAlloc::Seg(_) | MemfdAlloc::Dedicated { .. } => {
+                panic!("64 KiB should reuse slab pool")
+            }
         };
         assert_eq!(chunk_id2, chunk_id1, "slab pool should reuse same chunk");
         assert_eq!(off2, off1, "coalesced extent should be reused immediately");
@@ -5335,7 +5771,9 @@ mod tests {
             MemfdAlloc::Dedicated { base, .. } => {
                 unsafe { appine_hal::unmap(base, large_len) };
             }
-            MemfdAlloc::Slab(_) => panic!("allocation > SLAB_MAX_ALLOC must use dedicated memfd"),
+            MemfdAlloc::Slab(_) | MemfdAlloc::Seg(_) => {
+                panic!("allocation > SLAB_MAX_ALLOC must use dedicated memfd")
+            }
         }
     }
 
@@ -8755,7 +9193,7 @@ mod tests {
             let raw = f.as_raw_fd();
             // 1. Mirror pages 0..2 RO via ensure_mirrored_fd.
             assert_eq!(
-                lease.ensure_mirrored_fd(base_gva, 2 * PAGE_SIZE, raw, 0, prot::READ, true),
+                lease.ensure_mirrored_fd(base_gva, 2 * PAGE_SIZE, raw, 0, prot::READ, true, None),
                 ArenaOpResult::Ok
             );
             assert!(lease.is_mirrored_with_prot(base_gva, 2 * PAGE_SIZE, prot::READ));
@@ -8765,7 +9203,7 @@ mod tests {
             // 2. Extend over pages 0..4 with RW: pages 0..2 upgrade in-place via mprotect (no
             //    mmap), pages 2..4 map the unmirrored gap.
             assert_eq!(
-                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, rw, true),
+                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, rw, true, None),
                 ArenaOpResult::Ok
             );
             assert!(lease.is_mirrored_with_prot(base_gva, 4 * PAGE_SIZE, rw));
@@ -8777,7 +9215,7 @@ mod tests {
             // 3. A subsequent read-only ensure_mirrored_fd over the already-RW range MUST NOT
             //    downgrade existing RW mirrors to RO!
             assert_eq!(
-                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, prot::READ, true),
+                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, prot::READ, true, None),
                 ArenaOpResult::Ok
             );
             assert!(
@@ -8796,7 +9234,7 @@ mod tests {
             );
             assert!(!lease.is_mirrored(base_gva + PAGE_SIZE, PAGE_SIZE));
             assert_eq!(
-                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, rw, true),
+                lease.ensure_mirrored_fd(base_gva, 4 * PAGE_SIZE, raw, 0, rw, true, None),
                 ArenaOpResult::Ok
             );
             assert!(lease.is_mirrored_with_prot(base_gva, 4 * PAGE_SIZE, rw));
@@ -9425,5 +9863,393 @@ mod tests {
         lease.detach_sparse_seg(seg_lo);
         drop(lease);
         trim_idle_superblocks();
+    }
+
+    /// Counts `/proc/self/maps` VMAs overlapping `[host_lo, host_hi)`.
+    fn count_host_vmas_in(host_lo: u64, host_hi: u64) -> usize {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        let mut count = 0usize;
+        for line in maps.lines() {
+            let Some((range, _)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some((s_hex, e_hex)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(s), Ok(e)) = (
+                u64::from_str_radix(s_hex, 16),
+                u64::from_str_radix(e_hex, 16),
+            ) else {
+                continue;
+            };
+            if e > host_lo && s < host_hi {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn unified_seg_memfd_coalesces_host_vmas_and_reclaims_on_unmap() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        crate::mm::release_unmapped();
+        let active_before = active_seg_memfd_count_for_test();
+        let rw = prot::READ | prot::WRITE;
+        let owners = new_owners();
+        let (mm_rc, _space) = new_arena_mm_sized(&owners, MIN_ARENA_SIZE);
+
+        const BASE_SANDBOX: u64 = 0x60_0000_0000; // 384 GiB, 128 MiB-aligned
+        const SANDBOX_LEN: u64 = 1u64 << 32; // 4 GiB
+        const CHUNK: u64 = 64 * 1024;
+        const N_CHUNKS: u64 = 32;
+        {
+            let mut mm = mm_rc.borrow_mut();
+            mm.mmap(
+                BASE_SANDBOX,
+                SANDBOX_LEN,
+                0,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_NORESERVE | flags::MAP_FIXED,
+                None,
+            )
+            .expect("reserve high-VA sandbox");
+            assert!(mm.is_arena_sparse_high_va_for_test());
+
+            // 1. Commit and touch 32 contiguous 64 KiB chunks via mprotect(PROT_NONE -> RW): all
+            //    share one 128 MiB SegMemfd and coalesce into <= 2 host VMAs inside the
+            //    SparseSegLease slot.
+            for i in 0..N_CHUNKS {
+                let addr = BASE_SANDBOX + i * CHUNK;
+                mm.mprotect(addr, CHUNK, rw)
+                    .expect("mprotect high-VA chunk RW");
+                assert!(
+                    mm.vma_is_seg_memfd_for_test(addr),
+                    "high-VA chunk {i} must use unified SegMemfd backing"
+                );
+                assert!(
+                    mm.arena_is_mirrored_with_prot_for_test(addr, CHUNK, rw),
+                    "high-VA chunk {i} must be eagerly mirrored RW"
+                );
+                let val = 0xfeed_0000_0000_0000u64 | i;
+                mm.write(UserSlice::new(addr, 8), &val.to_le_bytes())
+                    .unwrap();
+            }
+            assert_eq!(
+                active_seg_memfd_count_for_test(),
+                active_before + 1,
+                "32 chunks in one 128 MiB segment must share exactly 1 SegMemfd"
+            );
+
+            let seg0 = BASE_SANDBOX >> ARENA_SEG_SHIFT;
+            let seg_tbl = unsafe { &*mm.direct_arena_seg_table_ptr() };
+            let idx0 = ArenaSegTable::hash_index(seg0);
+            assert_eq!(seg_tbl.slots[idx0].tag, seg0);
+            let host_seg_base = BASE_SANDBOX.wrapping_add(seg_tbl.slots[idx0].delta);
+            let vma_count = count_host_vmas_in(host_seg_base, host_seg_base + ARENA_SEG_SIZE);
+            assert!(
+                vma_count <= 2,
+                "32 contiguous unified chunks must coalesce into <= 2 host VMAs, got {vma_count}"
+            );
+
+            // Direct host reads/writes through the unified mirror are immediately coherent with Mm.
+            for i in 0..N_CHUNKS {
+                let val = 0xfeed_0000_0000_0000u64 | i;
+                assert_eq!(
+                    unsafe { ((host_seg_base + i * CHUNK) as *const u64).read_volatile() },
+                    val
+                );
+                let val2 = 0xcafe_0000_0000_0000u64 | i;
+                unsafe {
+                    ((host_seg_base + i * CHUNK) as *mut u64).write_volatile(val2);
+                }
+                let mut buf = [0u8; 8];
+                mm.read(UserSlice::new(BASE_SANDBOX + i * CHUNK, 8), &mut buf)
+                    .unwrap();
+                assert_eq!(u64::from_le_bytes(buf), val2);
+            }
+
+            // 2. mprotect(RW -> PROT_NONE -> RW) uses pure mprotect and re-coalesces cleanly.
+            let c5 = BASE_SANDBOX + 5 * CHUNK;
+            mm.mprotect(c5, CHUNK, 0).expect("decommit chunk 5");
+            assert!(!mm.arena_is_mirrored_for_test(c5, CHUNK));
+            mm.mprotect(c5, CHUNK, rw).expect("recommit chunk 5");
+            assert!(mm.arena_is_mirrored_with_prot_for_test(c5, CHUNK, rw));
+            let mut buf = [0u8; 8];
+            mm.read(UserSlice::new(c5, 8), &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0xcafe_0000_0000_0005);
+            assert!(
+                count_host_vmas_in(host_seg_base, host_seg_base + ARENA_SEG_SIZE) <= 2,
+                "mprotect recommit must re-coalesce host VMAs"
+            );
+
+            // 3. MADV_DONTNEED punches and zeroes only chunk 3 without touching neighbors.
+            let c3 = BASE_SANDBOX + 3 * CHUNK;
+            mm.discard_range(c3, CHUNK, false)
+                .1
+                .expect("MADV_DONTNEED chunk 3");
+            mm.read(UserSlice::new(c3, 8), &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0);
+            assert_eq!(
+                unsafe { ((host_seg_base + 3 * CHUNK) as *const u64).read_volatile() },
+                0
+            );
+            mm.read(UserSlice::new(BASE_SANDBOX + 2 * CHUNK, 8), &mut buf)
+                .unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0xcafe_0000_0000_0002);
+            mm.read(UserSlice::new(BASE_SANDBOX + 4 * CHUNK, 8), &mut buf)
+                .unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0xcafe_0000_0000_0004);
+
+            // 4. munmap + sync (drain graveyard) + release_unmapped hole-punches and frees extent
+            //    for zeroed reuse.
+            let c7 = BASE_SANDBOX + 7 * CHUNK;
+            mm.munmap(c7, CHUNK).expect("munmap chunk 7");
+            mm.sync_except(None);
+            crate::mm::release_unmapped();
+            mm.mmap(
+                c7,
+                CHUNK,
+                rw,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .expect("remap chunk 7");
+            assert!(
+                mm.vma_is_seg_memfd_for_test(c7),
+                "reused chunk 7 after release_unmapped must reclaim SegMemfd extent"
+            );
+            mm.read(UserSlice::new(c7, 8), &mut buf).unwrap();
+            assert_eq!(
+                u64::from_le_bytes(buf),
+                0,
+                "reused SegMemfd extent must start strictly zeroed"
+            );
+            assert_eq!(
+                unsafe { ((host_seg_base + 7 * CHUNK) as *const u64).read_volatile() },
+                0
+            );
+
+            // 5. Cross-128 MiB-boundary anonymous allocation cleanly falls back (not SegMemfd).
+            let cross = BASE_SANDBOX + ARENA_SEG_SIZE - CHUNK;
+            mm.mmap(
+                cross,
+                2 * CHUNK,
+                rw,
+                flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                None,
+            )
+            .expect("cross-segment mmap");
+            assert!(
+                !mm.vma_is_seg_memfd_for_test(cross),
+                "cross-128 MiB mapping must not claim a single SegMemfd"
+            );
+        }
+
+        // 6. Full teardown drops all HostRegions and SparseSegLease unified pins -> count returns.
+        owners.borrow_mut().remove(mm_rc.borrow().id);
+        drop(mm_rc);
+        crate::mm::release_unmapped();
+        trim_idle_superblocks();
+        assert_eq!(
+            active_seg_memfd_count_for_test(),
+            active_before,
+            "all SegMemfd mappings must reclaim on teardown"
+        );
+    }
+
+    #[test]
+    fn unified_seg_memfd_cow_mremap_external_and_enomem_isolation() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        crate::mm::release_unmapped();
+        let active_before = active_seg_memfd_count_for_test();
+        let rw = prot::READ | prot::WRITE;
+        let owners = new_owners();
+        let (parent_rc, _space) = new_arena_mm_sized(&owners, MIN_ARENA_SIZE);
+
+        const BASE_SANDBOX: u64 = 0x68_0000_0000; // 416 GiB, 128 MiB-aligned
+        const SANDBOX_LEN: u64 = 1u64 << 32;
+        const CHUNK: u64 = 64 * 1024;
+
+        // 1. CoW non-aliasing: parent writes unified SegMemfd -> forks -> parent munmaps & remaps
+        //    same high-VA while child still holds CoW Borrowed pin -> parent must fall back to
+        //    slab pool and never corrupt child's borrowed page.
+        let child_rc = {
+            let mut parent = parent_rc.borrow_mut();
+            parent
+                .mmap(
+                    BASE_SANDBOX,
+                    SANDBOX_LEN,
+                    0,
+                    flags::MAP_PRIVATE
+                        | flags::MAP_ANONYMOUS
+                        | flags::MAP_NORESERVE
+                        | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            parent.mprotect(BASE_SANDBOX, CHUNK, rw).unwrap();
+            assert!(parent.vma_is_seg_memfd_for_test(BASE_SANDBOX));
+            parent
+                .write(
+                    UserSlice::new(BASE_SANDBOX, 8),
+                    &0x1111_2222_3333_4444u64.to_le_bytes(),
+                )
+                .unwrap();
+            let child = parent.fork().expect("fork with high-VA SegMemfd");
+            parent.munmap(BASE_SANDBOX, CHUNK).unwrap();
+            crate::mm::release_unmapped();
+            // Child still holds the lent SegMemfd extent -> parent's try_claim must reject & fall back.
+            parent
+                .mmap(
+                    BASE_SANDBOX,
+                    CHUNK,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                !parent.vma_is_seg_memfd_for_test(BASE_SANDBOX),
+                "re-allocating over child-borrowed SegMemfd extent must fall back to slab pool"
+            );
+            parent
+                .write(
+                    UserSlice::new(BASE_SANDBOX, 8),
+                    &0xdead_beef_cafe_babeu64.to_le_bytes(),
+                )
+                .unwrap();
+            child
+        };
+        {
+            let child = child_rc.borrow();
+            let mut buf = [0u8; 8];
+            child
+                .read(UserSlice::new(BASE_SANDBOX, 8), &mut buf)
+                .unwrap();
+            assert_eq!(
+                u64::from_le_bytes(buf),
+                0x1111_2222_3333_4444,
+                "child borrowed SegMemfd page must be completely isolated from parent reuse"
+            );
+        }
+        drop(child_rc);
+        crate::mm::release_unmapped();
+
+        // 2. mremap shift within the same 128 MiB segment (fd_off != seg_rel): takes external mmap
+        //    path (`non_unified`) and remains coherent, then unmap + fresh unified allocation
+        //    restores unified backing cleanly.
+        {
+            let mut parent = parent_rc.borrow_mut();
+            let src = BASE_SANDBOX + 4 * CHUNK;
+            let dst = BASE_SANDBOX + 8 * CHUNK;
+            parent.mprotect(src, CHUNK, rw).unwrap();
+            assert!(parent.vma_is_seg_memfd_for_test(src));
+            parent
+                .write(
+                    UserSlice::new(src, 8),
+                    &0xabcd_0123_4567_89efu64.to_le_bytes(),
+                )
+                .unwrap();
+            let moved = parent
+                .mremap(src, CHUNK, CHUNK, true, Some(dst))
+                .expect("mremap within segment");
+            assert_eq!(moved, dst);
+            assert_eq!(
+                parent.ensure_arena_mirrored(dst, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            let seg0 = BASE_SANDBOX >> ARENA_SEG_SHIFT;
+            let seg_tbl = unsafe { &*parent.direct_arena_seg_table_ptr() };
+            let host_seg_base =
+                BASE_SANDBOX.wrapping_add(seg_tbl.slots[ArenaSegTable::hash_index(seg0)].delta);
+            assert_eq!(
+                unsafe { ((host_seg_base + 8 * CHUNK) as *const u64).read_volatile() },
+                0xabcd_0123_4567_89ef,
+                "mremap-shifted SegMemfd VMA must mirror at its original fd_off via external mmap"
+            );
+            // Unmap the shifted VMA and allocate a fresh 1:1 unified VMA at `dst`.
+            parent.munmap(dst, CHUNK).unwrap();
+            crate::mm::release_unmapped();
+            parent
+                .mmap(
+                    dst,
+                    CHUNK,
+                    rw,
+                    flags::MAP_PRIVATE | flags::MAP_ANONYMOUS | flags::MAP_FIXED,
+                    None,
+                )
+                .unwrap();
+            assert!(parent.vma_is_seg_memfd_for_test(dst));
+            assert_eq!(
+                unsafe { ((host_seg_base + 8 * CHUNK) as *const u64).read_volatile() },
+                0,
+                "restoring unified backing over previously non_unified slot must be zeroed"
+            );
+
+            // 3. Mixed external MAP_SHARED file + unified SegMemfd in the same SparseSegLease.
+            let ext_file = filled_memfd(c"da-unified-ext", 0x5a, (CHUNK / PAGE_SIZE) as usize);
+            let ext_addr = BASE_SANDBOX + 16 * CHUNK;
+            parent
+                .mmap(
+                    ext_addr,
+                    CHUNK,
+                    rw,
+                    flags::MAP_SHARED | flags::MAP_FIXED,
+                    Some((ext_file.as_raw_fd(), 0, true)),
+                )
+                .unwrap();
+            assert_eq!(
+                parent.ensure_arena_mirrored(ext_addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert_eq!(
+                unsafe { ((host_seg_base + 16 * CHUNK) as *const u8).read_volatile() },
+                0x5a
+            );
+            // Neighboring unified chunk still works via pure mprotect.
+            let neigh = ext_addr + CHUNK;
+            parent.mprotect(neigh, CHUNK, rw).unwrap();
+            assert!(parent.vma_is_seg_memfd_for_test(neigh));
+            unsafe {
+                ((host_seg_base + 17 * CHUNK) as *mut u64).write_volatile(0x55aa_66bb_77cc_88dd);
+            }
+            let mut buf = [0u8; 8];
+            parent.read(UserSlice::new(neigh, 8), &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0x55aa_66bb_77cc_88dd);
+
+            // 4. ENOMEM injection on a second segment's unified bind degrades cleanly without
+            //    corrupting guest memory or leaking host state.
+            let seg1_addr = BASE_SANDBOX + ARENA_SEG_SIZE;
+            {
+                let _enomem = EnomemInjectGuard::new(1);
+                parent.mprotect(seg1_addr, CHUNK, rw).unwrap();
+            }
+            parent
+                .write(
+                    UserSlice::new(seg1_addr, 8),
+                    &0x2468_ace0_1357_9bdfu64.to_le_bytes(),
+                )
+                .unwrap();
+            parent.read(UserSlice::new(seg1_addr, 8), &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), 0x2468_ace0_1357_9bdf);
+        }
+
+        // 5. trim_memory (reclaim_all_sleeping) collapses SparseSegLease slots and drops unified
+        //    pins; full teardown returns ACTIVE_SEG_MEMFDS to baseline.
+        let _ = reclaim_all_sleeping(&owners);
+        owners.borrow_mut().remove(parent_rc.borrow().id);
+        drop(parent_rc);
+        crate::mm::release_unmapped();
+        trim_idle_superblocks();
+        assert_eq!(
+            active_seg_memfd_count_for_test(),
+            active_before,
+            "ACTIVE_SEG_MEMFDS must return to baseline after CoW/mremap/ENOMEM/trim teardown"
+        );
     }
 }

@@ -20416,5 +20416,65 @@ fn direct_arena_fast_loop_cross_segment_mreg_fault_unshifts_via_dbt_groups() {
     }
 }
 
+#[test]
+fn long_unrolled_group_cascade_ungroups_without_evicting_strikes() {
+    let Some(mut dbt) = Dbt::new() else {
+        return;
+    };
+    let mut g = Guest::with_data();
+    // Unrolled sequence of 128 byte loads `[x2, #0] .. [x2, #1016]` (8-byte stride, 1024-byte
+    // data span < GROUP_SPAN = 2048 B, 512 bytes of code > STRIKES * 4 = 256 B) crossing from
+    // DATA page 2 into non-contiguous host DATA page 3. Previously, each R_UNGROUP stepped one
+    // instruction and compiled a suffix block whose leader also failed R_UNGROUP, recording >64
+    // distinct PCs in strikes[64] and evicting the first leader before it could ever reach strike
+    // 2 — causing unbounded R_UNGROUP thrashing on every invocation.
+    let f = CODE + 0x100;
+    let mut insns = Vec::with_capacity(130);
+    insns.push(0xd280_0000); // mov x0, #0
+    for i in 0u32..128 {
+        let off = i * 8;
+        insns.push(0x3940_0041 | (off << 10)); // ldrb w1, [x2, #off]
+        insns.push(0x8b01_0000); // add x0, x0, x1
+    }
+    insns.push(SVC);
+    g.code(f, &insns);
+
+    // Put the first 96 loads (768 B) on page 2 and the remaining 32 loads (256 B) on page 3.
+    let start_addr = before_page(3, 96 * 8);
+    let mut expected = 0u64;
+    for i in 0u64..128 {
+        let byte = if i < 96 {
+            let off = (4096 - 96 * 8 + i * 8) as usize;
+            g.data(2, off) & 0xff
+        } else {
+            let off = ((i - 96) * 8) as usize;
+            g.data(3, off) & 0xff
+        };
+        expected += byte;
+    }
+
+    for iter in 0..5 {
+        g.cpu.state_mut().x[2] = start_addr;
+        g.run_at(&mut dbt, f);
+        assert_eq!(g.cpu.state().x[0], expected, "iter {iter} sum mismatch");
+    }
+    let s = dbt.stats();
+    // 96 failing loads span 96 * 8 = 768 bytes = 3 * NOGROUP_SPAN (256 B), so coalesced strikes
+    // ungroup the failing prefix in <= 4 entries and <= 32 total Tier 0 exits across all 5 runs
+    // (vs. 0 ungrouped and 480 exits_interp before the fix).
+    assert!(
+        s.ungrouped >= 1 && s.ungrouped <= 4,
+        "expected coalesced ungrouping across cascade, got ungrouped={} exits_interp={}",
+        s.ungrouped,
+        s.exits_interp
+    );
+    assert!(
+        s.exits_interp <= 32,
+        "expected <= 32 exits_interp across 5 runs, got {} (ungrouped={})",
+        s.exits_interp,
+        s.ungrouped
+    );
+}
+
 #[path = "dbt/disk.rs"]
 mod disk;

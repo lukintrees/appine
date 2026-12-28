@@ -1093,25 +1093,55 @@ full:
 /*
  * Leader `pc` failed the shared check, and the dispatcher has Tier 0 execute the leader. The first
  * time it is only recorded: cases such as the stack not having grown that far yet are resolved
- * once the members' own accesses have run. The second time it goes into nogroup and covering
- * blocks (in pc's page, plus page - 1 for cross-page blocks, traces, and any enclosing caller that
- * inlined a cross-page leaf callee) are retired so retranslation skips grouping. Lock held.
+ * once the members' own accesses have run. A second failure at the exact same `pc` — or
+ * `STRIKE_CASCADE_LIMIT` failures within `[s, s + NOGROUP_SPAN)` of an earlier strike `s` (e.g. a
+ * long unrolled block cascading through >STRIKES suffix leaders across a scattered page boundary,
+ * which previously evicted `s` from `strikes[64]` before it could ever reach strike 2) — records
+ * `base` into `nogroup` and retires covering blocks (overlapping `[base, pc]`, traces, and any
+ * enclosing caller that inlined a cross-page leaf callee) so retranslation skips grouping. Lock
+ * held.
  */
 void dbt_ungroup(struct appine_dbt *d, uint64_t pc, const uint32_t *site)
 {
     int empty = -1;
+    int span_match = -1;
+    uint64_t base = pc;
     for (unsigned i = 0; i < STRIKES; i++) {
-        if (d->strikes[i] == pc) {
-            d->strikes[i] = 0;
+        uint64_t s = d->strikes[i];
+        if (s == pc) {
+            base = pc;
+            span_match = -1;
             goto ungroup;
         }
-        if (empty < 0 && d->strikes[i] == 0)
+        if (s != 0 && pc - s < NOGROUP_SPAN) {
+            if (span_match < 0 || s < base) {
+                span_match = (int)i;
+                base = s;
+            }
+        }
+        if (empty < 0 && s == 0)
             empty = (int)i;
+    }
+    if (span_match >= 0) {
+        unsigned hits = (unsigned)d->strike_hits[span_match] + 1;
+        if (hits < STRIKE_CASCADE_LIMIT) {
+            d->strike_hits[span_match] = (uint8_t)hits;
+            return;
+        }
+        goto ungroup;
     }
     unsigned slot = empty >= 0 ? (unsigned)empty : d->strikes_next++ % STRIKES;
     d->strikes[slot] = pc;
+    d->strike_hits[slot] = 1;
     return;
 ungroup:
+    for (unsigned i = 0; i < STRIKES; i++) {
+        uint64_t s = d->strikes[i];
+        if (s != 0 && s - base < NOGROUP_SPAN) {
+            d->strikes[i] = 0;
+            d->strike_hits[i] = 0;
+        }
+    }
     {
         /* prepare reads these without the lock. An odd snapshot (or a changed even one)
          * cannot be installed or seed a template under an inconsistent grouping key. */
@@ -1119,21 +1149,23 @@ ungroup:
         unsigned count = atomic_load_explicit(&d->nogroup_count, memory_order_relaxed);
         atomic_store_explicit(&d->inval_seq, seq + 1, memory_order_relaxed);
         atomic_thread_fence(memory_order_release);
-        dbt_nogroup_bloom_add(d, pc);
-        atomic_store_explicit(&d->nogroup[d->nogroup_next++ % NOGROUP_MAX], pc, memory_order_relaxed);
+        dbt_nogroup_bloom_add(d, base);
+        atomic_store_explicit(&d->nogroup[d->nogroup_next++ % NOGROUP_MAX], base,
+                              memory_order_relaxed);
         if (count < NOGROUP_MAX)
             atomic_store_explicit(&d->nogroup_count, count + 1, memory_order_relaxed);
         atomic_store_explicit(&d->inval_seq, seq + 2, memory_order_release);
     }
     d->st->ungrouped++;
-    uint64_t page = pc >> APPINE_PAGE_SHIFT;
+    uint64_t first_page = base >> APPINE_PAGE_SHIFT;
+    uint64_t last_page = pc >> APPINE_PAGE_SHIFT;
     struct retire_batch r = {.n = 0};
     bool ok = true;
-    uint64_t first_p = (page > 0 && d->cross_page_blocks > 0) ? page - 1 : page;
-    for (uint64_t p = first_p; p <= page && ok; p++) {
+    uint64_t first_p = (first_page > 0 && d->cross_page_blocks > 0) ? first_page - 1 : first_page;
+    for (uint64_t p = first_p; p <= last_page && ok; p++) {
         for (uint32_t i = d->page_head[page_bucket(p)]; i; i = d->blocks[i - 1].next) {
             struct block *b = &d->blocks[i - 1];
-            if (!b->code || b->trace || b->pc > pc || pc >= b->pc + 4ull * b->nguest)
+            if (!b->code || b->trace || b->pc > pc || base >= b->pc + 4ull * b->nguest)
                 continue;
             if (b->parked) {
                 dbt_kill_parked(d, b);
@@ -1143,7 +1175,9 @@ ungroup:
             }
         }
     }
-    if (ok && !dbt_trace_ungroup(d, pc, &r))
+    if (ok && !dbt_trace_ungroup(d, base, &r))
+        ok = false;
+    if (ok && pc != base && !dbt_trace_ungroup(d, pc, &r))
         ok = false;
     /* A grouped access inside an inlined same-file leaf callee reports the callee's PC, which may
      * sit on a different page from the enclosing caller block: only scan d->blocks if neither the
@@ -1168,7 +1202,7 @@ ungroup:
                     enclosing = b;
             }
             if (enclosing &&
-                !(enclosing->pc <= pc && pc < enclosing->pc + 4ull * enclosing->nguest) &&
+                !(enclosing->pc <= pc && base < enclosing->pc + 4ull * enclosing->nguest) &&
                 !dbt_retire_add(d, &r, enclosing, false))
                 ok = false;
         }

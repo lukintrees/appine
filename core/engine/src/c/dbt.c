@@ -1836,6 +1836,7 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         d->nogroup_count = d->nogroup_next = 0;
         dbt_nogroup_bloom_clear(d);
         memset(d->strikes, 0, sizeof(d->strikes));
+        memset(d->strike_hits, 0, sizeof(d->strike_hits));
         d->strikes_next = 0;
         if (d->table->bits > TABLE_MIN_BITS) /* next user is most likely a short-lived process */
             dbt_table_resize(d, TABLE_MIN_BITS);
