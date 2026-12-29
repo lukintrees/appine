@@ -2428,49 +2428,68 @@ fn files_app_changes_reach_inotify_watchers() {
     .unwrap();
     let env = [PATH.as_bytes().to_vec()];
     let id = machine.open_console(24, 200).unwrap();
-    let script = "rm -rf /root/fw; mkdir /root/fw; timeout 4 inotifyd - /root/fw & \
-                  sleep 1; echo ready; wait";
+    // Wait until inotifyd installs its watch (visible in /proc/$p/fdinfo/*) instead of sleeping on
+    // a fixed timer, then wait for each step's console output before the next host edit so back-to-
+    // back IN_MODIFY events from open_write(truncate) and written() cannot coalesce in the queue.
+    let script = "stty -echo; rm -rf /root/fw; mkdir /root/fw; inotifyd - /root/fw & p=$!; \
+                  while kill -0 $p 2>/dev/null && \
+                        ! grep -qs '^inotify ' /proc/$p/fdinfo/* 2>/dev/null; do \
+                      sleep 0.02; \
+                  done; \
+                  echo ready; read -t 10 _; kill $p 2>/dev/null; wait $p 2>/dev/null; true";
     let argv = [b"sh".to_vec(), b"-c".to_vec(), script.as_bytes().to_vec()];
     let pid = machine
         .spawn(b"/bin/sh", &argv, &env, Stdio::Console(id))
         .unwrap();
-    let host = {
-        let store = store.to_path_buf();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let top = b"/root".as_slice();
-            let s = store.as_path();
-            let ok = |r: Result<(), appine_kernel::errno::Errno>| r.unwrap();
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::create(s, top, b"/root/fw", b"a.txt", false, (0, 0), c).map(drop)
-            }));
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::open_write(s, top, b"/root/fw/a.txt", true, false, c)?
-                    .write_all(b"edited\n")
-                    .map_err(|_| appine_kernel::errno::Errno::EIO)
-            }));
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::written(s, top, b"/root/fw/a.txt", c)
-            }));
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::rename(s, top, b"/root/fw/a.txt", b"b.txt", c)
-            }));
-            ok(appine_kernel::browse_changing(s, |s, c| {
-                browse::remove(s, top, b"/root/fw/b.txt", c)
-            }));
-        })
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut expected = String::new();
+    let mut expect_output = |more: &str| {
+        expected.push_str(more);
+        loop {
+            let text = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
+            if text.len() >= expected.len() {
+                assert_eq!(text, expected);
+                return;
+            }
+            let n = machine.read_console(id, &mut buf).unwrap();
+            assert!(n > 0, "console closed waiting for {more:?}:\n{text}");
+            raw.extend_from_slice(&buf[..n]);
+        }
     };
-    let out = read_console(&machine, id);
-    host.join().unwrap();
+
+    expect_output("ready\n");
+    let top = b"/root".as_slice();
+    appine_kernel::browse_changing(store, |s, c| {
+        browse::create(s, top, b"/root/fw", b"a.txt", false, (0, 0), c).map(drop)
+    })
+    .unwrap();
+    expect_output("n\t/root/fw\ta.txt\n");
+    appine_kernel::browse_changing(store, |s, c| {
+        browse::open_write(s, top, b"/root/fw/a.txt", true, false, c)?
+            .write_all(b"edited\n")
+            .map_err(|_| appine_kernel::errno::Errno::EIO)
+    })
+    .unwrap();
+    expect_output("r\t/root/fw\ta.txt\nc\t/root/fw\ta.txt\n");
+    appine_kernel::browse_changing(store, |s, c| browse::written(s, top, b"/root/fw/a.txt", c))
+        .unwrap();
+    expect_output("c\t/root/fw\ta.txt\nw\t/root/fw\ta.txt\n");
+    appine_kernel::browse_changing(store, |s, c| {
+        browse::rename(s, top, b"/root/fw/a.txt", b"b.txt", c)
+    })
+    .unwrap();
+    expect_output("m\t/root/fw\ta.txt\ny\t/root/fw\tb.txt\n");
+    appine_kernel::browse_changing(store, |s, c| browse::remove(s, top, b"/root/fw/b.txt", c))
+        .unwrap();
+    expect_output("d\t/root/fw\tb.txt\n");
+
+    machine.write_console(id, b"\n").unwrap();
+    let tail = read_console(&machine, id);
     assert_eq!(machine.wait(pid), ExitStatus::Exited(0));
-    let events = out.split_once("ready\n").map(|(_, e)| e).unwrap_or(&out);
-    assert_eq!(
-        events,
-        "n\t/root/fw\ta.txt\nr\t/root/fw\ta.txt\nc\t/root/fw\ta.txt\n\
-         c\t/root/fw\ta.txt\nw\t/root/fw\ta.txt\nm\t/root/fw\ta.txt\ny\t/root/fw\tb.txt\n\
-         d\t/root/fw\tb.txt\n",
-        "{out}"
-    );
+    let mut out = String::from_utf8(raw).unwrap().replace("\r\n", "\n");
+    out.push_str(&tail);
+    assert_eq!(out, expected);
     // Conversely, directories whose entries the guest changed are handed to the app (the Files app
     // refreshes them): recording starts only at the first take
     assert!(machine.take_changed_dirs().is_empty());
