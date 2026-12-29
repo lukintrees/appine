@@ -13,7 +13,7 @@ use std::any::Any;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
@@ -517,6 +517,15 @@ const SLAB_CHUNK_BYTES: usize = 16 << 20;
 /// Maximum single allocation served from [`MEMFD_SLAB_POOL`] (`2 MiB`); larger VMAs use a
 /// dedicated `memfd` so huge mappings never fragment slab chunks.
 const SLAB_MAX_ALLOC: usize = 2 << 20;
+/// Initial pooled slab reservation (`512 KiB`) for Direct Arena main stacks (`map_stack`) and
+/// initial `brk` heaps (`start_heap`), eliminating two dedicated `memfd_create` + `ftruncate` +
+/// `mmap` + `munmap` round trips on every `execve` while fitting 32 reservations per `16 MiB`
+/// [`SlabChunk`]. Stacks and heaps that outgrow `512 KiB` fall back to normal chunk growth.
+pub(crate) const SLAB_INITIAL_RESERVE: u64 = 512 << 10;
+const _: () = assert!(
+    SLAB_INITIAL_RESERVE as usize <= SLAB_MAX_ALLOC,
+    "SLAB_INITIAL_RESERVE must fit inside MEMFD_SLAB_POOL"
+);
 /// Maximum number of slab chunks kept in the pool (`64 * 16 MiB = 1 GiB` lazy VA cap on 39-bit
 /// hosts — `< 0.2%` of 512 GiB VA, shrinking to `SLAB_MAX_IDLE_CHUNKS = 2` when idle — and
 /// `128 * 16 MiB = 2 GiB` on 48-bit hosts) so Layer 2 sparse high-VA segments back multi-process
@@ -720,72 +729,101 @@ pub fn is_supported() -> bool {
     appine_engine::Dbt::is_supported() && host_page_eligible()
 }
 
+const _: () = assert!(
+    (1usize << MAX_ORDER_48BIT) <= 16,
+    "4 GiB slot bitmask (u16) must cover MAX_ARENA_SIZE (64 GiB = 16 slots)"
+);
+
+#[inline]
+fn slot_run_mask(start: usize, count: usize) -> u16 {
+    debug_assert!(count > 0 && start + count <= 16);
+    (((1u32 << count) - 1) << start) as u16
+}
+
 struct Superblock {
     id: usize,
-    /// Start of the usable buddy interior (flanked by `[base - GUARD_BYTES, base)` and
+    /// Start of the usable interior (flanked by `[base - GUARD_BYTES, base)` and
     /// `[base + size, base + size + GUARD_BYTES)` outer `PROT_NONE` guards).
     base: u64,
     /// Power-of-two size (`order_size(max_order)`).
     size: u64,
     max_order: usize,
-    /// Disjoint free buddy block offsets relative to `base`, per order `0..=max_order`.
-    free: [BTreeSet<u64>; NUM_ORDERS],
+    /// Number of `4 GiB` (`MIN_ARENA_SIZE`) slots (`1 << max_order`, at most 16).
+    num_slots: usize,
+    /// Bitmask of free `4 GiB` slots (`bit i == 1` iff `[base + i*4G, base + (i+1)*4G)` is free
+    /// and non-poisoned). Contiguous free slots coalesce automatically with no alignment constraint,
+    /// so any lease can grow in place whenever the immediately following slot(s) are free.
+    free_mask: u16,
     allocated_bytes: u64,
     poisoned_bytes: u64,
 }
 
 impl Superblock {
     fn new(id: usize, base: u64, max_order: usize) -> Self {
-        let mut free: [BTreeSet<u64>; NUM_ORDERS] = Default::default();
-        free[max_order].insert(0);
+        let num_slots = 1usize << max_order;
         Self {
             id,
             base,
             size: order_size(max_order),
             max_order,
-            free,
+            num_slots,
+            free_mask: slot_run_mask(0, num_slots),
             allocated_bytes: 0,
             poisoned_bytes: 0,
         }
     }
 
-    /// Smallest order `>= want_order` that currently has at least one free block.
-    fn smallest_free_order(&self, want_order: usize) -> Option<usize> {
-        if want_order > self.max_order {
+    /// Returns `(start_slot, run_len)` for the shortest maximal contiguous run of free `4 GiB`
+    /// slots with `run_len >= want_slots` (best-fit so larger pristine superblocks stay intact).
+    fn smallest_free_run(&self, want_slots: usize) -> Option<(usize, usize)> {
+        if want_slots == 0 || want_slots > self.num_slots {
             return None;
         }
-        (want_order..=self.max_order).find(|&ord| !self.free[ord].is_empty())
+        let mut best: Option<(usize, usize)> = None;
+        let mut i = 0;
+        while i < self.num_slots {
+            if (self.free_mask >> i) & 1 == 0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < self.num_slots && (self.free_mask >> i) & 1 != 0 {
+                i += 1;
+            }
+            let len = i - start;
+            if len >= want_slots && best.is_none_or(|(_, best_len)| len < best_len) {
+                best = Some((start, len));
+            }
+        }
+        best
     }
 
     fn alloc(&mut self, want_order: usize) -> Option<u64> {
-        let mut ord = self.smallest_free_order(want_order)?;
-        let off = self.free[ord].pop_first()?;
-        while ord > want_order {
-            ord -= 1;
-            self.free[ord].insert(off + order_size(ord));
-        }
+        let want_slots = 1usize << want_order;
+        let (start, _) = self.smallest_free_run(want_slots)?;
+        let mask = slot_run_mask(start, want_slots);
+        debug_assert_eq!(self.free_mask & mask, mask);
+        self.free_mask &= !mask;
         self.allocated_bytes += order_size(want_order);
-        Some(self.base + off)
+        Some(self.base + (start as u64) * MIN_ARENA_SIZE)
     }
 
     fn release(&mut self, base: u64, order: usize) {
         let size = order_size(order);
+        let want_slots = 1usize << order;
         debug_assert!(base >= self.base && base + size <= self.base + self.size);
         debug_assert!(self.allocated_bytes >= size);
+        let off = base - self.base;
+        debug_assert!(off.is_multiple_of(MIN_ARENA_SIZE));
+        let start = (off / MIN_ARENA_SIZE) as usize;
+        let mask = slot_run_mask(start, want_slots);
+        debug_assert_eq!(
+            self.free_mask & mask,
+            0,
+            "double release of arena block {base:#x}"
+        );
+        self.free_mask |= mask;
         self.allocated_bytes -= size;
-        let mut off = base - self.base;
-        let mut ord = order;
-        while ord < self.max_order {
-            let buddy_off = off ^ order_size(ord);
-            if self.free[ord].remove(&buddy_off) {
-                off = off.min(buddy_off);
-                ord += 1;
-            } else {
-                break;
-            }
-        }
-        let inserted = self.free[ord].insert(off);
-        debug_assert!(inserted, "double release of buddy block {base:#x}");
     }
 
     fn mark_poisoned(&mut self, order: usize) {
@@ -793,6 +831,34 @@ impl Superblock {
         debug_assert!(self.allocated_bytes >= size);
         self.allocated_bytes -= size;
         self.poisoned_bytes += size;
+    }
+
+    /// Expands an already-allocated block `(base, cur_order)` in place to `target_order` whenever
+    /// the immediately following `(1 << target_order) - (1 << cur_order)` `4 GiB` slots in this
+    /// superblock are free and non-poisoned.
+    fn try_grow_in_place(&mut self, base: u64, cur_order: usize, target_order: usize) -> bool {
+        if target_order <= cur_order || target_order > self.max_order {
+            return false;
+        }
+        let Some(off) = base.checked_sub(self.base) else {
+            return false;
+        };
+        if !off.is_multiple_of(MIN_ARENA_SIZE) {
+            return false;
+        }
+        let start = (off / MIN_ARENA_SIZE) as usize;
+        let cur_slots = 1usize << cur_order;
+        let target_slots = 1usize << target_order;
+        if start + target_slots > self.num_slots {
+            return false;
+        }
+        let extra_mask = slot_run_mask(start + cur_slots, target_slots - cur_slots);
+        if self.free_mask & extra_mask != extra_mask {
+            return false;
+        }
+        self.free_mask &= !extra_mask;
+        self.allocated_bytes += order_size(target_order) - order_size(cur_order);
+        true
     }
 
     #[inline]
@@ -1022,14 +1088,18 @@ impl ArenaPool {
     }
 
     fn try_acquire_existing(&mut self, want_order: usize) -> Option<(usize, u64)> {
-        // Best-fit across superblocks: prefer the smallest free order >= want_order so larger
-        // coalesced blocks stay intact for elastic growth.
+        // Best-fit across superblocks: prefer the shortest contiguous free run >= want_slots so
+        // larger pristine superblocks stay intact for elastic growth and idle reclamation.
+        let want_slots = 1usize << want_order;
         let (sb_idx, _) = self
             .superblocks
             .iter()
             .enumerate()
-            .filter_map(|(i, sb)| sb.smallest_free_order(want_order).map(|ord| (i, ord)))
-            .min_by_key(|&(_, ord)| ord)?;
+            .filter_map(|(i, sb)| {
+                sb.smallest_free_run(want_slots)
+                    .map(|(_, run_len)| (i, run_len))
+            })
+            .min_by_key(|&(_, run_len)| run_len)?;
         let sb = &mut self.superblocks[sb_idx];
         let base = sb.alloc(want_order)?;
         Some((sb.id, base))
@@ -1123,6 +1193,23 @@ impl ArenaPool {
             .sum();
         let remaining_after = self.soft_cap.saturating_sub(in_use.saturating_add(size));
         remaining_after >= self.soft_cap / 4
+    }
+
+    fn try_grow_in_place(
+        &mut self,
+        sb_id: usize,
+        base: u64,
+        cur_order: usize,
+        target_size: u64,
+    ) -> Option<usize> {
+        self.ensure_configured();
+        let target_order = order_for_size(target_size)?;
+        if target_order <= cur_order || target_order > self.host_max_order {
+            return None;
+        }
+        let sb = self.superblocks.iter_mut().find(|sb| sb.id == sb_id)?;
+        sb.try_grow_in_place(base, cur_order, target_order)
+            .then_some(target_order)
     }
 
     fn release(&mut self, sb_id: usize, base: u64, order: usize) {
@@ -1364,9 +1451,9 @@ fn pool_soft_cap_for_test() -> u64 {
 /// Maximum size of a single retained slab arena mapping (`256 KiB` = 64 host pages).
 pub(crate) const RETAINED_MAX_ENTRY_LEN: u64 = 256 * 1024;
 /// Maximum number of retained `PROT_NONE` slab arena mappings per `ArenaLease`.
-const RETAINED_MAX_ENTRIES: usize = 8;
-/// Maximum total bytes of retained `PROT_NONE` slab arena mappings per `ArenaLease` (`512 KiB`).
-const RETAINED_MAX_BYTES: u64 = 512 * 1024;
+const RETAINED_MAX_ENTRIES: usize = 32;
+/// Maximum total bytes of retained `PROT_NONE` slab arena mappings per `ArenaLease` (`2 MiB`).
+const RETAINED_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 struct RetainedArenaSlab {
     len: u64,
@@ -2030,6 +2117,25 @@ impl ArenaLease {
         self.size
     }
 
+    /// Attempts to expand this Window 0 lease in place to `target_size` by claiming contiguous
+    /// trailing free `4 GiB` slots in the same superblock. Preserves `self.base` and all existing
+    /// mirrored/retained Window 0 mappings with zero `unmirror_all` or re-mirroring syscalls.
+    pub(crate) fn try_grow_in_place(&mut self, target_size: u64) -> bool {
+        if target_size <= self.size || !self.sparse_segs.borrow().is_empty() {
+            return false;
+        }
+        let target_order = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.try_grow_in_place(self.sb_id, self.base, self.order, target_size)
+        };
+        let Some(target_order) = target_order else {
+            return false;
+        };
+        self.size = target_size;
+        self.order = target_order;
+        true
+    }
+
     /// Raw pointer to this lease's pinned [`ArenaSegTable`], or null when no sparse segments have
     /// been allocated yet.
     #[inline]
@@ -2453,6 +2559,24 @@ impl ArenaLease {
             return false;
         }
         self.is_mirrored_with_host_prot(gva, len, libc::PROT_READ)
+    }
+
+    /// Returns the most recently retained `PROT_NONE` slab guest VA whose length equals `len` and
+    /// satisfies `fits(gva, len)`, letting unhinted `mmap(0, len)` reuse an existing host VMA via
+    /// `mprotect(2)` even across interleaved allocation sizes.
+    pub(crate) fn find_retained_by_len(
+        &self,
+        len: u64,
+        fits: impl Fn(u64, u64) -> bool,
+    ) -> Option<u64> {
+        let ret = self.retained.borrow();
+        if ret.is_empty() {
+            return None;
+        }
+        ret.iter()
+            .filter(|&(&gva, e)| e.len == len && fits(gva, len))
+            .max_by_key(|(_, e)| e.seq)
+            .map(|(&gva, _)| gva)
     }
 
     /// Clones the retained slab owner for an exact `[gva, gva + len)` `PROT_NONE` arena mapping
@@ -2898,11 +3022,64 @@ impl ForkArenaStats {
     }
 }
 
+/// Consecutive short-lived exits of the same `(exe_ino, argv_hash)` command required before
+/// subsequent `execve`s defer Direct Arena acquisition (staying on Tier 1 with `compact_layout`
+/// and promoting automatically if a later invocation does real work).
+const EXEC_SHORT_MIN_EXITS: u8 = 2;
+/// Maximum guest-to-kernel exits for a single-threaded `execve`d process to count as short-lived.
+const EXEC_SHORT_MAX_EXITS: u64 = 64;
+/// Maximum CPU time (ns) for a single-threaded `execve`d process to count as short-lived (`5 ms`).
+const EXEC_SHORT_MAX_CPU_NS: u64 = 5 * 1_000_000;
+/// Maximum tracked `(exe_ino, argv_hash)` entries per [`ArenaOwners`].
+const EXEC_SHORT_CAP: usize = 64;
+
+/// Compact per-command key `(exe_inode, argv_hash)` separating multi-call binaries (`busybox`)
+/// by applet name when tracking short-lived `execve` commands.
+pub(crate) type ExecArenaKey = (u64, u64);
+
+/// Exit summary of a finished `execve`d address space used by [`ArenaOwners::record_exec_exit`].
+pub(crate) struct ExecExitStats {
+    pub(crate) key: ExecArenaKey,
+    pub(crate) exits: u64,
+    pub(crate) multithreaded: bool,
+    pub(crate) grew_arena: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ShortExecEntry {
+    count: u8,
+    last_seq: u64,
+}
+
+/// Computes a stable 64-bit FNV-1a hash of `argv[0]`'s basename (plus `argv[1]` when `argv[0]` is
+/// `busybox`) so symlinked applets (`/bin/true` vs `/bin/gzip`) track independently.
+pub(crate) fn exec_argv_hash(argv: &[Vec<u8>]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if let Some(a0) = argv.first() {
+        let base = a0.rsplit(|&b| b == b'/').next().unwrap_or(a0.as_slice());
+        feed(&mut h, base);
+        if base == b"busybox"
+            && let Some(a1) = argv.get(1)
+        {
+            feed(&mut h, b"\0");
+            feed(&mut h, a1);
+        }
+    }
+    h
+}
+
 /// Per-`Kernel` (BKL-only) tracker of live `Mm`s currently holding Direct Arena leases, enabling
 /// true activity-based LRU eviction, long-idle reclaim, and `trim_memory` reclamation.
 #[derive(Default)]
 pub(crate) struct ArenaOwners {
     owners: Vec<OwnerEntry>,
+    short_execs: HashMap<ExecArenaKey, ShortExecEntry>,
 }
 
 struct OwnerEntry {
@@ -2936,6 +3113,50 @@ impl ArenaOwners {
     pub(crate) fn remove(&mut self, mm_id: u64) {
         self.owners
             .retain(|e| e.mm_id != mm_id && e.mm.strong_count() > 0);
+    }
+
+    /// Whether `key` has exited short-lived at least [`EXEC_SHORT_MIN_EXITS`] consecutive times,
+    /// indicating subsequent `execve`s should start on Tier 1 (`arena_promotable`) and promote
+    /// lazily only if an invocation does substantial work.
+    pub(crate) fn is_short_lived_exec(&self, key: ExecArenaKey) -> bool {
+        self.short_execs
+            .get(&key)
+            .is_some_and(|e| e.count >= EXEC_SHORT_MIN_EXITS)
+    }
+
+    /// Clears any short-lived hint for `key` (called when a deferred `execve` promotes to Tier 2
+    /// or exits after exceeding the short-lived threshold).
+    pub(crate) fn clear_short_lived_exec(&mut self, key: ExecArenaKey) {
+        self.short_execs.remove(&key);
+    }
+
+    /// Records the exit of an `execve`d address space identified by `stats.key`.
+    pub(crate) fn record_exec_exit(&mut self, stats: ExecExitStats, cpu_ns: u64) {
+        if !stats.multithreaded
+            && !stats.grew_arena
+            && stats.exits < EXEC_SHORT_MAX_EXITS
+            && cpu_ns < EXEC_SHORT_MAX_CPU_NS
+        {
+            let last_seq = OWNER_SEQ.fetch_add(1, Ordering::Relaxed);
+            if let Some(entry) = self.short_execs.get_mut(&stats.key) {
+                entry.count = entry.count.saturating_add(1).min(EXEC_SHORT_MIN_EXITS);
+                entry.last_seq = last_seq;
+            } else {
+                if self.short_execs.len() >= EXEC_SHORT_CAP
+                    && let Some(&oldest_key) = self
+                        .short_execs
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_seq)
+                        .map(|(k, _)| k)
+                {
+                    self.short_execs.remove(&oldest_key);
+                }
+                self.short_execs
+                    .insert(stats.key, ShortExecEntry { count: 1, last_seq });
+            }
+        } else {
+            self.short_execs.remove(&stats.key);
+        }
     }
 
     /// Prunes dropped `Mm`s and entries that no longer hold a live `ArenaLease`.
@@ -3631,10 +3852,10 @@ mod tests {
             pool.release(sb_id, base, ord);
         }
         assert_eq!(pool.superblocks[0].allocated_bytes, 0);
-        assert_eq!(pool.superblocks[0].free[3].len(), 1);
+        assert_eq!(pool.superblocks[0].free_mask, 0x00ff);
 
-        // Best-fit check: allocating 4 GiB should take from sb #2 (already split to 4G/8G/16G)
-        // rather than splitting sb #1's pristine 32 GiB block!
+        // Best-fit check: allocating 4 GiB should take from sb #2 (already split to 7 free slots)
+        // rather than splitting sb #1's pristine 32 GiB (8 free slots) superblock!
         let tenth = pool
             .try_acquire_with(MIN_ARENA_SIZE, reserve_ok, || Some(362 << 30))
             .expect("best-fit 4G");
@@ -3643,8 +3864,7 @@ mod tests {
             "best-fit must reuse already-split superblock #2"
         );
         assert_eq!(
-            pool.superblocks[0].free[3].len(),
-            1,
+            pool.superblocks[0].free_mask, 0x00ff,
             "sb #1 must stay unsplit 32 GiB"
         );
 
@@ -5986,10 +6206,10 @@ mod tests {
         {
             let mut mm = mm_rc.borrow_mut();
 
-            // 1. Entry-count cap (RETAINED_MAX_ENTRIES = 8) using 10 distinct 16 KiB VMAs
-            //    separated by guard pages so each maps at a distinct address.
+            // 1. Entry-count cap (RETAINED_MAX_ENTRIES) using RETAINED_MAX_ENTRIES + 2 distinct
+            //    16 KiB VMAs separated by guard pages so each maps at a distinct address.
             let mut addrs = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..(RETAINED_MAX_ENTRIES + 2) {
                 let a = mm
                     .mmap(
                         0,
@@ -6019,11 +6239,12 @@ mod tests {
                 "retained cache must cap entry count at RETAINED_MAX_ENTRIES"
             );
 
-            // 2. Byte budget cap (RETAINED_MAX_BYTES = 512 KiB): parking three isolated 256 KiB
-            //    slabs at disjoint addresses evicts all smaller entries + the oldest 256 KiB slab,
-            //    leaving exactly 2 entries (512 KiB).
+            // 2. Byte budget cap (RETAINED_MAX_BYTES): parking max_big + 1 isolated 256 KiB slabs
+            //    at disjoint addresses evicts all smaller entries + the oldest 256 KiB slab,
+            //    leaving exactly `max_big` entries (`RETAINED_MAX_BYTES`).
+            let max_big = (RETAINED_MAX_BYTES / RETAINED_MAX_ENTRY_LEN) as usize;
             let mut big = Vec::new();
-            for i in 0..3u64 {
+            for i in 0..=(max_big as u64) {
                 let a = mm
                     .mmap(
                         0x4000_0000 + i * 0x10_0000,
@@ -6041,12 +6262,12 @@ mod tests {
             }
             assert_eq!(
                 mm.arena_retained_count_for_test(),
-                2,
-                "three 256 KiB slabs must evict oldest to stay within 512 KiB byte cap"
+                max_big,
+                "max_big + 1 slabs must evict oldest to stay within RETAINED_MAX_BYTES cap"
             );
 
             // 3. PROT_EXEC-only mmap over a retained VA must evict it rather than leaving it pinned.
-            let target = big[2];
+            let target = big[max_big];
             let exec_addr = mm
                 .mmap(
                     target,
@@ -6059,7 +6280,7 @@ mod tests {
             assert_eq!(exec_addr, target);
             assert_eq!(
                 mm.arena_retained_count_for_test(),
-                1,
+                max_big - 1,
                 "PROT_EXEC-only mmap over retained VA must evict retained entry"
             );
 
@@ -6081,7 +6302,7 @@ mod tests {
             assert_eq!(moved, dst);
             assert_eq!(
                 mm.arena_retained_count_for_test(),
-                0,
+                max_big - 2,
                 "mremap MREMAP_FIXED over retained VA must evict retained entry"
             );
             assert_eq!(
@@ -6100,7 +6321,7 @@ mod tests {
                 )
                 .unwrap();
             mm.munmap(short_target, 64 * 1024).unwrap();
-            assert_eq!(mm.arena_retained_count_for_test(), 1);
+            assert_eq!(mm.arena_retained_count_for_test(), max_big - 1);
             let f = appine_hal::memfd(c"short-retained-test").unwrap();
             let _ = unsafe { libc::ftruncate(f.as_raw_fd(), PAGE_SIZE as libc::off_t) };
             let mapped = mm
@@ -6115,7 +6336,7 @@ mod tests {
             assert_eq!(mapped, short_target);
             assert_eq!(
                 mm.arena_retained_count_for_test(),
-                0,
+                max_big - 2,
                 "short file mapping must evict retained entry across full VMA length"
             );
         }
@@ -10267,5 +10488,198 @@ mod tests {
             active_before,
             "ACTIVE_SEG_MEMFDS must return to baseline after CoW/mremap/ENOMEM/trim teardown"
         );
+    }
+
+    #[test]
+    fn superblock_slot_bitmask_in_place_growth_and_blocked_fallback() {
+        // 4 slots = 16 GiB synthetic superblock exercising alignment-free in-place growth.
+        let base = 0x2000_0000_0000u64;
+        let mut sb = Superblock::new(1, base, 2);
+        // Occupy slot 0 ([0, 4 GiB)) so the second lease lands on odd slot 1 ([4 GiB, 8 GiB)).
+        let b0 = sb.alloc(0).expect("slot 0");
+        let b1 = sb.alloc(0).expect("slot 1");
+        assert_eq!(b0, base);
+        assert_eq!(b1, base + MIN_ARENA_SIZE);
+
+        // Odd slot 1 must grow order 0 (4 GiB) -> order 1 (8 GiB) in-place ([4 GiB, 12 GiB))
+        // while slot 0 stays live!
+        assert!(sb.try_grow_in_place(b1, 0, 1));
+        assert_eq!(sb.allocated_bytes, 12 << 30);
+
+        // Occupy slot 3 ([12 GiB, 16 GiB)) so slot 1 cannot extend further to order 2 (16 GiB).
+        let b3 = sb.alloc(0).expect("slot 3");
+        assert_eq!(b3, base + 3 * MIN_ARENA_SIZE);
+        assert!(!sb.try_grow_in_place(b1, 1, 2));
+
+        // Release slot 0 + slot 3; slot 1 still cannot grow to order 2 because only 1 slot sits
+        // to its right.
+        sb.release(b0, 0);
+        sb.release(b3, 0);
+        assert!(!sb.try_grow_in_place(b1, 1, 2));
+        assert_eq!(sb.allocated_bytes, 8 << 30);
+
+        // Release slot 1 ([4 GiB, 12 GiB)): all 4 slots must coalesce cleanly back into 16 GiB.
+        sb.release(b1, 1);
+        assert_eq!(sb.allocated_bytes, 0);
+        assert_eq!(sb.free_mask, 0b1111);
+        assert_eq!(sb.alloc(2), Some(base));
+    }
+
+    #[test]
+    fn retained_arena_slab_reuses_size_matched_slots_across_interleaved_sizes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        let owners = new_owners();
+        let (mm_rc, _base) = new_arena_mm(&owners);
+        let rw = prot::READ | prot::WRITE;
+        let anon = flags::MAP_PRIVATE | flags::MAP_ANONYMOUS;
+        let len_a = 16 * PAGE_SIZE; // 64 KiB
+        let len_b = 32 * PAGE_SIZE; // 128 KiB
+        {
+            let mut mm = mm_rc.borrow_mut();
+            let a1 = mm.mmap(0, len_a, rw, anon, None).unwrap();
+            let b1 = mm.mmap(0, len_b, rw, anon, None).unwrap();
+            // Touch and mirror both allocations so munmap retains them as PROT_NONE arena slabs.
+            mm.write(UserSlice::new(a1, 8), &1u64.to_le_bytes())
+                .unwrap();
+            mm.write(UserSlice::new(b1, 8), &2u64.to_le_bytes())
+                .unwrap();
+            assert_eq!(
+                mm.ensure_arena_mirrored(a1, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            assert_eq!(
+                mm.ensure_arena_mirrored(b1, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            mm.munmap(a1, len_a).unwrap();
+            mm.munmap(b1, len_b).unwrap();
+
+            // Allocate in reverse order (a first, then b): find_retained_by_len must match each
+            // size to its exact retained slot instead of missing due to interleaved munmap order.
+            let a2 = mm.mmap(0, len_a, rw, anon, None).unwrap();
+            let b2 = mm.mmap(0, len_b, rw, anon, None).unwrap();
+            assert_eq!(
+                a2, a1,
+                "64 KiB unhinted anon mmap should reuse retained 64 KiB slab"
+            );
+            assert_eq!(
+                b2, b1,
+                "128 KiB unhinted anon mmap should reuse retained 128 KiB slab"
+            );
+        }
+        owners.borrow_mut().remove(mm_rc.borrow().id);
+        drop(mm_rc);
+        crate::mm::release_unmapped();
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn direct_arena_slab_backed_stack_and_heap_extend_past_initial_reserve() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_supported() {
+            return;
+        }
+        let owners = new_owners();
+        let (mm_rc, _base) = new_arena_mm(&owners);
+        {
+            let mut mm = mm_rc.borrow_mut();
+            mm.map_stack(8 * PAGE_SIZE, 8 << 20).unwrap();
+            mm.set_brk(0x2000_0000);
+
+            // Initial small brk uses the pooled SLAB_INITIAL_RESERVE chunk (512 KiB).
+            let b1 = mm.brk(0x2000_0000 + 4 * PAGE_SIZE, false);
+            assert_eq!(b1, 0x2000_0000 + 4 * PAGE_SIZE);
+            mm.write(
+                UserSlice::new(0x2000_0000, 8),
+                &0x1111_2222u64.to_le_bytes(),
+            )
+            .unwrap();
+            assert_eq!(
+                mm.ensure_arena_mirrored(0x2000_0000, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+
+            // Growing past SLAB_INITIAL_RESERVE triggers extend_heap_reserve seamlessly and keeps
+            // both the initial slab VMA and the extended heap VMA mirrored and readable.
+            let target = 0x2000_0000 + SLAB_INITIAL_RESERVE + 16 * PAGE_SIZE;
+            assert_eq!(mm.brk(target, false), target);
+            let high_addr = 0x2000_0000 + SLAB_INITIAL_RESERVE + PAGE_SIZE;
+            mm.write(UserSlice::new(high_addr, 8), &0x3333_4444u64.to_le_bytes())
+                .unwrap();
+            assert_eq!(
+                mm.ensure_arena_mirrored(high_addr, prot::WRITE),
+                ArenaMirrorOutcome::Mirrored
+            );
+            let mut lo_buf = [0u8; 8];
+            let mut hi_buf = [0u8; 8];
+            mm.read(UserSlice::new(0x2000_0000, 8), &mut lo_buf)
+                .unwrap();
+            mm.read(UserSlice::new(high_addr, 8), &mut hi_buf).unwrap();
+            assert_eq!(u64::from_le_bytes(lo_buf), 0x1111_2222);
+            assert_eq!(u64::from_le_bytes(hi_buf), 0x3333_4444);
+        }
+        owners.borrow_mut().remove(mm_rc.borrow().id);
+        drop(mm_rc);
+        crate::mm::release_unmapped();
+        trim_idle_superblocks();
+    }
+
+    #[test]
+    fn short_lived_exec_tracker_defers_promotes_and_separates_busybox_applets() {
+        let mut owners = ArenaOwners::default();
+        let busybox_ino = 42u64;
+        let k_true = (busybox_ino, exec_argv_hash(&[b"/bin/true".to_vec()]));
+        let k_sh = (busybox_ino, exec_argv_hash(&[b"/bin/sh".to_vec()]));
+        let k_bb_true = (
+            busybox_ino,
+            exec_argv_hash(&[b"/bin/busybox".to_vec(), b"true".to_vec()]),
+        );
+        let k_bb_sh = (
+            busybox_ino,
+            exec_argv_hash(&[b"/bin/busybox".to_vec(), b"sh".to_vec()]),
+        );
+        assert_ne!(k_true, k_sh, "busybox symlinks must hash distinctly");
+        assert_ne!(
+            k_bb_true, k_bb_sh,
+            "busybox applet argv[1] must hash distinctly"
+        );
+
+        let exit_stats = |key, exits, multithreaded, grew_arena| ExecExitStats {
+            key,
+            exits,
+            multithreaded,
+            grew_arena,
+        };
+        assert!(!owners.is_short_lived_exec(k_true));
+        owners.record_exec_exit(exit_stats(k_true, 10, false, false), 500_000);
+        assert!(
+            !owners.is_short_lived_exec(k_true),
+            "need EXEC_SHORT_MIN_EXITS=2"
+        );
+        owners.record_exec_exit(exit_stats(k_true, 12, false, false), 800_000);
+        assert!(owners.is_short_lived_exec(k_true));
+        assert!(!owners.is_short_lived_exec(k_sh));
+
+        // Any long-running, multithreaded, or grown-arena invocation immediately clears deferral.
+        owners.record_exec_exit(exit_stats(k_true, 200, false, false), 10_000_000);
+        assert!(!owners.is_short_lived_exec(k_true));
+
+        // Re-earn short-lived status, then verify clear_short_lived_exec clears it on promotion.
+        owners.record_exec_exit(exit_stats(k_true, 5, false, false), 200_000);
+        owners.record_exec_exit(exit_stats(k_true, 5, false, false), 200_000);
+        assert!(owners.is_short_lived_exec(k_true));
+        owners.clear_short_lived_exec(k_true);
+        assert!(!owners.is_short_lived_exec(k_true));
+
+        // Deferred layout keeps compact < 4 GiB VA layout while leaving direct_arena_eligible=false.
+        let mut mm = Mm::new();
+        mm.enable_direct_arena_layout_deferred();
+        assert!(mm.is_compact_layout());
+        assert!(!mm.is_direct_arena_eligible());
+        assert!(mm.is_arena_promotable());
+        assert_eq!(mm.stack_top(), STACK_TOP_DIRECT);
     }
 }

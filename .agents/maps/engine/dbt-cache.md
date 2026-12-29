@@ -4,6 +4,8 @@
 > See `.agents/decisions/engine/dbt-cache.md` for the paired decision history (pre-split decisions D23–D25, D29, D31–D37, D39–D40, and the cache/disk parts of D9, D10, D12, D27, D38, and D41 remain in `.agents/decisions/engine/dbt.md`).
 >
 > Verified: 2026-12-29 (full refresh: 16 adversarial claims independently verified — 12 confirmed, 3 partial patched, 1 refuted patched)
+>
+> Maintained: 2026-12-29 (targeted verification only since the full mapping; latest change: `dbt_recheck` handles `memop_pool_stale` retirement and clears `d->nsources`)
 
 ## Responsibilities
 
@@ -55,7 +57,7 @@
 
 - `appine_dbt_invalidate` (`dbt.c`) routes `t->private_only` callers through `invalidate_private_only_locked`, while `dbt_invalidate_locked` bumps `inval_seq` if `mmu == NULL`, taints overlapping `immutable`/`ro_immutable` entries (requesting flush on used `.rodata` hits), prunes `flushed_items`, skips other members' private blocks (`caller_tag && b->tag && b->tag != caller_tag`), bounds `> 256`-page (or wrapping) scans to `[tagged_block_lo, tagged_block_hi)` (or empty when `tagged_block_count == 0`) when `caller_tag != 0 && d->shared && !dbt_flush_pending_relaxed(d)` and disjoint from `d->shared` (else linear scan, or `page_head` buckets `[first..last]` + `first - 1`), kills parked blocks only when `mmu == NULL`, retires changed blocks + traces, and flushes.
 - `dbt_ungroup` tracks 1st strikes in `strikes[64]`/`strike_hits[64]`: exact `s == pc` ungroups on strike 2, while distinct PCs within `[s, s + 256 B)` coalesce in place and ungroup at `base = s` once `strike_hits >= 8`, clearing `[base, base + 256 B)` strikes, bracketing `nogroup_bloom_add` and `nogroup[64]` FIFO update with odd/even `inval_seq`, retiring overlapping blocks + traces (`dbt_trace_ungroup`) + any enclosing unparked non-trace `ro_folded` inlined-leaf caller. `dbt_nogroup_key` fast-rejects via `nogroup_bloom_hit` and hashes `nogroup[]` overlaps.
-- `dbt_recheck` flushes on `ro_pool_stale`, else walks `d->blocks[]` via `exec_span_view`, parking unmapped single-page parkable non-trace blocks and requesting flush if `!park && ++bad * 2 > live`. On lookup miss for `!private_only` with `page_parked[bucket] > 0`, `dbt_revive` restores in 32-block batches and relinks (`table_relink`) into original `JC_EMPTY` slots when possible. `dbt_perf_map` appends `g_<pc>` to `/tmp/perf-<pid>.map` when `APPINE_PERF_MAP` is set.
+- `dbt_recheck` clears `memop_pool_stale` by publishing an empty `memop_table` (and retiring inherited memop PCs if not flushing), flushes on `ro_pool_stale`, else walks `d->blocks[]` via `exec_span_view`, parking unmapped single-page parkable non-trace blocks, requesting flush if `!park && ++bad * 2 > live`, and clearing `d->nsources = d->ntrusted = d->nparkable = 0`. On lookup miss for `!private_only` with `page_parked[bucket] > 0`, `dbt_revive` restores in 32-block batches and relinks (`table_relink`) into original `JC_EMPTY` slots when possible. `dbt_perf_map` appends `g_<pc>` to `/tmp/perf-<pid>.map` when `APPINE_PERF_MAP` is set.
 
 ### Templates arena and zero-copy mapped `.dbt` store
 

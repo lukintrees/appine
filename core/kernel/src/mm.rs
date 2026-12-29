@@ -1909,6 +1909,11 @@ pub struct Mm {
     /// Whether this address space has previously held a Direct Arena lease (reversibly evicted
     /// owners count as warm immediately upon waking).
     arena_ever_attached: bool,
+    /// Command key `(exe_inode, argv_hash)` for an `execve`d Tier 2 address space, used to track
+    /// repeated ultra-short-lived commands (`/bin/true`, `rm`, `cat`) so they stay on Tier 1.
+    exec_arena_key: Option<direct_arena::ExecArenaKey>,
+    /// Whether this address space ever had `> 1` concurrent thread attached.
+    ever_multithreaded: bool,
     /// Shared per-parent fork-vs-exec tracker for Zygote / ForkServer Tier 2 fast-tracking.
     fork_arena_stats: Option<Arc<direct_arena::ForkArenaStats>>,
     /// Parent's [`direct_arena::ForkArenaStats`] inherited across `Mm::fork` so child promotion or
@@ -2041,6 +2046,8 @@ impl Mm {
             arena_created_ms: 0,
             arena_next_promote_ms: 0,
             arena_ever_attached: false,
+            exec_arena_key: None,
+            ever_multithreaded: false,
             fork_arena_stats: None,
             parent_fork_stats: None,
             has_private_file_memfds: false,
@@ -2443,7 +2450,7 @@ impl Mm {
     /// is unlimited Linux switches to bottom-up allocation (the legacy layout); here allocation
     /// stays top-down with a gap of [`MAX_GAP`].
     pub fn set_layout(&mut self, stack_limit: u64) {
-        let (min_gap, max_gap) = if self.direct_arena_eligible {
+        let (min_gap, max_gap) = if self.compact_layout {
             (MIN_GAP_DIRECT, MAX_GAP_DIRECT)
         } else {
             (MIN_GAP, MAX_GAP)
@@ -2454,12 +2461,10 @@ impl Mm {
         self.mmap_top = (self.stack_top() - gap) & !(PAGE_SIZE - 1);
     }
 
-    /// Enables the `4 GiB` initial Direct Arena virtual-address layout (with elastic growth up to
-    /// `max_arena_size()`) and `memfd` region backing for this newly created address space (called
-    /// during `execve` / `spawn_process`).
-    pub(crate) fn enable_direct_arena_layout(&mut self) {
+    fn init_compact_layout(&mut self, direct_arena_eligible: bool, arena_promotable: bool) {
         let now_ms = direct_arena::monotonic_ms();
-        self.direct_arena_eligible = true;
+        self.direct_arena_eligible = direct_arena_eligible;
+        self.arena_promotable = arena_promotable;
         self.compact_layout = true;
         self.mmap_top = (STACK_TOP_DIRECT - MIN_GAP_DIRECT) & !(PAGE_SIZE - 1);
         self.arena_created_ms = now_ms;
@@ -2467,9 +2472,52 @@ impl Mm {
         self.arena_activity = Some(Arc::new(ArenaActivity::new(now_ms)));
     }
 
+    /// Enables the `4 GiB` initial Direct Arena virtual-address layout (with elastic growth up to
+    /// `max_arena_size()`) and `memfd` region backing for this newly created address space (called
+    /// during `execve` / `spawn_process`).
+    pub(crate) fn enable_direct_arena_layout(&mut self) {
+        self.init_compact_layout(true, false);
+    }
+
+    /// Enables the compact `< 4 GiB` Direct Arena virtual-address layout while deferring lease
+    /// acquisition and `memfd` backing (`arena_promotable = true`), so repeated short-lived
+    /// `execve` commands run zero-overhead on Tier 1 and promote seamlessly if a later invocation
+    /// crosses the activity threshold.
+    pub(crate) fn enable_direct_arena_layout_deferred(&mut self) {
+        self.init_compact_layout(false, true);
+    }
+
+    #[inline]
+    pub(crate) fn is_compact_layout(&self) -> bool {
+        self.compact_layout
+    }
+
+    #[inline]
+    pub(crate) fn set_exec_arena_key(&mut self, key: direct_arena::ExecArenaKey) {
+        self.exec_arena_key = Some(key);
+    }
+
+    /// Returns the short-lived `execve` exit summary once the final thread leaves this address
+    /// space (`users` is empty), consuming `exec_arena_key`.
+    pub(crate) fn take_exec_exit_stats(&mut self) -> Option<direct_arena::ExecExitStats> {
+        if !self.users.is_empty() {
+            return None;
+        }
+        let key = self.exec_arena_key.take()?;
+        Some(direct_arena::ExecExitStats {
+            key,
+            exits: self.arena_activity.as_ref().map_or(0, |a| a.exits()),
+            multithreaded: self.ever_multithreaded,
+            grew_arena: self
+                .direct_arena
+                .as_ref()
+                .is_some_and(|a| a.size() > direct_arena::MIN_ARENA_SIZE),
+        })
+    }
+
     #[inline]
     pub(crate) fn stack_top(&self) -> u64 {
-        if self.direct_arena_eligible {
+        if self.compact_layout {
             STACK_TOP_DIRECT
         } else {
             STACK_TOP
@@ -2478,7 +2526,7 @@ impl Mm {
 
     #[inline]
     pub(crate) fn et_dyn_base(&self) -> u64 {
-        if self.direct_arena_eligible {
+        if self.compact_layout {
             ET_DYN_BASE_DIRECT
         } else {
             crate::loader::ET_DYN_BASE
@@ -2625,7 +2673,12 @@ impl Mm {
         if !self.is_free(start, len) {
             return Err(Errno::EEXIST);
         }
-        let (region, base) = self.new_anonymous_reserved_for_mm(reserve.max(len))?;
+        let host_reserve = if self.direct_arena_eligible {
+            reserve.min(direct_arena::SLAB_INITIAL_RESERVE).max(len)
+        } else {
+            reserve.max(len)
+        };
+        let (region, base) = self.new_anonymous_reserved_for_mm(host_reserve)?;
         // SAFETY: this host memory is at least len bytes
         let host = unsafe { NonNull::new_unchecked(base.as_ptr().add(region.len - len as usize)) };
         let rw = prot::READ | prot::WRITE;
@@ -2820,6 +2873,9 @@ impl Mm {
     /// Registers a thread that starts using this address space.
     pub fn add_user(&mut self, user: Arc<TaskSync>) {
         self.users.push(user);
+        if self.users.len() > 1 {
+            self.ever_multithreaded = true;
+        }
     }
 
     /// The shootdown generation, the code generation and the code-change log ([`Mm::sync`]).
@@ -2889,11 +2945,7 @@ impl Mm {
                 // of the same version need no further check
                 space.trust(&self.code_sources());
                 self.found_group(groups, &space, regs);
-                let writable_relro: Vec<(u64, u64)> = space
-                    .relro_spans()
-                    .into_iter()
-                    .filter(|&(s, e)| self.has_writable_private_file_overlap(s, e))
-                    .collect();
+                let writable_relro = self.writable_space_relro_spans(&space);
                 if !writable_relro.is_empty() {
                     if self.code_tag == 0
                         && let Some(priv_tag) = space.new_tag()
@@ -3050,6 +3102,7 @@ impl Mm {
         self.direct_arena.as_ref().map_or(0, |a| a.size())
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_direct_arena_eligible(&self) -> bool {
         self.direct_arena_eligible
@@ -3422,6 +3475,9 @@ impl Mm {
         if from_fork && let Some(stats) = &self.parent_fork_stats {
             stats.note_promoted();
         }
+        if let Some(key) = self.exec_arena_key {
+            owners.borrow_mut().clear_short_lived_exec(key);
+        }
         #[cfg(test)]
         if from_fork {
             direct_arena::note_fork_promotion_for_test();
@@ -3497,7 +3553,7 @@ impl Mm {
     /// - If `end` exceeds `max_arena_size() - GUARD_BYTES`, sets `arena_sparse_high_va = true` and
     ///   keeps the process on Hybrid Tier 2 without demoting.
     fn ensure_arena_covers(&mut self, end: u64) -> ArenaCover {
-        if let Some(arena) = &self.direct_arena {
+        if let Some(arena) = &mut self.direct_arena {
             if end <= arena.usable_end() || self.arena_sparse_high_va {
                 return ArenaCover::Covered;
             }
@@ -3505,6 +3561,20 @@ impl Mm {
                 self.arena_sparse_high_va = true;
                 return ArenaCover::Covered;
             };
+            // Fast path: expand Window 0 in place when contiguous trailing `4 GiB` slots in the
+            // same superblock are free, preserving `ARENA_BASE` and every mirrored/retained
+            // mapping with zero `unmirror_all` or re-mirroring overhead.
+            if arena.try_grow_in_place(target_size) {
+                let (base, new_size) = (arena.base(), arena.size());
+                self.arena_generation.fetch_add(1, Ordering::SeqCst);
+                self.quiesce_except(None);
+                crate::debug::log(format_args!(
+                    "direct_arena: grew mm={} in-place to {} GiB at {base:#x} (end={end:#x})",
+                    self.id,
+                    new_size >> 30
+                ));
+                return ArenaCover::Covered;
+            }
             let now_ms = direct_arena::monotonic_ms();
             let new_lease = match self.direct_arenas.clone() {
                 Some(owners) => owners.borrow_mut().acquire_with_policy(
@@ -5006,7 +5076,7 @@ impl Mm {
                     gops.push(m);
                 }
             }
-            if gops.len() != before {
+            if gops.len() != before || gops.is_empty() {
                 group.space.set_memops(&gops);
             }
         } else if let Some(cs) = &self.code_space {
@@ -5147,10 +5217,22 @@ impl Mm {
             .any(|(_, v)| v.backing == Backing::PrivateFile && v.prot & prot::WRITE != 0)
     }
 
+    fn writable_space_relro_spans(&self, space: &appine_engine::DbtSpace) -> Vec<(u64, u64)> {
+        space
+            .relro_spans()
+            .into_iter()
+            .filter(|&(s, e)| self.has_writable_private_file_overlap(s, e))
+            .collect()
+    }
+
     fn writable_group_relro_spans(&self, group: &CodeGroup) -> Vec<(u64, u64)> {
-        group
-            .ro_ranges
-            .borrow()
+        let ro_ranges = group.ro_ranges.borrow();
+        if ro_ranges.is_empty() {
+            // While a founding member is still `private_only` on a pooled `DbtSpace`, `ro_ranges`
+            // has not been published yet, so check the pooled space's retained RELRO spans too.
+            return self.writable_space_relro_spans(&group.space);
+        }
+        ro_ranges
             .iter()
             .filter(|r| r.id[2] & appine_engine::DbtSpace::RO_RELRO_FLAG != 0)
             .filter(|r| self.has_writable_private_file_overlap(r.start, r.start + r.len))
@@ -5294,6 +5376,7 @@ impl Mm {
         &self,
         group: &CodeGroup,
         cs: &CodeSpace,
+        force: bool,
     ) -> appine_engine::UnshareResult {
         let exec_inodes = self.exec_inodes();
         let mut ranges = group.ro_ranges.borrow_mut();
@@ -5375,7 +5458,7 @@ impl Mm {
             changed = true;
         }
         self.prefill_ro_sources(&ranges);
-        if changed {
+        if changed || force || ranges.is_empty() {
             cs.space.set_ro_sources(&ranges)
         } else {
             appine_engine::UnshareResult::Ok
@@ -5394,51 +5477,36 @@ impl Mm {
         let Some(mut cs) = self.code_space.clone() else {
             return;
         };
+        let mut promoted_from_private = false;
         if !self.deferred_relro_spans.is_empty() {
             let still_writable = self
                 .deferred_relro_spans
                 .iter()
                 .any(|&(s, e)| self.has_writable_private_file_overlap(s, e));
             if still_writable {
-                // While `private_only` defers `GNU_RELRO` sharing on a sole-member or ungrouped
-                // pooled `DbtSpace`, still publish current `.rodata` sources so `ro_pool_stale`
-                // clears before `dbt_recheck` runs on first guest entry.
-                if self
-                    .code_group
-                    .as_ref()
-                    .is_none_or(|g| g.members.get() <= 1)
-                {
-                    let ro = self.ro_sources();
-                    self.prefill_ro_sources(&ro);
-                    let res = if let Some(group) = &self.code_group {
-                        let mut group_ro = group.ro_ranges.borrow_mut();
-                        *group_ro = ro;
-                        cs.space.set_ro_sources(&group_ro)
-                    } else {
-                        cs.space.set_ro_sources(&ro)
-                    };
-                    if matches!(
-                        res,
-                        appine_engine::UnshareResult::FlushPending
-                            | appine_engine::UnshareResult::OutOfMemory
-                    ) {
-                        self.dirty = true;
-                    }
-                }
+                // Stay in `private_only` without calling `set_ro_sources`: `dbt_run` defers
+                // `dbt_recheck` while `private_only`, keeping pooled `GNU_RELRO` and `.so`
+                // `ro_folded` blocks intact until the dynamic linker seals all RELRO segments.
                 return;
             }
-            // All deferred RELRO segments are now read-only: check if our CodeGroup added any
-            // other RELRO segments (e.g. DT_NEEDED `.so`s) that are still writable in `self`.
-            if let Some(group) = &self.code_group {
-                let more = self.writable_group_relro_spans(group);
-                if !more.is_empty() {
-                    self.deferred_relro_spans = more;
-                    return;
-                }
+            // All deferred RELRO segments are now read-only: check if our CodeGroup (or pooled
+            // `DbtSpace`) has any other RELRO segments (e.g. DT_NEEDED `.so`s) still writable.
+            let more = if let Some(group) = &self.code_group {
+                self.writable_group_relro_spans(group)
+            } else {
+                self.writable_space_relro_spans(&cs.space)
+            };
+            if !more.is_empty() {
+                self.deferred_relro_spans = more;
+                return;
             }
             self.deferred_relro_spans.clear();
             if cs.private_only {
+                promoted_from_private = true;
                 cs.space.retire_tag(cs.tag);
+                // Refresh trusted file sources now that DT_NEEDED `.so`s are mapped, before the
+                // first non-`private_only` `dbt_run` triggers deferred `dbt_recheck`.
+                cs.space.trust(&self.code_sources());
                 if self.code_group.is_none() {
                     self.code_tag = 0;
                 }
@@ -5459,14 +5527,14 @@ impl Mm {
                 let ro = self.ro_sources();
                 self.prefill_ro_sources(&ro);
                 let mut group_ro = group.ro_ranges.borrow_mut();
-                if *group_ro != ro || ro.is_empty() {
+                if promoted_from_private || *group_ro != ro || ro.is_empty() {
                     *group_ro = ro;
                     cs.space.set_ro_sources(&group_ro)
                 } else {
                     appine_engine::UnshareResult::Ok
                 }
             } else {
-                self.sync_group_ro_sources(&group, &cs)
+                self.sync_group_ro_sources(&group, &cs, promoted_from_private)
             }
         } else {
             let ro = self.ro_sources();
@@ -7177,6 +7245,21 @@ impl Mm {
         })
     }
 
+    /// Finds a size-matched retained `PROT_NONE` arena slab guest VA for an unhinted private
+    /// anonymous `mmap` so it can reuse the existing host VMA via `mprotect(2)`.
+    fn retained_slot_for_anon_map(&self, len: u64, prot: u32, flags: u32) -> Option<u64> {
+        if flags & (flags::MAP_FIXED | flags::MAP_FIXED_NOREPLACE | flags::MAP_GROWSDOWN) != 0
+            || prot & (prot::READ | prot::WRITE) == 0
+            || len > direct_arena::RETAINED_MAX_ENTRY_LEN
+        {
+            return None;
+        }
+        let arena = self.direct_arena.as_ref()?;
+        arena.find_retained_by_len(len, |gva, l| {
+            gva >= mmap_min() && self.range_fits(gva, l, self.mmap_top)
+        })
+    }
+
     pub(crate) fn map(
         &mut self,
         addr: u64,
@@ -7245,7 +7328,17 @@ impl Mm {
                 disk_content,
             )
         });
-        let start = self.mapping_address(addr, len, flags, canonical_key)?;
+        let start = if addr == 0
+            && file.is_none()
+            && !shared
+            && !droppable
+            && canonical_key.is_none()
+            && let Some(gva) = self.retained_slot_for_anon_map(len, prot, flags)
+        {
+            gva
+        } else {
+            self.mapping_address(addr, len, flags, canonical_key)?
+        };
         #[allow(clippy::unnecessary_cast)]
         let bundled_libc = if !shared && prot & prot::EXEC != 0 && prot & prot::WRITE == 0 {
             file.zip(file_id).zip(content).and_then(
@@ -8304,6 +8397,7 @@ impl Mm {
             }
             let grown = self.grow_heap(old_end, grow, heap)
                 || self.start_heap(old_end, grow, heap)
+                || self.extend_heap_reserve(old_end, grow, heap)
                 || self.map_anonymous(old_end, grow, heap).is_ok();
             if !grown {
                 return self.brk;
@@ -8315,13 +8409,8 @@ impl Mm {
         new
     }
 
-    /// When the heap is not mapped yet, maps `len` bytes at `start` and reserves [`HEAP_RESERVE`]
-    /// of host address space.
-    fn start_heap(&mut self, start: u64, len: u64, heap: u32) -> bool {
-        if start != page_up(self.brk_start).unwrap_or(0) || len > HEAP_RESERVE {
-            return false;
-        }
-        let Ok((region, host)) = self.new_anonymous_reserved_for_mm(HEAP_RESERVE) else {
+    fn map_heap_reserved(&mut self, start: u64, len: u64, reserve: u64, heap: u32) -> bool {
+        let Ok((region, host)) = self.new_anonymous_reserved_for_mm(reserve) else {
             return false;
         };
         self.insert(
@@ -8335,6 +8424,35 @@ impl Mm {
             host,
         )
         .is_ok()
+    }
+
+    /// When the heap is not mapped yet, maps `len` bytes at `start` and reserves host address
+    /// space (`SLAB_INITIAL_RESERVE` from the pooled `memfd` slab under Direct Arena when `len`
+    /// fits, else [`HEAP_RESERVE`]).
+    fn start_heap(&mut self, start: u64, len: u64, heap: u32) -> bool {
+        if start != page_up(self.brk_start).unwrap_or(0) || len > HEAP_RESERVE {
+            return false;
+        }
+        let reserve = if self.direct_arena_eligible && len <= direct_arena::SLAB_INITIAL_RESERVE {
+            direct_arena::SLAB_INITIAL_RESERVE
+        } else {
+            HEAP_RESERVE
+        };
+        self.map_heap_reserved(start, len, reserve, heap)
+    }
+
+    /// When a Direct Arena heap outgrows its initial `SLAB_INITIAL_RESERVE` pooled chunk, allocates
+    /// one remaining `HEAP_RESERVE` chunk so subsequent `brk` growth stays in-place via `grow_heap`.
+    fn extend_heap_reserve(&mut self, start: u64, len: u64, heap: u32) -> bool {
+        if !self.direct_arena_eligible {
+            return false;
+        }
+        let base = page_up(self.brk_start).unwrap_or(0);
+        if start <= base || start.saturating_sub(base) >= HEAP_RESERVE {
+            return false;
+        }
+        let remaining = HEAP_RESERVE - (start - base);
+        len <= remaining && self.map_heap_reserved(start, len, remaining, heap)
     }
 
     /// Lengthens the heap VMA ending at `end` by `grow` bytes if its host memory has room after it

@@ -786,6 +786,7 @@ struct appine_dbt {
     bool has_ro_folded;                         /* at least one live/parked block folded .rodata */
     bool has_ro_cross_file;                     /* a folded block read outside same-file .rodata */
     bool ro_pool_stale;                         /* pooled with ro_folded; must verify ro_sources */
+    bool memop_pool_stale;                      /* pooled with d->memops; must verify set_memops */
     uint16_t prewarm_next_slot; /* unhinted prewarm slot allocator (0..TRACE_PREWARM_UNHINTED_SLOTS) */
     uint16_t prewarm_hint_slot; /* hinted prewarm slot allocator (0..TRACE_PREWARM_HINT_SLOTS) */
     uint64_t trace_reject[TRACE_REJECT_CAP];

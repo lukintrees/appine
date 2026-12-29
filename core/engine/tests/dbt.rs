@@ -13573,6 +13573,219 @@ fn pooled_ro_fold_execve_partial_subset_avoids_flush() {
 }
 
 #[test]
+fn pooled_private_only_defers_recheck_and_preserves_relro_and_memops() {
+    use appine_engine::{DbtMemop, MEMOP_MEMSET, UnshareResult, trim_dbt_pool};
+
+    let _guard = lock_pool();
+    if !Dbt::is_supported() {
+        return;
+    }
+
+    const EXE_RO_VA: u64 = 0x1040_0000;
+    const EXE_RELRO_VA: u64 = 0x1041_0000;
+    const EXE_TEXT_VA: u64 = 0x1042_0000;
+    const MEMOP_VA: u64 = 0x1042_0400;
+    const CALLER_VA: u64 = 0x1042_0440;
+    const DATA_VA: u64 = 0x1043_0000;
+
+    let adrp = |rd: u32, pc: u64, target: u64| -> u32 {
+        let delta = ((target & !0xfff) as i64 - (pc & !0xfff) as i64) >> 12;
+        let imm = (delta as u32) & 0x1f_ffff;
+        0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd
+    };
+
+    const TEXT_SRC: DbtSource = DbtSource {
+        start: EXE_TEXT_VA,
+        len: 4096,
+        id: [83, 803, 0x20000, 333, 0x30000],
+    };
+    const RO_SRC: DbtSource = DbtSource {
+        start: EXE_RO_VA,
+        len: 4096,
+        id: [83, 803, 0, 333, 0x30000],
+    };
+    const RELRO_SRC: DbtSource = DbtSource {
+        start: EXE_RELRO_VA,
+        len: 4096,
+        id: [
+            83,
+            803,
+            DbtSpace::RO_RELRO_FLAG,
+            0xfeed_face_1234_5678,
+            4096,
+        ],
+    };
+    const MEMOP: DbtMemop = DbtMemop {
+        pc: MEMOP_VA,
+        kind: MEMOP_MEMSET,
+        reserved: 0,
+    };
+
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        trim_dbt_pool();
+
+        let mut exe_ro = Box::new(Page([0; 4096]));
+        let mut exe_relro = Box::new(Page([0; 4096]));
+        let mut exe_text = Box::new(Page([0; 4096]));
+        let mut data = Box::new(Page([0; 4096]));
+
+        exe_ro.0[0x10..0x18].copy_from_slice(&0x1122_3344_5566_7788_u64.to_le_bytes());
+        exe_relro.0[0x10..0x18].copy_from_slice(&0x99aa_bbcc_ddee_ff00_u64.to_le_bytes());
+
+        // EXE_TEXT_VA: fold both .rodata and GNU_RELRO loads.
+        let ro_prog = [
+            adrp(8, EXE_TEXT_VA, EXE_RO_VA),
+            0xf940_0901_u32, // ldr x1, [x8, #0x10]
+            adrp(9, EXE_TEXT_VA + 8, EXE_RELRO_VA),
+            0xf940_0922_u32, // ldr x2, [x9, #0x10]
+            SVC,
+        ];
+        for (i, w) in ro_prog.iter().enumerate() {
+            exe_text.0[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // MEMOP_VA: guest fallback returns 0x5555 without touching DATA_VA.
+        let memop_prog = [movz_x0(0x5555), RET];
+        for (i, w) in memop_prog.iter().enumerate() {
+            let off = (MEMOP_VA - EXE_TEXT_VA) as usize + i * 4;
+            exe_text.0[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // CALLER_VA: bl MEMOP_VA; svc #0
+        let caller_prog = [bl(CALLER_VA, MEMOP_VA), SVC];
+        for (i, w) in caller_prog.iter().enumerate() {
+            let off = (CALLER_VA - EXE_TEXT_VA) as usize + i * 4;
+            exe_text.0[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let mut mmu = Mmu::new();
+        unsafe {
+            for (va, ptr, p) in [
+                (EXE_RO_VA, exe_ro.0.as_mut_ptr(), prot::READ),
+                (EXE_RELRO_VA, exe_relro.0.as_mut_ptr(), prot::READ),
+                (
+                    EXE_TEXT_VA,
+                    exe_text.0.as_mut_ptr(),
+                    prot::READ | prot::EXEC,
+                ),
+                (DATA_VA, data.0.as_mut_ptr(), prot::READ | prot::WRITE),
+            ] {
+                mmu.map(va, NonNull::new(ptr).unwrap(), 4096, p).unwrap();
+            }
+        }
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+        let pool_key = 0x8200_0000 + regs as u64;
+
+        // 1. Cold run: populate ro_folded block and MEMOP_MEMSET block, then return to pool.
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.set_immutable_sources(&[TEXT_SRC]);
+            assert_eq!(sp.set_ro_sources(&[RO_SRC, RELRO_SRC]), UnshareResult::Ok);
+            sp.set_memops(&[MEMOP]);
+            let mut dbt = Dbt::attach(&sp, 0).unwrap();
+            cpu.state_mut().pc = EXE_TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 0x1122_3344_5566_7788);
+            assert_eq!(cpu.state().x[2], 0x99aa_bbcc_ddee_ff00);
+
+            data.0[..256].fill(0);
+            cpu.state_mut().x[0] = DATA_VA;
+            cpu.state_mut().x[1] = 0xaa;
+            cpu.state_mut().x[2] = 256;
+            cpu.state_mut().pc = CALLER_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], DATA_VA);
+            assert!(data.0[..256].iter().all(|&b| b == 0xaa));
+            sp.set_sources(&[TEXT_SRC]);
+        }
+
+        // 2. Pooled reuse starting in private_only (simulating ld-musl relocating writable RELRO):
+        //    must defer dbt_recheck while private_only, never read stale ro_immutable, and keep
+        //    BOTH ro_folded and memop blocks warm (0 flushes, 0 re-translations) once promoted!
+        exe_relro.0[0x10..0x18].copy_from_slice(&0xdead_beef_cafe_babe_u64.to_le_bytes());
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            sp.set_memops(&[MEMOP]);
+            let priv_tag = sp.new_tag().unwrap();
+            {
+                let mut priv_dbt = Dbt::attach_private(&sp, priv_tag).unwrap();
+                cpu.tlb_flush();
+                cpu.state_mut().pc = EXE_TEXT_VA;
+                assert_eq!(priv_dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+                assert_eq!(priv_dbt.stats().flushes, 0, "{regs:?}");
+                assert_eq!(
+                    cpu.state().x[2],
+                    0xdead_beef_cafe_babe,
+                    "{regs:?}: private_only must read live writable RELRO, not stale folded value"
+                );
+            }
+            // Seal RELRO back to the original content, retire private tag, trust, publish matching
+            // ro_sources, and promote to tag 0.
+            exe_relro.0[0x10..0x18].copy_from_slice(&0x99aa_bbcc_ddee_ff00_u64.to_le_bytes());
+            sp.retire_tag(priv_tag);
+            sp.trust(&[TEXT_SRC]);
+            assert_eq!(sp.set_ro_sources(&[RO_SRC, RELRO_SRC]), UnshareResult::Ok);
+
+            let mut dbt = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().pc = EXE_TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], 0x1122_3344_5566_7788);
+            assert_eq!(cpu.state().x[2], 0x99aa_bbcc_ddee_ff00);
+
+            data.0[..256].fill(0);
+            cpu.state_mut().x[0] = DATA_VA;
+            cpu.state_mut().x[1] = 0x55;
+            cpu.state_mut().x[2] = 256;
+            cpu.state_mut().pc = CALLER_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[0], DATA_VA);
+            assert!(data.0[..256].iter().all(|&b| b == 0x55));
+            assert_eq!(
+                dbt.stats().flushes,
+                0,
+                "{regs:?}: zero flushes on warm reuse"
+            );
+            assert_eq!(
+                dbt.stats().blocks,
+                0,
+                "{regs:?}: both ro_folded and memop blocks must stay warm with 0 re-translations"
+            );
+            sp.set_sources(&[TEXT_SRC]);
+        }
+
+        // 3. Safety check: next user reusing the pooled space WITHOUT calling set_ro_sources OR
+        //    set_memops must flush stale ro_folded blocks AND drop inherited memops in dbt_recheck.
+        exe_relro.0[0x10..0x18].copy_from_slice(&0x0102_0304_0506_0708_u64.to_le_bytes());
+        {
+            let sp = DbtSpace::new(pool_key, regs).unwrap();
+            let mut dbt = Dbt::attach(&sp, 0).unwrap();
+            cpu.tlb_flush();
+            cpu.state_mut().pc = EXE_TEXT_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(
+                cpu.state().x[2],
+                0x0102_0304_0506_0708,
+                "{regs:?}: omitted set_ro_sources must flush stale ro_folded block"
+            );
+            assert_eq!(dbt.stats().flushes, 1, "{regs:?}");
+
+            data.0[..256].fill(0);
+            cpu.state_mut().x[0] = DATA_VA;
+            cpu.state_mut().x[1] = 0x33;
+            cpu.state_mut().x[2] = 256;
+            cpu.state_mut().pc = CALLER_VA;
+            assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+            assert_eq!(
+                cpu.state().x[0],
+                0x5555,
+                "{regs:?}: omitted set_memops must clear inherited memops even across ro_pool_stale flush"
+            );
+            assert!(data.0[..256].iter().all(|&b| b == 0));
+        }
+    }
+    trim_dbt_pool();
+}
+
+#[test]
 fn folded_forward_branch_join_preserves_matching_konst_and_affine() {
     let _guard = lock_pool();
     if !Dbt::is_supported() {

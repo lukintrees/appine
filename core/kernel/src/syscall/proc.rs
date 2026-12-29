@@ -1071,6 +1071,13 @@ fn exec(
     // address space and the read-only file mappings shared by every address space (FileMaps,
     // which has its own lock) are touched
     let direct_arena = cx.kr().tier.uses_direct_arena();
+    let exec_arena_key = (st.ino, crate::direct_arena::exec_argv_hash(&argv));
+    let defer_arena = direct_arena
+        && cx
+            .kr()
+            .direct_arenas
+            .borrow()
+            .is_short_lived_exec(exec_arena_key);
     let built = cx.unlocked(|| {
         if let Some((reservation, helper)) = native_reservation {
             match crate::native::spawn_and_load(
@@ -1095,7 +1102,7 @@ fn exec(
         }
         let mut mm = Mm::new();
         mm.share_files(&files);
-        loader::load_prepared(&mut mm, &prepared, &args, direct_arena)
+        loader::load_prepared_with_defer(&mut mm, &prepared, &args, direct_arena, defer_arena)
             .map(|image| (mm, image, None))
     });
     // Ended while waiting for the BKL (another thread's exit_group or execve, or a fatal signal)
@@ -1116,6 +1123,9 @@ fn exec(
     label_image(&mut mm, &image, (&exe, st.ino, main_mnt), interp);
     mm.exe = Some(st.ino);
     mm.exe_open = Some(exe_open);
+    if direct_arena && mm.is_compact_layout() {
+        mm.set_exec_arena_key(exec_arena_key);
+    }
     // An overlay mmap uses the real layer file, so it does not hold the overlay open.
     if let (Some((interp, false)), Some((_, start, end))) = (&interp_open, &image.interp) {
         mm.keep_interp_open(*start, *end, interp);
@@ -1306,7 +1316,8 @@ fn exec(
         cx.task.sync.clear_native_ids();
     }
     let task = cx.task.clone();
-    task::release_mm(cx.shared, &task, cx.t);
+    let direct_arenas = Rc::clone(&cx.kr().direct_arenas);
+    task::release_mm(cx.shared, &direct_arenas, &task, cx.t);
     super::fuse::flush_mappings(cx);
     // Hand over any PI futexes this thread held (robust locks just marked owner-died, plus any
     // non-robust PI locks with waiters) before switching address spaces (Linux's futex_exec_release)

@@ -1470,7 +1470,8 @@ fn exit(shared: &Arc<Shared>, task: Rc<Task>, state: &CpuState, stats: Option<Db
             if group.borrow().threads.len() == 1 {
                 group.borrow_mut().sample_rss(&st.mm.borrow());
             }
-            release_mm(shared, &task, &mut st);
+            let direct_arenas = Rc::clone(&k.direct_arenas);
+            release_mm(shared, &direct_arenas, &task, &mut st);
             // A traced thread exited: report it to the tracer (crate::ptrace)
             let status = task.exit_status.get();
             crate::ptrace::tracee_exited(&mut k, &task, &mut group.borrow_mut(), status);
@@ -1689,7 +1690,12 @@ fn add_stats(total: &mut DbtStats, s: &DbtStats) {
 /// The thread leaves its address space (exit, execve): processes the robust futex list, zeroes
 /// `clear_child_tid` and wakes the threads waiting for it (pthread_join), lets the vfork parent
 /// continue, and deregisters it from the users.
-pub(crate) fn release_mm(shared: &Shared, task: &Task, st: &mut TaskState) {
+pub(crate) fn release_mm(
+    shared: &Shared,
+    direct_arenas: &Rc<crate::cell::RefCell<crate::direct_arena::ArenaOwners>>,
+    task: &Task,
+    st: &mut TaskState,
+) {
     let (head, _) = task.robust_list.replace((0, 0));
     let addr = std::mem::take(&mut st.clear_child_tid);
     if !st.mm.borrow().is_native() {
@@ -1719,7 +1725,16 @@ pub(crate) fn release_mm(shared: &Shared, task: &Task, st: &mut TaskState) {
         task.vfork.set(false);
         crate::kernel::signal_later(&parent);
     }
-    st.mm.borrow_mut().remove_user(&task.sync);
+    let exec_exit = {
+        let mut mm = st.mm.borrow_mut();
+        mm.remove_user(&task.sync);
+        mm.take_exec_exit_stats()
+    };
+    if let Some(stats) = exec_exit {
+        direct_arenas
+            .borrow_mut()
+            .record_exec_exit(stats, task.cpu_ns());
+    }
 }
 
 #[cfg(test)]

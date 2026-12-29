@@ -1154,9 +1154,26 @@ pub fn load_prepared(
     args: &Args<'_>,
     direct_arena: bool,
 ) -> Result<Image, LoadError> {
+    load_prepared_with_defer(mm, prepared, args, direct_arena, false)
+}
+
+/// Like [`load_prepared`], optionally deferring Direct Arena lease acquisition and `memfd` backing
+/// (`defer_arena = true`) while keeping the compact `< 4 GiB` layout for repeated short-lived
+/// `execve` commands.
+pub fn load_prepared_with_defer(
+    mm: &mut Mm,
+    prepared: &Prepared<'_>,
+    args: &Args<'_>,
+    direct_arena: bool,
+    defer_arena: bool,
+) -> Result<Image, LoadError> {
     let exe = &prepared.exe;
     if direct_arena && crate::direct_arena::host_page_eligible() && fits_direct_arena(prepared) {
-        mm.enable_direct_arena_layout();
+        if defer_arena {
+            mm.enable_direct_arena_layout_deferred();
+        } else {
+            mm.enable_direct_arena_layout();
+        }
     }
     mm.set_layout(args.stack_limit);
     mm.memops.clear();
@@ -1180,7 +1197,7 @@ pub fn load_prepared(
     let vdso_len = (vdso.len() as u64).next_multiple_of(PAGE_SIZE);
     let vvar = crate::vdso::vvar();
     let vvar_len = vvar.map_or(0, |v| v.len);
-    let vdso_base = if mm.is_direct_arena_eligible() && crate::vdso::host() {
+    let vdso_base = if mm.is_compact_layout() && crate::vdso::host() {
         mm.find_high_vdso_base(vvar_len, vdso_len)
             .or_else(|| mm.find_free(vvar_len + vdso_len).map(|s| s + vvar_len))
             .ok_or(LoadError::Memory(Errno::ENOMEM))?

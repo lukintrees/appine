@@ -84,24 +84,31 @@ process spawning, and filesystem-heavy commands stay close to native speed
 because they avoid kernel-boundary and `ptrace` round trips.
 
 Values below are relative to native ARM64 Linux (`1.0×`, lower is faster) in a
-warm session on an 8-core ARM64 Linux VM (`scripts/bench-proot`, release build):
+warm session on an 8-core ARM64 Linux VM (`scripts/bench-proot --tier2`, release
+build):
 
-| Workload | Appine (Tier 1) | PRoot (`seccomp`, `-l`) |
-|---|---:|---:|
-| `gcc -O2` (`-j4`, 14 C files) | 2.8× | 1.0× |
-| `go build` (cold build) | 2.6× | fails\* |
-| `node` compute (V8 JIT) | 2.0× | 1.1× |
-| `gzip` (16 MiB) | 1.8× | 1.0× |
-| `tar` + `cp -r` + `rm -rf` (890 files) | 2.2× | 24.5× |
-| `git status` (890-file repo) | 1.6× | 36.6× |
-| `find /usr -type f` | 1.0× | 33.9× |
-| Shell spawning (`100× /bin/true`) | 0.9× | 3.7× |
+| Workload | Appine (Tier 1) | Appine (Tier 2) | PRoot (`seccomp`, `-l`) |
+|---|---:|---:|---:|
+| `gcc -O2` (`-j4`, 15 C files) | 2.8× | 2.1× | 1.0× |
+| `go build` (cold build) | 2.7× | 2.0× | fails\* |
+| `node` compute (V8 JIT) | 2.0× | 1.7× | 1.2× |
+| `gzip` (16 MiB) | 1.7× | 1.4× | 1.0× |
+| `tar` + `cp -r` + `rm -rf` (1,023 files) | 2.5× | 2.5× | 24.1× |
+| `git status` (1,023-file repo) | 1.7× | 1.7× | 23.3× |
+| `find /usr -type f` | 1.2× | 1.2× | 36.2× |
+| Shell spawning (`100× /bin/true`) | 1.5× | 1.4× | 3.9× |
+
+Tier 1 (default) uses a software TLB and works on both 4 KiB and 16 KiB Android
+devices. Tier 2 (Direct Arena, selectable in **Settings** on 4 KiB-page devices)
+mirrors guest memory into a reserved host address window, cutting build and
+compute times by ~15–33% (`gcc`, `go build`, `node`, `gzip`, `sqlite`, `lua`)
+while matching or beating Tier 1 on shell spawning and filesystem workloads.
 
 PRoot is run with `seccomp` acceleration enabled and `-l` (`--link2symlink`),
 matching Android usage where hard links are restricted. Because Appine runs as
 a persistent app process on Android, warm in-session times reflect interactive
-use; cold CLI startup adds ~13 ms to open the store. On narrower mobile cores,
-translation overhead is slightly higher, while Android's `link2symlink`,
+use; cold CLI startup adds ~15–19 ms to open the store. On narrower mobile
+cores, translation overhead is slightly higher, while Android's `link2symlink`,
 SELinux, and phantom process limits affect PRoot more heavily. See the
 [PRoot benchmark report](docs/proot-benchmark.md) for methodology, full
 results, and the `go build` failure note (\*).

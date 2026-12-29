@@ -1487,34 +1487,59 @@ static void drop_shared(struct appine_dbt *d)
     d->shared = NULL;
 }
 
+static void free_memop_list(struct memop_table *m)
+{
+    for (struct memop_table *older; m; m = older) {
+        older = m->older;
+        free(m);
+    }
+}
+
 /* Free the registered memop tables (appine_dbt_set_memops) and clear d->memops; no thread is using
  * this instance */
 static void drop_memops(struct appine_dbt *d)
 {
-    for (struct memop_table *m = d->memops, *older; m; m = older) {
-        older = m->older;
-        free(m);
-    }
+    free_memop_list(d->memops);
     d->memops = NULL;
+}
+
+static void free_immutable_list(struct immutable_sources *imm)
+{
+    for (struct immutable_sources *older; imm; imm = older) {
+        older = imm->older;
+        free(imm);
+    }
 }
 
 /* Free the registered immutable source tables (appine_dbt_set_immutable_sources) and clear
  * d->immutable; no thread is using this instance */
 static void drop_immutable(struct appine_dbt *d)
 {
-    for (struct immutable_sources *imm = d->immutable, *older; imm; imm = older) {
-        older = imm->older;
-        free(imm);
-    }
+    free_immutable_list(d->immutable);
     d->immutable = NULL;
+}
+
+/* Free any superseded snapshots chained behind `d->memops` while no thread is attached. */
+static void trim_memops_older(struct appine_dbt *d)
+{
+    if (!d->memops)
+        return;
+    free_memop_list(d->memops->older);
+    d->memops->older = NULL;
+}
+
+/* Free any superseded snapshots chained behind `d->ro_immutable` while no thread is attached. */
+static void trim_ro_immutable_older(struct appine_dbt *d)
+{
+    if (!d->ro_immutable)
+        return;
+    free_immutable_list(d->ro_immutable->older);
+    d->ro_immutable->older = NULL;
 }
 
 static void drop_ro_immutable(struct appine_dbt *d)
 {
-    for (struct immutable_sources *imm = d->ro_immutable, *older; imm; imm = older) {
-        older = imm->older;
-        free(imm);
-    }
+    free_immutable_list(d->ro_immutable);
     d->ro_immutable = NULL;
 }
 
@@ -1787,30 +1812,19 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         pthread_mutex_unlock(&pool.lock);
     }
     drop_shared(d);
-    /* Retire any memop-specialized blocks before returning the instance to the pool so the next
-     * user never inherits memop checks from the previous address space. */
-    if (keep && d->memops && d->memops->n) {
-        struct retire_batch r = {.n = 0};
-        for (unsigned i = 0; i < d->memops->n; i++) {
-            if (!dbt_retire_pc(d, &r, d->memops->ops[i].pc)) {
-                keep = false;
-                break;
-            }
-        }
-        if (keep) {
-            dbt_retire_flush(d, &r);
-            words = dbt_cache_used_words(d);
-            if (words > POOL_KEEP_WORDS)
-                keep = false;
-        }
-    }
-    drop_memops(d);
     drop_immutable(d);
     /* Disarm any armed profiling trampolines before pooling while keeping valid tag-0 traces so
      * dbt_recheck can reuse matching traces across warm sessions without recompilation churn. */
     if (keep && d->prof)
         dbt_trace_prepare_pool(d);
     if (keep) {
+        trim_memops_older(d);
+        trim_ro_immutable_older(d);
+        drop_private(d);
+        if (d->blocks_dead > 0 &&
+            (d->blocks_dead == d->table_count ||
+             (d->blocks_dead >= 64 && d->blocks_dead * 4 >= d->table_count)))
+            dbt_compact_blocks(d);
         size_t page = dbt_host_page_size();
         size_t page_words = page / 4;
         trim_code_prefault_tail(d, dbt_cache_used_a(d), ARENA_A_START_WORDS,
@@ -1824,10 +1838,15 @@ void appine_dbt_free(struct appine_dbt *d, uint64_t key)
         trim_prefault_tail(d->words, d->words_used * sizeof(*d->words), page, &d->words_prefault);
         trim_prefault_tail(d->table_used, d->table_count * sizeof(*d->table_used), page,
                            &d->table_used_prefault);
-        drop_private(d);
+        if (!d->table_count) {
+            drop_memops(d);
+            drop_ro_immutable(d);
+        }
         d->stale = d->table_count > 0;
-        d->ro_pool_stale = d->has_ro_folded;
+        d->ro_pool_stale = d->table_count > 0 && d->has_ro_folded;
+        d->memop_pool_stale = d->table_count > 0 && d->memops && d->memops->n > 0;
     } else {
+        drop_memops(d);
         drop_ro_immutable(d);
         key = 0;
         words = 0;
@@ -2351,6 +2370,7 @@ void appine_dbt_set_memops(struct appine_dbt *d, const struct appine_dbt_memop *
     struct memop_table *old = d->memops;
     unsigned old_n = old ? old->n : 0;
     if (old_n == count && (!count || memcmp(old->ops, m->ops, count * sizeof(m->ops[0])) == 0)) {
+        d->memop_pool_stale = false;
         pthread_mutex_unlock(&d->lock);
         free(m);
         return;
@@ -2359,6 +2379,7 @@ void appine_dbt_set_memops(struct appine_dbt *d, const struct appine_dbt_memop *
      * block sees the updated registrations, and any in-flight R_INTERP at a removed PC sees NONE. */
     m->older = old;
     __atomic_store_n(&d->memops, m, __ATOMIC_RELEASE);
+    d->memop_pool_stale = false;
     d->st = &d->spare_stats;
     struct retire_batch r = {.n = 0};
     unsigned oi = 0, ni = 0;
@@ -3093,14 +3114,14 @@ void appine_dbt_trust(struct appine_dbt *d, const struct appine_dbt_source *s, s
             }
         }
     }
-    /* What was recorded is used only once: it is recorded again when this address space stops
-     * being used. All of it is recorded as parkable ranges (recheck) */
+    /* Keep `d->sources` until `dbt_recheck` consumes them: if a pooled space starts in
+     * `private_only` mode (pending `GNU_RELRO` relocation), `trust` is re-run once shared
+     * libraries are mapped and RELRO is sealed, and an early exit never loses pooled sources. */
     for (unsigned j = 0; j < d->nsources; j++) {
         d->parkable[j][0] = d->sources[j].start;
         d->parkable[j][1] = d->sources[j].start + d->sources[j].len;
     }
     d->nparkable = d->stale ? d->nsources : 0;
-    d->nsources = 0;
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -3676,8 +3697,8 @@ static uint32_t *install_mapped_direct(struct appine_dbt_thread *t, struct appin
 {
     struct appine_dbt *d = t->d;
     const struct immutable_sources *imm = d->immutable;
-    const struct immutable_sources *ro_imm = d->ro_immutable;
-    if (!imm || !imm->n || (t->tag && !in_shared(d, c->pc)) ||
+    const struct immutable_sources *ro_imm = d->ro_pool_stale ? NULL : d->ro_immutable;
+    if (t->private_only || !imm || !imm->n || (t->tag && !in_shared(d, c->pc)) ||
         find_memop(d, c->pc) != APPINE_MEMOP_NONE || dbt_nogroup_bloom_hit(d, c->pc))
         return NULL;
     if ((d->table_count == TABLE_LIMIT || d->words_used + MAX_BLOCK_INSNS > WORDS_LIMIT ||
@@ -4058,9 +4079,12 @@ static enum appine_exit dbt_run(void *ctx, struct appine_cpu *c)
          patch_no_prof = false, patch_fp_live = false;
     bool fill_jump_cache = false;
 
-    /* Model ERET -> BranchAddr(ELR_EL1) on entry to guest code (TBI0). */
+    /* Model ERET -> BranchAddr(ELR_EL1) on entry to guest code (TBI0). Defer `dbt_recheck` while
+     * `t->private_only` (e.g., pending `GNU_RELRO` relocation on a pooled space): private-only
+     * threads never read tag-0 blocks or `d->ro_immutable`, so waiting until RELRO seals avoids
+     * flushing or prematurely retiring pooled `ro_folded` blocks. */
     c->pc = untag_pc(c->pc);
-    if (UNLIKELY(d->stale)) {
+    if (UNLIKELY(d->stale && !t->private_only)) {
         lock_dbt(d, &t->stats);
         if (d->stale)
             dbt_recheck(d, c);

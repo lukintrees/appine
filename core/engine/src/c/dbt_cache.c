@@ -753,6 +753,7 @@ void dbt_flush_locked(struct appine_dbt *d)
     d->has_ro_folded = false;
     d->has_ro_cross_file = false;
     d->ro_pool_stale = false;
+    d->memop_pool_stale = false;
     d->nsources = d->ntrusted = d->nparkable = 0;
     dbt_clear_flush_wanted(d);
     d->used_words = ARENA_A_START_WORDS;
@@ -1305,11 +1306,39 @@ static bool block_trusted(const struct appine_dbt *d, const struct block *b, uns
 void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c)
 {
     d->stale = false;
+    struct memop_table *stale_memops = NULL;
+    if (d->memop_pool_stale) {
+        /* Next user reused a pooled space without calling `appine_dbt_set_memops`: publish an
+         * empty memop table so it never inherits the previous address space's memop hooks. */
+        d->memop_pool_stale = false;
+        stale_memops = d->memops;
+        if (stale_memops && stale_memops->n) {
+            struct memop_table *empty = malloc(sizeof(*empty));
+            if (!empty)
+                goto flush;
+            empty->n = 0;
+            empty->older = stale_memops;
+            __atomic_store_n(&d->memops, empty, __ATOMIC_RELEASE);
+        } else {
+            stale_memops = NULL;
+        }
+    }
     if (d->ro_pool_stale) {
         d->ro_pool_stale = false;
-        d->ntrusted = d->nparkable = 0;
-        dbt_request_flush(d);
-        return;
+        goto flush;
+    }
+    if (stale_memops) {
+        struct retire_batch mr = {.n = 0};
+        bool ok = true;
+        for (unsigned i = 0; i < stale_memops->n; i++) {
+            if (!dbt_retire_pc(d, &mr, stale_memops->ops[i].pc)) {
+                ok = false;
+                break;
+            }
+        }
+        dbt_retire_flush(d, &mr);
+        if (!ok)
+            goto flush;
     }
     const size_t live = d->table_count - d->blocks_dead - d->nparked;
     size_t bad = 0;
@@ -1323,19 +1352,18 @@ void dbt_recheck(struct appine_dbt *d, const struct appine_cpu *c)
             continue;
         bool park = !b->trace && !view.host && !block_cross_page(b->pc, b->nguest) &&
                     block_parkable(d, b, &last_parkable);
-        if (!park && ++bad * 2 > live) {
-            d->ntrusted = d->nparkable = 0;
-            dbt_request_flush(d);
-            return;
-        }
-        if (!dbt_retire_add(d, &r, b, park)) {
-            d->ntrusted = d->nparkable = 0;
-            dbt_request_flush(d);
-            return;
-        }
+        if (!park && ++bad * 2 > live)
+            goto flush;
+        if (!dbt_retire_add(d, &r, b, park))
+            goto flush;
     }
     dbt_retire_flush(d, &r);
-    d->ntrusted = d->nparkable = 0;
+    d->nsources = d->ntrusted = d->nparkable = 0;
+    return;
+
+flush:
+    d->nsources = d->ntrusted = d->nparkable = 0;
+    dbt_request_flush(d);
 }
 
 /*
