@@ -1393,6 +1393,127 @@ fn set_fullscreen_before_initial_commit_coalesces_into_single_configure() {
 }
 
 #[test]
+fn focus_reconcile_reconfigures_only_toplevels_whose_active_state_changes() {
+    let decode_tl_states = |evs: &[Event], tl_id: u32| -> Vec<Vec<u32>> {
+        evs.iter()
+            .filter(|e| e.object_id == tl_id && e.opcode == xdg_toplevel::EVT_CONFIGURE)
+            .map(|e| {
+                let mut q = VecDeque::new();
+                let mut d = WireDecoder::new(&e.payload, &mut q);
+                let _w = d.i32().unwrap();
+                let _h = d.i32().unwrap();
+                d.array()
+                    .unwrap()
+                    .chunks_exact(4)
+                    .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+                    .collect()
+            })
+            .collect()
+    };
+
+    let comp = Compositor::new(OutputConfig::new(200, 150, 120), MockSink::new());
+    let connect_and_map = |title: &str, color: [u8; 4]| {
+        let mut c = TestClient::connect(&comp);
+        let g = c.bind_all_globals();
+        let (surf, xdg, tl, ..) = c.create_configured_toplevel(&g, title, title, None);
+        let (_pool, buf, file) =
+            c.create_shm_buffer(g.shm, 64, 64, wl_shm::FORMAT_XRGB8888, color, true);
+        c.attach_and_commit(surf, buf, None);
+        let map_evs = c.roundtrip();
+        (c, surf, xdg, tl, buf, file, map_evs)
+    };
+
+    // First buffer map must NOT emit a redundant configure (W1 already got STATE_ACTIVATED on
+    // initial configure), so a follow-up set_fullscreen produces only the fullscreen configure.
+    let (mut c1, s1, xdg1, tl1, b1, _f1, map1_evs) = connect_and_map("W1", [1, 2, 3, 0]);
+    assert!(
+        decode_tl_states(&map1_evs, tl1).is_empty(),
+        "mapping W1 must not emit a redundant xdg_toplevel.configure"
+    );
+    assert!(
+        !map1_evs
+            .iter()
+            .any(|e| e.object_id == xdg1 && e.opcode == xdg_surface::EVT_CONFIGURE),
+        "mapping W1 must not emit a redundant xdg_surface.configure"
+    );
+
+    let mut fs = WireEncoder::new(tl1, xdg_toplevel::REQ_SET_FULLSCREEN);
+    fs.u32(0);
+    c1.send(fs);
+    let fs_evs = c1.roundtrip();
+    assert_eq!(
+        decode_tl_states(&fs_evs, tl1),
+        vec![vec![
+            xdg_toplevel::STATE_FULLSCREEN,
+            xdg_toplevel::STATE_ACTIVATED,
+        ]]
+    );
+
+    // Mapping W2 deactivates W1 without sending a redundant configure to W2.
+    let (mut c2, _, _, tl2, _, _f2, map2_evs) = connect_and_map("W2", [4, 5, 6, 0]);
+    assert!(decode_tl_states(&map2_evs, tl2).is_empty());
+    assert_eq!(
+        decode_tl_states(&c1.roundtrip(), tl1),
+        vec![vec![xdg_toplevel::STATE_FULLSCREEN]]
+    );
+
+    // Mapping W3 deactivates W2 without reconfiguring already-inactive W1 or newly-mapped W3.
+    let (mut c3, _, _, tl3, _, _f3, map3_evs) = connect_and_map("W3", [7, 8, 9, 0]);
+    assert!(decode_tl_states(&map3_evs, tl3).is_empty());
+    assert!(decode_tl_states(&c1.roundtrip(), tl1).is_empty());
+    assert_eq!(
+        decode_tl_states(&c2.roundtrip(), tl2),
+        vec![vec![xdg_toplevel::STATE_MAXIMIZED]]
+    );
+
+    // Activating W1 reconfigures only W1 (gaining ACTIVATED) and W3 (losing ACTIVATED), not W2.
+    let wins = comp.windows();
+    let w1_id = wins.iter().find(|w| w.title == "W1").unwrap().id;
+    comp.activate_window(w1_id);
+    assert_eq!(
+        decode_tl_states(&c1.roundtrip(), tl1),
+        vec![vec![
+            xdg_toplevel::STATE_FULLSCREEN,
+            xdg_toplevel::STATE_ACTIVATED,
+        ]]
+    );
+    assert!(decode_tl_states(&c2.roundtrip(), tl2).is_empty());
+    assert_eq!(
+        decode_tl_states(&c3.roundtrip(), tl3),
+        vec![vec![xdg_toplevel::STATE_MAXIMIZED]]
+    );
+
+    // Unmapping W1 reactivates W3 (not W2), and remapping W1 resets cleanly with no redundant
+    // post-map configure.
+    c1.attach_and_commit(s1, 0, None);
+    let _ = c1.roundtrip();
+    assert!(decode_tl_states(&c2.roundtrip(), tl2).is_empty());
+    assert_eq!(
+        decode_tl_states(&c3.roundtrip(), tl3),
+        vec![vec![
+            xdg_toplevel::STATE_MAXIMIZED,
+            xdg_toplevel::STATE_ACTIVATED,
+        ]]
+    );
+
+    c1.send(WireEncoder::new(s1, wl_surface::REQ_COMMIT));
+    let remap_init_evs = c1.roundtrip();
+    let remap_serial = find_u32_event(&remap_init_evs, xdg1, xdg_surface::EVT_CONFIGURE).unwrap();
+    let mut ack = WireEncoder::new(xdg1, xdg_surface::REQ_ACK_CONFIGURE);
+    ack.u32(remap_serial);
+    c1.send(ack);
+    c1.attach_and_commit(s1, b1, None);
+    let remap_evs = c1.roundtrip();
+    assert!(decode_tl_states(&remap_evs, tl1).is_empty());
+    assert_eq!(
+        decode_tl_states(&c3.roundtrip(), tl3),
+        vec![vec![xdg_toplevel::STATE_MAXIMIZED]]
+    );
+
+    comp.stop();
+}
+
+#[test]
 fn text_input_v3_lifecycle_cjk_preedit_commit_delete_and_keyboard_fallback() {
     let sink = MockSink::new();
     let comp = Compositor::new(

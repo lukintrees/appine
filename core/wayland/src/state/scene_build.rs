@@ -65,13 +65,12 @@ impl CompositorState {
 
         self.sync_text_input_focus(old_kb, new_kb, effects);
 
-        let toplevels: Vec<(u64, u32)> = self
-            .window_stack
-            .iter()
-            .map(|w| (w.client_id, w.toplevel_id))
-            .collect();
-        for (cid, tl_id) in toplevels {
-            self.send_toplevel_configure(cid, tl_id);
+        // Only reconfigure mapped toplevels whose activated state actually changed since their
+        // last configure (avoiding a redundant post-map configure that races with follow-up
+        // requests such as `xdg_toplevel.set_fullscreen` immediately after the initial map).
+        for i in 0..self.window_stack.len() {
+            let w = self.window_stack[i];
+            self.reconfigure_toplevel_if_active_changed(w.client_id, w.toplevel_id);
         }
         self.update_pointer_constraint();
         effects.request_frame = true;

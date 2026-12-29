@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-24 (full refresh: direct source inspection across core/wayland src and tests; 16/16 adversarial claims independently confirmed)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full mapping; latest change: PresentTime VSync seq counter, zero-alloc visible frame-callback/VSync work queries, and appine-wayland worker_tid)
+> Maintained: 2026-12-29 (targeted verification only since the full mapping; latest change: reconcile_focus skips redundant xdg_toplevel.configure via ToplevelState::configured_active)
 
 ## Responsibilities
 
@@ -70,8 +70,8 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` translation bel
 ### `xdg-shell`, window stack, and decorations
 
 - `xdg_wm_base.get_xdg_surface` rejects surfaces with committed/pending non-null buffers (`ERR_INVALID_SURFACE_STATE`); `xdg_surface` enforces an empty initial commit before sending initial `configure`, rejects buffers before `ack_configure` (`ERR_UNCONFIGURED_BUFFER`), and keeps bounded `pending_serials` (`MAX_PENDING_SERIALS = 256`, `ERR_INVALID_SERIAL`). `xdg_toplevel.set_parent` rejects self/descendant cycles (`ERR_INVALID_PARENT`).
-- `send_toplevel_configure` emits `zxdg_toplevel_decoration_v1.configure(MODE_SERVER_SIDE)` (if bound), `configure_bounds` (v4+), `wm_capabilities([MAXIMIZE, FULLSCREEN])` (v5+), `xdg_toplevel.configure` (`(0, 0)` for non-fullscreen dialogs; `(out_w, out_h)` with `STATE_MAXIMIZED` or `STATE_FULLSCREEN` for roots/fullscreen, plus `STATE_ACTIVATED` when active/unmapped), and `xdg_surface.configure(serial)`.
-- First non-null buffer maps the toplevel, emits `wl_surface.enter`, pushes to `window_stack`, and reconciles focus; null buffer unmaps and resets configure state. `activate_window` raises, dismisses popups, and reconciles focus; `close_window` emits `xdg_toplevel.EVT_CLOSE`.
+- `send_toplevel_configure` records `ToplevelState::configured_active` and emits `zxdg_toplevel_decoration_v1.configure(MODE_SERVER_SIDE)` (if bound), `configure_bounds` (v4+), `wm_capabilities([MAXIMIZE, FULLSCREEN])` (v5+), `xdg_toplevel.configure` (`(0, 0)` for non-fullscreen dialogs; `(out_w, out_h)` with `STATE_MAXIMIZED` or `STATE_FULLSCREEN` for roots/fullscreen, plus `STATE_ACTIVATED` when active/unmapped), and `xdg_surface.configure(serial)`.
+- First non-null buffer maps the toplevel, emits `wl_surface.enter`, pushes to `window_stack`, and reconciles focus (`reconcile_focus` calls `reconfigure_toplevel_if_active_changed` so only mapped toplevels whose `STATE_ACTIVATED` changed since `configured_active` are reconfigured); null buffer unmaps and resets configure state (`configured_active = None`). `activate_window` raises, dismisses popups, and reconciles focus; `close_window` emits `xdg_toplevel.EVT_CLOSE`.
 - `xdg_surface.get_popup` rejects self-parented or role-less parent `xdg_surface`s (`ERR_INVALID_POPUP_PARENT`). `PositionerState::compute_rect` constrains popups to output bounds (`FLIP` -> `SLIDE` -> `RESIZE` on X then Y). `xdg_popup.reposition` emits `repositioned` (v3+) + `configure`; `grab` pushes to `popup_grabs`; `dismiss_all_popups` emits `EVT_POPUP_DONE` top-to-bottom; `xdg_popup.destroy` enforces `ERR_NOT_THE_TOPMOST_POPUP`.
 
 ### Seat input, constraints, keymap, IME, and clipboard
@@ -93,7 +93,7 @@ Outside the module: kernel Unix socket bridging and `SCM_RIGHTS` translation bel
 - `android/native`: `hosts/android/src/display.rs` wraps `Compositor` in `AndroidDisplay` (`Compositor::new_with_dmabuf` with `display/import.rs`'s `AhbPlatform` when dma-buf is enabled), implements `DisplaySink`, drives `snapshot`, `mark_layer_uploaded`, `finish_frame_upload`, `report_shm_error`, `on_vsync`, `set_presenting`, `frame_presented`, `presentation_pending`, `has_vsync_work`, `worker_tid`, `PresentTime::from_nanos`, `BufferReleaseToken::begin_gpu_read`, `DmaBufBuffer::fence_pending`, `FramePathStats`, and input/IME/clipboard forwarding.
 - `hosts/cli`: `hosts/cli/tests/{wayland,wayland_apps}.rs` run guest Wayland integration tests against `Compositor`.
 - `tests/wlcs/integration/`: `src/{lib,bridge}.rs` wrap `Compositor` in the `libappine_wlcs.so` `cdylib` adapter for WLCS conformance testing.
-- Internal tests (`64` `#[test]` functions in `core/wayland/`): `src/wire.rs` (`2`), `src/keymap.rs` (`1`), `src/frame_path.rs` (`1`), `tests/compositor.rs` (`55`, incl. `11` in `linux_dmabuf`), `tests/fuzz.rs` (`5` driving `tests/fuzz/`, incl. `fuzz_layer_b_stateful_dmabuf`); `tests/common/mod.rs` provides `fake_dmabuf` (`0` tests).
+- Internal tests (`65` `#[test]` functions in `core/wayland/`): `src/wire.rs` (`2`), `src/keymap.rs` (`1`), `src/frame_path.rs` (`1`), `tests/compositor.rs` (`56`, incl. `11` in `linux_dmabuf`), `tests/fuzz.rs` (`5` driving `tests/fuzz/`, incl. `fuzz_layer_b_stateful_dmabuf`); `tests/common/mod.rs` provides `fake_dmabuf` (`0` tests).
 
 ### Outbound
 

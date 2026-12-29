@@ -425,6 +425,7 @@ impl CompositorState {
                         let client = self.client_mut(client_id);
                         let wid = client.toplevels.get_mut(&toplevel_id).map(|tl| {
                             tl.mapped = false;
+                            tl.configured_active = None;
                             tl.window_id
                         });
                         if let Some(xs) = client.xdg_surfaces.get_mut(&xdg_surface_id) {
