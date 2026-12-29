@@ -11804,8 +11804,9 @@ impl Mm {
     }
 
     /// Test hook ([`crate::bug`]): points the page of `addr` at an inaccessible host page in the
-    /// page table, so a guest access makes the engine fault on the host. That host page belongs to
-    /// no VMA and is leaked on purpose.
+    /// page table, so a guest access makes the engine fault on the host. Demotes any active Direct
+    /// Arena so the access goes through the soft-MMU rather than the mirrored window. That host
+    /// page belongs to no VMA and is leaked on purpose.
     #[cfg(any(debug_assertions, feature = "test-hooks"))]
     pub fn break_page(&mut self, addr: u64) -> Result<(), Errno> {
         let host = appine_hal::map_inaccessible(PAGE_SIZE as usize).map_err(Errno)?;
@@ -11815,7 +11816,9 @@ impl Mm {
             self.mmu
                 .map(page, host, PAGE_SIZE, prot::READ | prot::WRITE)
         }
-        .map_err(map_err)
+        .map_err(map_err)?;
+        self.demote_direct_arena();
+        Ok(())
     }
 
     // ---- VMAs, host backing and page-table population ----

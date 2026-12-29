@@ -2500,6 +2500,9 @@ class MachineTest {
         val script = "i=0; while [ \$i -lt 300 ]; do i=\$((i+1)); echo \"\$i\"; done | sha256sum; " +
             "awk 'BEGIN { s=0; for (i=0; i<2000; i++) s+=i; print s }'"
         val coldOut = withMachine(store, tier = 2, shutdown = true) { m1 ->
+            // Drop any pooled DbtSpaces left by earlier tests in this instrumentation process so
+            // m1 translates cold and persists fresh v4 .dbt files into the isolated store.
+            Native.trimMemory(m1)
             checkedShell(m1, script)
         }
         val cacheDir = File(store, "dbt-cache")
@@ -2523,6 +2526,8 @@ class MachineTest {
         }
         assertTrue("expected valid APPDBTC1 v4 .dbt file", verified)
         val warmOut = withMachine(store, tier = 2, shutdown = true) { m2 ->
+            // Clear the in-memory DbtSpace pool so m2 exercises loading the persisted .dbt files.
+            Native.trimMemory(m2)
             checkedShell(m2, script)
         }
         assertEquals(coldOut, warmOut)
