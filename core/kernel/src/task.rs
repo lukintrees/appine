@@ -46,18 +46,47 @@ pub(crate) struct TaskSync {
 }
 
 impl TaskSync {
+    /// High bit of `native_host_ids` latched while an async Tier 3 kick (`SIGUSR2`) has been
+    /// requested and not yet observed by `native::run_loop`. Safe because valid Linux `host_pid`
+    /// values are strictly positive (`< 2^31`).
+    const NATIVE_KICK_BIT: u64 = 1u64 << 63;
+
     #[inline]
     fn pack_native_ids(pid: i32, tid: i32) -> u64 {
         if pid <= 0 {
             0
         } else {
-            ((pid as u32 as u64) << 32) | (tid.max(0) as u32 as u64)
+            (((pid as u32 as u64) & 0x7fff_ffff) << 32) | (tid.max(0) as u32 as u64)
         }
     }
 
+    #[inline]
+    fn unpack_native_ids(packed: u64) -> (i32, i32) {
+        let ids = packed & !Self::NATIVE_KICK_BIT;
+        ((ids >> 32) as u32 as i32, (ids & 0xffff_ffff) as u32 as i32)
+    }
+
     pub(crate) fn set_native_ids(&self, pid: i32, tid: i32) {
-        self.native_host_ids
-            .store(Self::pack_native_ids(pid, tid), Ordering::Release);
+        let base = Self::pack_native_ids(pid, tid);
+        let mut cur = self.native_host_ids.load(Ordering::Acquire);
+        loop {
+            let (cur_pid, _) = Self::unpack_native_ids(cur);
+            let keep_kick = if pid > 0 && cur_pid == pid {
+                cur & Self::NATIVE_KICK_BIT
+            } else {
+                0
+            };
+            let next = base | keep_kick;
+            match self.native_host_ids.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
     }
 
     pub(crate) fn clear_native_ids(&self) {
@@ -65,17 +94,38 @@ impl TaskSync {
     }
 
     pub(crate) fn native_ids(&self) -> (i32, i32) {
-        let packed = self.native_host_ids.load(Ordering::Acquire);
-        (
-            (packed >> 32) as u32 as i32,
-            (packed & 0xffff_ffff) as u32 as i32,
-        )
+        Self::unpack_native_ids(self.native_host_ids.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn native_kick_pending(&self) -> bool {
+        (self.native_host_ids.load(Ordering::Acquire) & Self::NATIVE_KICK_BIT) != 0
+    }
+
+    pub(crate) fn clear_native_kick(&self) {
+        self.native_host_ids
+            .fetch_and(!Self::NATIVE_KICK_BIT, Ordering::AcqRel);
     }
 
     pub(crate) fn kick_native(&self) {
-        let (pid, tid) = self.native_ids();
-        if pid > 0 && tid > 0 {
-            crate::native::kick_thread(pid, tid);
+        let mut cur = self.native_host_ids.load(Ordering::Acquire);
+        loop {
+            let (pid, tid) = Self::unpack_native_ids(cur);
+            if pid <= 0 {
+                return;
+            }
+            let next = cur | Self::NATIVE_KICK_BIT;
+            if next == cur
+                || self
+                    .native_host_ids
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if tid > 0 {
+                    crate::native::kick_thread(pid, tid);
+                }
+                return;
+            }
+            cur = self.native_host_ids.load(Ordering::Acquire);
         }
     }
 }

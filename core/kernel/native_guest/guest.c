@@ -79,6 +79,8 @@
 #define SYS_clone           220
 #define SYS_mmap            222
 #define SYS_mprotect        226
+#define SYS_msync           227
+#define SYS_mincore         232
 #define SYS_madvise         233
 #define SYS_accept4         242
 #define SYS_wait4           260
@@ -140,6 +142,10 @@
 #define MREMAP_MAYMOVE      1
 #define MREMAP_FIXED        2
 #define MREMAP_DONTUNMAP    4
+
+#define MS_ASYNC            1ULL
+#define MS_INVALIDATE       2ULL
+#define MS_SYNC             4ULL
 
 #define FUTEX_WAIT          0
 #define FUTEX_WAKE          1
@@ -388,6 +394,7 @@ struct ThreadCtx {
 };
 
 _Static_assert(offsetof(struct ThreadCtx, alive_tid) == 8, "ThreadCtx.alive_tid offset");
+_Static_assert(offsetof(struct ThreadCtx, pending_kick) == 16, "ThreadCtx.pending_kick offset");
 _Static_assert(offsetof(struct ThreadCtx, fault_recover_pc) == 24, "ThreadCtx.fault_recover_pc offset");
 _Static_assert(offsetof(struct ThreadCtx, fast_frame) == 1024, "ThreadCtx.fast_frame offset");
 _Static_assert(sizeof(struct ThreadCtx) <= THREAD_CTX_HEADER_SIZE, "ThreadCtx must fit in 4 KiB header");
@@ -408,6 +415,13 @@ extern long safe_store_u32_guest(struct ThreadCtx *tctx, uint32_t *addr, uint32_
     __attribute__((visibility("hidden")));
 extern long safe_copy_cstr_from_guest(struct ThreadCtx *tctx, uint8_t *dst, uint64_t src_va,
                                       size_t max_len) __attribute__((visibility("hidden")));
+extern long interruptible_syscall6(struct ThreadCtx *tctx, long nr,
+                                   long a0, long a1, long a2, long a3, long a4, long a5)
+    __attribute__((visibility("hidden")));
+extern const uint8_t interruptible_sc_start[] __attribute__((visibility("hidden")));
+extern const uint8_t interruptible_sc_svc[] __attribute__((visibility("hidden")));
+extern const uint8_t interruptible_sc_kicked[] __attribute__((visibility("hidden")));
+#define LOCAL_SC_KICKED (-512L)
 extern const uint8_t guest_sigret_stub_start[] __attribute__((visibility("hidden")));
 extern const uint8_t guest_sigret_stub_end[] __attribute__((visibility("hidden")));
 extern const uint8_t fast_svc_island_dispatch_start[] __attribute__((visibility("hidden")));
@@ -422,6 +436,11 @@ extern long host_clone_thread(uint64_t flags, void *child_stack_top,
 /* C helper called from guest_asm.S and C */
 __attribute__((noreturn, visibility("hidden")))
 void jump_guest_regs(const struct GuestStartRegs *regs);
+static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *regs,
+                                uint32_t op, uint64_t nr,
+                                uint64_t a0, uint64_t a1, uint64_t a2,
+                                uint64_t a3, uint64_t a4, uint64_t a5,
+                                uint64_t kick_restart, uint64_t unmap_seq_tag);
 
 /* ---- Raw syscalls ---- */
 static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
@@ -1760,6 +1779,10 @@ static void clone_child_entry(void *arg) {
 
     __atomic_store_n(&ctx->ready_flag, 1, __ATOMIC_RELEASE);
     sc6(SYS_futex, (long)&ctx->ready_flag, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0);
+
+    if (__atomic_exchange_n(&ctx->pending_kick, 0u, __ATOMIC_ACQ_REL) != 0) {
+        handle_rpc_loop_regs(ctx, &ctx->fast_frame.regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL);
+    }
 
     jump_guest_regs(&ctx->fast_frame.regs);
 }
@@ -3142,16 +3165,83 @@ static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t ol
     return r;
 }
 
-/* ---- Unified helper-local fast syscall dispatcher (zero cross-process RPC) ----
- * Returns:
- *   0 = not handled locally (caller must send RPC_SYSCALL)
- *   1 = handled locally, *ret_out holds guest x0 (and unmaps may hold ranges to notify kernel)
- *   2 = handled locally, returned -EINTR -> caller must run RPC_KICK (*kick_restart_out set) */
-static int try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
-                             uint64_t a0, uint64_t a1, uint64_t a2,
-                             uint64_t a3, uint64_t a4, uint64_t a5,
-                             uint64_t *ret_out, uint64_t *kick_restart_out,
-                             struct KernelUnmapList *unmaps) {
+/* Validates a guest-aligned memory range `[addr, page_up(len))` < 256 GiB and checks that it
+ * does not overlap helper-protected VAs (`SIGRET_STUB_VA` / Fast-SVC islands).
+ * Returns: 1 if `len == 0` (caller returns 0 immediately), 0 on valid non-empty range (`*alen_out`
+ * set), or negative `-errno` (`-EINVAL`, `-ENOMEM`, or `protected_err`). */
+static long validate_guest_mem_range(uint64_t addr, uint64_t len, long protected_err,
+                                     uint64_t *alen_out) {
+    if (!is_page_aligned(addr)) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        return 1;
+    }
+    uint64_t alen = page_up_guest_len(len);
+    if (alen == 0 || !in_guest_va(addr, alen)) {
+        return -ENOMEM;
+    }
+    lock_acquire(&g_mem_lock);
+    int prot_overlap = overlaps_protected_va_locked(addr, alen);
+    lock_release(&g_mem_lock);
+    if (prot_overlap) {
+        return protected_err;
+    }
+    *alen_out = alen;
+    return 0;
+}
+
+static long handle_msync(uint64_t addr, uint64_t len, uint64_t flags) {
+    if ((flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) != 0 ||
+        ((flags & MS_ASYNC) != 0 && (flags & MS_SYNC) != 0)) {
+        return -EINVAL;
+    }
+    uint64_t alen = 0;
+    long v = validate_guest_mem_range(addr, len, -ENOMEM, &alen);
+    if (v != 0) {
+        return (v > 0) ? 0 : v;
+    }
+    return sc3(SYS_msync, (long)addr, (long)alen, (long)flags);
+}
+
+static long handle_mincore(uint64_t addr, uint64_t len, uint64_t vec) {
+    uint64_t alen = 0;
+    long v = validate_guest_mem_range(addr, len, -ENOMEM, &alen);
+    if (v != 0) {
+        return (v > 0) ? 0 : v;
+    }
+    uint64_t pages = alen / g_page_size;
+    if (!in_guest_va(vec, pages)) {
+        return -EFAULT;
+    }
+    return sc3(SYS_mincore, (long)addr, (long)len, (long)vec);
+}
+
+/* MADV_REMOVE only mutates writable MAP_SHARED file mappings, which already hold
+ * OvlWritableMapHold in core/kernel for their entire lifetime (bypassing OverlayStatCache
+ * and invalidating on unmap), so executing madvise locally preserves host hole-punching. */
+static long handle_madvise(uint64_t addr, uint64_t len, uint64_t advice) {
+    uint64_t alen = 0;
+    long v = validate_guest_mem_range(addr, len, -EINVAL, &alen);
+    if (v != 0) {
+        return (v > 0) ? 0 : v;
+    }
+    return sc3(SYS_madvise, (long)addr, (long)alen, (long)advice);
+}
+
+enum LocalSyscallResult {
+    LOCAL_SC_NOT_HANDLED = 0, /* caller must send RPC_SYSCALL */
+    LOCAL_SC_DONE = 1,        /* *ret_out holds guest x0; unmaps may hold kernel notifications */
+    LOCAL_SC_EINTR = 2,       /* interrupted inside host syscall -> run RPC_KICK (*kick_restart_out) */
+    LOCAL_SC_PRE_KICK = 3,    /* kicked before host syscall ran -> drain kick at pc - 4 and retry */
+};
+
+/* ---- Unified helper-local fast syscall dispatcher (zero cross-process RPC) ---- */
+static enum LocalSyscallResult try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
+                                                 uint64_t a0, uint64_t a1, uint64_t a2,
+                                                 uint64_t a3, uint64_t a4, uint64_t a5,
+                                                 uint64_t *ret_out, uint64_t *kick_restart_out,
+                                                 struct KernelUnmapList *unmaps) {
     *kick_restart_out = 0;
     unmaps->cnt = 0;
     unmaps->has_mremap = 0;
@@ -3162,55 +3252,65 @@ static int try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
         if (nr == SYS_gettid) {
             if (tctx->guest_tid > 0) {
                 *ret_out = (uint64_t)(uint32_t)tctx->guest_tid;
-                return 1;
+                return LOCAL_SC_DONE;
             }
         } else {
             *ret_out = (uint64_t)g_shm->hdr.ids[nr - SYS_getpid];
-            return 1;
+            return LOCAL_SC_DONE;
         }
     }
 
     if (nr == SYS_futex) {
         if (!in_guest_va(a0, 4)) {
             *ret_out = (uint64_t)(-EFAULT);
-            return 1;
+            return LOCAL_SC_DONE;
         }
         uint32_t cmd = (uint32_t)a1 & (uint32_t)FUTEX_CMD_MASK;
         if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE || cmd == FUTEX_WAKE_OP ||
             cmd == FUTEX_WAIT_REQUEUE_PI || cmd == FUTEX_CMP_REQUEUE_PI) {
             if (!in_guest_va(a4, 4)) {
                 *ret_out = (uint64_t)(-EFAULT);
-                return 1;
+                return LOCAL_SC_DONE;
             }
         }
-        if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_LOCK_PI ||
-            cmd == FUTEX_LOCK_PI2 || cmd == FUTEX_WAIT_REQUEUE_PI) {
+        int can_block = (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET || cmd == FUTEX_LOCK_PI ||
+                         cmd == FUTEX_LOCK_PI2 || cmd == FUTEX_WAIT_REQUEUE_PI);
+        if (can_block) {
             if (a3 != 0 && !in_guest_va(a3, 16)) {
                 *ret_out = (uint64_t)(-EFAULT);
-                return 1;
+                return LOCAL_SC_DONE;
             }
         }
-        long r = sc6(SYS_futex, (long)a0, (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);
+        long r;
+        if (can_block) {
+            r = interruptible_syscall6(tctx, SYS_futex, (long)a0, (long)a1, (long)a2,
+                                       (long)a3, (long)a4, (long)a5);
+            if (r == LOCAL_SC_KICKED) {
+                return LOCAL_SC_PRE_KICK;
+            }
+        } else {
+            r = sc6(SYS_futex, (long)a0, (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);
+        }
         *ret_out = (uint64_t)r;
         if (r == -EINTR) {
             /* Unbounded FUTEX_WAIT / FUTEX_WAIT_BITSET is ERESTARTSYS-eligible per Linux ABI */
             if (a3 == 0 && (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET)) {
                 *kick_restart_out = 1;
             }
-            return 2;
+            return LOCAL_SC_EINTR;
         }
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_mmap && (a3 & MAP_ANONYMOUS) != 0) {
         if (a1 == 0) {
             *ret_out = (uint64_t)(-EINVAL);
-            return 1;
+            return LOCAL_SC_DONE;
         }
         uint64_t alen = page_up_guest_len(a1);
         if (alen == 0) {
             *ret_out = (uint64_t)(-ENOMEM);
-            return 1;
+            return LOCAL_SC_DONE;
         }
         lock_acquire(&g_mem_lock);
         long r = map_guest_region_locked(a0, a1, (uint32_t)(a2 & 7ULL), (uint32_t)a3, -1, 0);
@@ -3224,20 +3324,20 @@ static int try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
         }
         lock_release(&g_mem_lock);
         *ret_out = (uint64_t)r;
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_munmap) {
         uint64_t alen = page_up_guest_len(a1);
         if (!is_page_aligned(a0) || alen == 0 || !in_guest_va(a0, alen)) {
             *ret_out = (uint64_t)(-EINVAL);
-            return 1;
+            return LOCAL_SC_DONE;
         }
         lock_acquire(&g_mem_lock);
         if (overlaps_protected_va_locked(a0, alen)) {
             lock_release(&g_mem_lock);
             *ret_out = (uint64_t)(-EINVAL);
-            return 1;
+            return LOCAL_SC_DONE;
         }
         long r = sc2(SYS_munmap, (long)a0, (long)alen);
         if (r == 0) {
@@ -3245,109 +3345,97 @@ static int try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
         }
         lock_release(&g_mem_lock);
         *ret_out = (uint64_t)r;
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_mprotect) {
         *ret_out = (uint64_t)handle_mprotect(tctx, a0, a1, a2);
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_brk) {
         *ret_out = (uint64_t)handle_brk(a0);
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_mremap) {
         *ret_out = (uint64_t)handle_mremap(tctx, a0, a1, a2, a3, a4, unmaps);
-        return 1;
+        return LOCAL_SC_DONE;
+    }
+
+    if (nr == SYS_msync) {
+        *ret_out = (uint64_t)handle_msync(a0, a1, a2);
+        return LOCAL_SC_DONE;
+    }
+
+    if (nr == SYS_mincore) {
+        *ret_out = (uint64_t)handle_mincore(a0, a1, a2);
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_madvise) {
-        /* MADV_REMOVE only mutates writable MAP_SHARED file mappings, which already hold
-         * OvlWritableMapHold in core/kernel for their entire lifetime (bypassing OverlayStatCache
-         * and invalidating on unmap), so executing madvise locally preserves host hole-punching. */
-        if (!is_page_aligned(a0)) {
-            *ret_out = (uint64_t)(-EINVAL);
-            return 1;
-        }
-        if (a1 == 0) {
-            *ret_out = 0;
-            return 1;
-        }
-        uint64_t alen = page_up_guest_len(a1);
-        if (alen == 0 || !in_guest_va(a0, alen)) {
-            *ret_out = (uint64_t)(-ENOMEM);
-            return 1;
-        }
-        lock_acquire(&g_mem_lock);
-        if (overlaps_protected_va_locked(a0, alen)) {
-            lock_release(&g_mem_lock);
-            *ret_out = (uint64_t)(-EINVAL);
-            return 1;
-        }
-        lock_release(&g_mem_lock);
-        *ret_out = (uint64_t)sc3(SYS_madvise, (long)a0, (long)alen, (long)a2);
-        return 1;
+        *ret_out = (uint64_t)handle_madvise(a0, a1, a2);
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_clock_gettime || nr == SYS_clock_getres) {
         if (a1 != 0 && !in_guest_va(a1, 16)) {
             *ret_out = (uint64_t)(-EFAULT);
-            return 1;
+            return LOCAL_SC_DONE;
         }
         *ret_out = (uint64_t)sc2((long)nr, (long)a0, (long)a1);
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_gettimeofday) {
         if ((a0 != 0 && !in_guest_va(a0, 16)) || (a1 != 0 && !in_guest_va(a1, 8))) {
             *ret_out = (uint64_t)(-EFAULT);
-            return 1;
+            return LOCAL_SC_DONE;
         }
         *ret_out = (uint64_t)sc2(SYS_gettimeofday, (long)a0, (long)a1);
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_sched_yield) {
         *ret_out = (uint64_t)sc1(SYS_sched_yield, 0);
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_nanosleep) {
         if (!in_guest_va(a0, 16) || (a1 != 0 && !in_guest_va(a1, 16))) {
             *ret_out = (uint64_t)(-EFAULT);
-            return 1;
+            return LOCAL_SC_DONE;
         }
-        long r = sc2(SYS_nanosleep, (long)a0, (long)a1);
+        long r = interruptible_syscall6(tctx, SYS_nanosleep, (long)a0, (long)a1, 0, 0, 0, 0);
+        if (r == LOCAL_SC_KICKED) return LOCAL_SC_PRE_KICK;
         *ret_out = (uint64_t)r;
-        if (r == -EINTR) return 2;
-        return 1;
+        return (r == -EINTR) ? LOCAL_SC_EINTR : LOCAL_SC_DONE;
     }
 
     if (nr == SYS_clock_nanosleep) {
         if (!in_guest_va(a2, 16) || (a3 != 0 && !in_guest_va(a3, 16))) {
             *ret_out = (uint64_t)(-EFAULT);
-            return 1;
+            return LOCAL_SC_DONE;
         }
-        long r = sc4(SYS_clock_nanosleep, (long)a0, (long)a1, (long)a2, (long)a3);
+        long r = interruptible_syscall6(tctx, SYS_clock_nanosleep, (long)a0, (long)a1,
+                                        (long)a2, (long)a3, 0, 0);
+        if (r == LOCAL_SC_KICKED) return LOCAL_SC_PRE_KICK;
         *ret_out = (uint64_t)r;
-        if (r == -EINTR) return 2;
-        return 1;
+        return (r == -EINTR) ? LOCAL_SC_EINTR : LOCAL_SC_DONE;
     }
 
     if (nr == SYS_rseq) {
         *ret_out = (uint64_t)(-ENOSYS);
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
     if (nr == SYS_prctl && (a0 == PR_SME_GET_VL || a0 == PR_SVE_GET_VL)) {
         *ret_out = (uint64_t)sc6(SYS_prctl, (long)a0, (long)a1, (long)a2,
                                  (long)a3, (long)a4, 0);
-        return 1;
+        return LOCAL_SC_DONE;
     }
 
-    return 0;
+    return LOCAL_SC_NOT_HANDLED;
 }
 
 /* Side-effect-only RPC releasing completed OvlWritableMapHold ids in core/kernel without
@@ -3386,16 +3474,33 @@ static void drain_released_holds(struct ThreadCtx *tctx) {
     }
 }
 
+/* Drains a deferred SIGUSR2 that fired before a blocking host syscall executed. Rewinds PC onto
+ * the guest `svc #0` / Fast-SVC branch so caught signals resume at the syscall, fatal signals
+ * exit immediately, and spurious kicks restore PC so the caller retries the blocking syscall.
+ * Returns 1 if control was redirected (signal delivery), 0 to retry the syscall. */
+static int drain_pre_syscall_kick(struct ThreadCtx *tctx, struct GuestStartRegs *regs) {
+    __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL);
+    uint64_t saved_pc = regs->pc;
+    if (saved_pc >= 4ULL) {
+        regs->pc = saved_pc - 4ULL;
+    }
+    if (handle_rpc_loop_regs(tctx, regs, RPC_KICK, 0, 0, 0, 0, 0, 0, 0, 0, 0ULL)) {
+        return 1;
+    }
+    regs->pc = saved_pc;
+    return 0;
+}
+
 /* Shared post-dispatch path for Fast-SVC and SIGSYS: notifies kernel of any locally unmapped
  * tracked ranges, falls through to RPC_KICK / RPC_SYSCALL as needed, drains released holds,
  * and drains pending_kick. */
 static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs *regs,
                                    uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                                    uint64_t a3, uint64_t a4, uint64_t a5,
-                                   int local, uint64_t local_ret, uint64_t kick_restart,
-                                   const struct KernelUnmapList *unmaps) {
+                                   enum LocalSyscallResult local, uint64_t local_ret,
+                                   uint64_t kick_restart, const struct KernelUnmapList *unmaps) {
     int jumped = 0;
-    if (local == 1) {
+    if (local == LOCAL_SC_DONE) {
         regs->x[0] = local_ret;
         if (unmaps->has_mremap) {
             jumped = handle_rpc_loop_regs(tctx, regs, RPC_SYSCALL, SYS_mremap,
@@ -3416,7 +3521,8 @@ static int finish_syscall_dispatch(struct ThreadCtx *tctx, struct GuestStartRegs
                 regs->x[0] = local_ret;
             }
         }
-    } else if (local == 2) {
+    } else if (local == LOCAL_SC_EINTR) {
+        __atomic_exchange_n(&tctx->pending_kick, 0u, __ATOMIC_ACQ_REL);
         regs->x[0] = local_ret;
         jumped = handle_rpc_loop_regs(tctx, regs, RPC_KICK, nr, a0, a1, a2, a3, a4, a5,
                                       kick_restart, 0ULL);
@@ -3445,29 +3551,37 @@ long fast_svc_dispatch(struct ThreadCtx *tctx, struct FastSvcFrame *frame) {
     uint64_t a4 = regs->x[4];
     uint64_t a5 = regs->x[5];
 
-    uint64_t local_ret = 0;
-    uint64_t kick_restart = 0;
-    struct KernelUnmapList unmaps;
+    for (;;) {
+        uint64_t local_ret = 0;
+        uint64_t kick_restart = 0;
+        struct KernelUnmapList unmaps;
 
-    int local = try_local_syscall(tctx, nr, a0, a1, a2, a3, a4, a5,
-                                  &local_ret, &kick_restart, &unmaps);
-    int jumped = finish_syscall_dispatch(tctx, regs, nr, a0, a1, a2, a3, a4, a5,
-                                         local, local_ret, kick_restart, &unmaps);
+        enum LocalSyscallResult local = try_local_syscall(tctx, nr, a0, a1, a2, a3, a4, a5,
+                                                          &local_ret, &kick_restart, &unmaps);
+        if (local == LOCAL_SC_PRE_KICK) {
+            if (drain_pre_syscall_kick(tctx, regs)) {
+                return 1;
+            }
+            continue;
+        }
+        int jumped = finish_syscall_dispatch(tctx, regs, nr, a0, a1, a2, a3, a4, a5,
+                                             local, local_ret, kick_restart, &unmaps);
 
-    /* If a Fast-SVC SYS_munmap unmapped memory overlapping [regs->sp - 64, regs->sp]
-     * (e.g. musl __unmapself via generic syscall wrapper), return via jump_guest_regs
-     * instead of writing back into the now-unmapped guest stack frame in .Lfast_ret_normal. */
-    if (!jumped && nr == SYS_munmap && regs->x[0] == 0) {
-        uint64_t alen = page_up_guest_len(a1);
-        if (alen != 0 && in_guest_va(a0, alen)) {
-            uint64_t sp_lo = (regs->sp >= 64ULL) ? (regs->sp - 64ULL) : 0ULL;
-            uint64_t sp_hi = regs->sp;
-            if (ranges_overlap(a0, a0 + alen, sp_lo, sp_hi)) {
-                jumped = 1;
+        /* If a Fast-SVC SYS_munmap unmapped memory overlapping [regs->sp - 64, regs->sp]
+         * (e.g. musl __unmapself via generic syscall wrapper), return via jump_guest_regs
+         * instead of writing back into the now-unmapped guest stack frame in .Lfast_ret_normal. */
+        if (!jumped && nr == SYS_munmap && regs->x[0] == 0) {
+            uint64_t alen = page_up_guest_len(a1);
+            if (alen != 0 && in_guest_va(a0, alen)) {
+                uint64_t sp_lo = (regs->sp >= 64ULL) ? (regs->sp - 64ULL) : 0ULL;
+                uint64_t sp_hi = regs->sp;
+                if (ranges_overlap(a0, a0 + alen, sp_lo, sp_hi)) {
+                    jumped = 1;
+                }
             }
         }
+        return jumped;
     }
-    return jumped;
 }
 
 /* ---- SIGSYS handler (fallback for un-rewritten SVC #0, rt_sigreturn, clone) ---- */
@@ -3485,23 +3599,43 @@ static void sigsys_handler(int sig, void *si_ptr, void *uc_ptr) {
     uint64_t a4 = uc->mcontext.regs[4];
     uint64_t a5 = uc->mcontext.regs[5];
 
-    uint64_t local_ret = 0;
-    uint64_t kick_restart = 0;
-    struct KernelUnmapList unmaps;
-    int local = try_local_syscall(tctx, nr, a0, a1, a2, a3, a4, a5,
-                                  &local_ret, &kick_restart, &unmaps);
-    if (local == 1 && unmaps.cnt == 0 && !unmaps.has_mremap &&
-        __atomic_load_n(&tctx->pending_kick, __ATOMIC_ACQUIRE) == 0) {
-        drain_released_holds(tctx);
-        uc->mcontext.regs[0] = local_ret;
+    struct GuestStartRegs regs;
+    int have_regs = 0;
+
+    for (;;) {
+        uint64_t local_ret = 0;
+        uint64_t kick_restart = 0;
+        struct KernelUnmapList unmaps;
+        enum LocalSyscallResult local = try_local_syscall(tctx, nr, a0, a1, a2, a3, a4, a5,
+                                                          &local_ret, &kick_restart, &unmaps);
+        if (local == LOCAL_SC_PRE_KICK) {
+            if (!have_regs) {
+                ucontext_to_regs(uc, &regs);
+                have_regs = 1;
+            }
+            if (drain_pre_syscall_kick(tctx, &regs)) {
+                regs_to_ucontext(&regs, uc);
+                return;
+            }
+            continue;
+        }
+        if (!have_regs && local == LOCAL_SC_DONE && unmaps.cnt == 0 && !unmaps.has_mremap &&
+            __atomic_load_n(&tctx->pending_kick, __ATOMIC_ACQUIRE) == 0) {
+            drain_released_holds(tctx);
+            if (__atomic_load_n(&tctx->pending_kick, __ATOMIC_ACQUIRE) == 0) {
+                uc->mcontext.regs[0] = local_ret;
+                return;
+            }
+        }
+
+        if (!have_regs) {
+            ucontext_to_regs(uc, &regs);
+        }
+        finish_syscall_dispatch(tctx, &regs, nr, a0, a1, a2, a3, a4, a5,
+                                local, local_ret, kick_restart, &unmaps);
+        regs_to_ucontext(&regs, uc);
         return;
     }
-
-    struct GuestStartRegs regs;
-    ucontext_to_regs(uc, &regs);
-    finish_syscall_dispatch(tctx, &regs, nr, a0, a1, a2, a3, a4, a5,
-                            local, local_ret, kick_restart, &unmaps);
-    regs_to_ucontext(&regs, uc);
 }
 
 /* ---- SIGUSR2 kick handler (asynchronous signals / kill from core/kernel) ---- */
@@ -3512,9 +3646,16 @@ static void sigusr2_handler(int sig, void *si_ptr, void *uc_ptr) {
     struct ThreadCtx *tctx = current_tctx();
     /* If helper code or an active Fast-SVC island trampoline was running, record pending_kick
      * and return so any blocking host futex/sleep wakes up with EINTR and guest signals are
-     * never delivered with trampoline scratch sp/x16/x17/x30. */
-    if (uc->mcontext.pc >= NATIVE_GUEST_VA_LIMIT || pc_in_fast_island(uc->mcontext.pc)) {
+     * never delivered with trampoline scratch sp/x16/x17/x30. If the thread is inside the
+     * pre-svc window of interruptible_syscall6, redirect PC to interruptible_sc_kicked so it
+     * never sleeps past this kick. */
+    uint64_t pc = uc->mcontext.pc;
+    if (pc >= NATIVE_GUEST_VA_LIMIT || pc_in_fast_island(pc)) {
         __atomic_store_n(&tctx->pending_kick, 1u, __ATOMIC_RELEASE);
+        if (pc >= (uint64_t)(uintptr_t)interruptible_sc_start &&
+            pc <= (uint64_t)(uintptr_t)interruptible_sc_svc) {
+            uc->mcontext.pc = (uint64_t)(uintptr_t)interruptible_sc_kicked;
+        }
         return;
     }
     struct GuestStartRegs regs;

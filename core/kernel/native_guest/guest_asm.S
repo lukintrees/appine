@@ -290,6 +290,43 @@ safe_copy_cstr_from_guest:
     ret
 .size safe_copy_cstr_from_guest, . - safe_copy_cstr_from_guest
 
+/* interruptible_syscall6(struct ThreadCtx *tctx, long nr,
+ *                        long a0, long a1, long a2, long a3, long a4, long a5):
+ * Atomically checks tctx->pending_kick (offset 16) and executes a blocking host syscall.
+ * If pending_kick != 0 on entry, or if sigusr2_handler fires while PC is in
+ * [interruptible_sc_start, interruptible_sc_svc], returns -512 (LOCAL_SC_KICKED)
+ * without executing `svc #0`. Once `svc #0` enters the host kernel, SIGUSR2 (installed
+ * without SA_RESTART) interrupts the syscall with -EINTR instead. */
+.global interruptible_syscall6
+.hidden interruptible_syscall6
+.global interruptible_sc_start
+.hidden interruptible_sc_start
+.global interruptible_sc_svc
+.hidden interruptible_sc_svc
+.global interruptible_sc_kicked
+.hidden interruptible_sc_kicked
+.type interruptible_syscall6, %function
+interruptible_syscall6:
+    mov  x9, x0
+    mov  x8, x1
+    mov  x0, x2
+    mov  x1, x3
+    mov  x2, x4
+    mov  x3, x5
+    mov  x4, x6
+    mov  x5, x7
+interruptible_sc_start:
+    add  x10, x9, #16                /* &tctx->pending_kick (offset 16) */
+    ldar w10, [x10]
+    cbnz w10, interruptible_sc_kicked
+interruptible_sc_svc:
+    svc  #0
+    ret
+interruptible_sc_kicked:
+    mov  x0, #-512                   /* LOCAL_SC_KICKED */
+    ret
+.size interruptible_syscall6, . - interruptible_syscall6
+
 /* ============================================================================
  * Phase 2 Fast-SVC Userspace Trampoline (Zero-SIGSYS syscall path)
  *

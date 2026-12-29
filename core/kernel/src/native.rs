@@ -3258,7 +3258,7 @@ fn refresh_slot_host_tid(
         let prev = s.native_ids().1;
         if prev != htid {
             s.set_native_ids(proc.host_pid(), htid);
-            if prev == 0 && event.is_some_and(Event::is_signaled) {
+            if prev == 0 && (s.native_kick_pending() || event.is_some_and(Event::is_signaled)) {
                 kick_thread(proc.host_pid(), htid);
             }
         }
@@ -3420,12 +3420,17 @@ fn wait_slot_req(
                 WaitResult::HelperDead
             };
         }
-        // Use a short 2 ms timeout until a newly cloned thread publishes `slot.host_tid`, then
-        // 200 ms so an unexpected helper death never hangs forever.
-        let need_tid = sync.is_some_and(|s| s.native_ids().1 == 0);
+        // Use a short 2 ms timeout until a newly cloned thread publishes `slot.host_tid` or while
+        // an async kick is pending (covering the brief post-check epilogue window before returning
+        // to guest PC < 256 GiB), then 200 ms so an unexpected helper death never hangs forever.
+        let need_fast_poll = sync.is_some_and(|s| s.native_ids().1 == 0 || s.native_kick_pending());
         let ts = libc::timespec {
             tv_sec: 0,
-            tv_nsec: if need_tid { 2_000_000 } else { 200_000_000 },
+            tv_nsec: if need_fast_poll {
+                2_000_000
+            } else {
+                200_000_000
+            },
         };
         unsafe {
             libc::syscall(
@@ -3439,6 +3444,15 @@ fn wait_slot_req(
             );
         }
         slot.host_wait().store(0, Ordering::Relaxed);
+        if let Some(s) = sync
+            && s.native_kick_pending()
+            && slot.state().load(Ordering::Acquire) != SLOT_REQ_READY
+        {
+            let (pid, tid) = s.native_ids();
+            if pid > 0 && tid > 0 {
+                kick_thread(pid, tid);
+            }
+        }
         #[cfg(target_arch = "aarch64")]
         {
             spin_ticks = host_spin_ticks_us(5);
@@ -5079,7 +5093,7 @@ pub(crate) fn run_loop(
             None
         };
 
-        if op == RPC_SYSCALL && is_fast_inline_syscall(nr) {
+        if op == RPC_SYSCALL && is_fast_inline_syscall(nr) && !task.sync.native_kick_pending() {
             let inline_path = inline_path_buf
                 .as_ref()
                 .map(|(buf, len)| &buf[..*len as usize]);
@@ -5137,6 +5151,9 @@ pub(crate) fn run_loop(
             proc.drain_deferred_maps(&mut state.mm.borrow_mut());
             let mut cx = Cx::new(shared, k, task, &mut state);
             let _inline_guard = InlineIoGuard(cx.task);
+            if op != RPC_UNMAP_NOTIFY {
+                cx.task.sync.clear_native_kick();
+            }
             let mut flow = if cx.task.killed.get() {
                 Flow::Exit
             } else {
@@ -7947,5 +7964,53 @@ mod tests {
         } else {
             assert_eq!(unsealed_fl & libc::O_ACCMODE, libc::O_RDONLY);
         }
+    }
+
+    #[test]
+    fn task_sync_native_kick_bit_preserves_across_tid_publish_and_clears() {
+        let mm = crate::mm::Mm::new();
+        let cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+        let sync = TaskSync {
+            in_guest: AtomicBool::new(false),
+            kicker: cpu.kicker(),
+            entry: crate::task::KernelEntry::default(),
+            native_host_ids: AtomicU64::new(0),
+        };
+        // In DBT mode (pid == 0), kick_native() is a read-only no-op and must not latch the bit.
+        sync.kick_native();
+        assert!(!sync.native_kick_pending());
+        assert_eq!(sync.native_ids(), (0, 0));
+
+        // Newly cloned thread registers (host_pid, 0) before helper publishes host_tid.
+        sync.set_native_ids(4242, 0);
+        assert_eq!(sync.native_ids(), (4242, 0));
+        assert!(!sync.native_kick_pending());
+
+        // Async kick arriving while tid == 0 latches NATIVE_KICK_BIT without sending tgkill(0).
+        sync.kick_native();
+        assert!(sync.native_kick_pending());
+        assert_eq!(sync.native_ids(), (4242, 0));
+
+        // Publishing host_tid for the same host_pid preserves the latched kick bit.
+        sync.set_native_ids(4242, 4243);
+        assert!(sync.native_kick_pending());
+        assert_eq!(sync.native_ids(), (4242, 4243));
+
+        // Explicit clear drops only the kick bit, leaving (pid, tid) intact.
+        sync.clear_native_kick();
+        assert!(!sync.native_kick_pending());
+        assert_eq!(sync.native_ids(), (4242, 4243));
+
+        // Switching to a new helper process (e.g. exec/fork) clears any stale kick bit.
+        sync.set_native_ids(4242, 0);
+        sync.kick_native();
+        assert!(sync.native_kick_pending());
+        sync.set_native_ids(5555, 5556);
+        assert!(!sync.native_kick_pending());
+        assert_eq!(sync.native_ids(), (5555, 5556));
+
+        sync.clear_native_ids();
+        assert!(!sync.native_kick_pending());
+        assert_eq!(sync.native_ids(), (0, 0));
     }
 }

@@ -1180,6 +1180,260 @@ __attribute__((noreturn)) void _start(void) {
 }
 
 #[test]
+fn tier3_blocking_kick_races_and_local_mincore_msync() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_blocking_kick_races_and_local_mincore_msync: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_kick_race.so");
+    let (_, guest_src_base) = output("tier3_kick_race_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_kick_race_bin");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static long spawn_thread(void *stack_top, void (*fn)(void *), void *arg) {
+    /* CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD */
+    unsigned long flags = 0x00010f00UL;
+    unsigned long sp = ((unsigned long)stack_top & ~15UL) - 16UL;
+    ((unsigned long *)sp)[0] = (unsigned long)fn;
+    ((unsigned long *)sp)[1] = (unsigned long)arg;
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)sp;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "ldp x9, x0, [sp], #16\n"
+        "blr x9\n"
+        "mov x8, #93\n"
+        "mov x0, #0\n"
+        "svc #0\n"
+        "1:\n"
+        : "+r"(x0), "+r"(x1)
+        : "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+        : "x9", "x30", "memory", "cc");
+    return x0;
+}
+
+struct k_sigaction {
+    void (*handler)(int);
+    unsigned long flags;
+    void (*restorer)(void);
+    unsigned long mask;
+};
+
+struct k_timespec {
+    long tv_sec;
+    long tv_nsec;
+};
+
+static volatile uint32_t g_sig_count = 0;
+static volatile uint32_t g_worker_stop = 0;
+static volatile uint32_t g_futex_word = 0;
+static volatile int32_t g_worker_tid = 0;
+
+static void sigusr1_handler(int sig) {
+    (void)sig;
+    __atomic_fetch_add(&g_sig_count, 1u, __ATOMIC_RELAXED);
+}
+
+static void sig_worker(void *arg) {
+    (void)arg;
+    __atomic_store_n(&g_worker_tid, (int32_t)sc6(178, 0, 0, 0, 0, 0, 0), __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_worker_stop, __ATOMIC_ACQUIRE) == 0) {
+        /* Unbounded FUTEX_WAIT_PRIVATE: interrupted by SIGUSR1 with SA_RESTART, or woken on stop */
+        sc6(98, (long)&g_futex_word, 128 /* FUTEX_WAIT_PRIVATE */, 0, 0, 0, 0);
+    }
+    sc6(93 /* SYS_exit */, 0, 0, 0, 0, 0, 0);
+}
+
+static void park_futex_worker(void *arg) {
+    volatile uint32_t *ready = (volatile uint32_t *)arg;
+    static uint32_t never_woken = 0;
+    __atomic_fetch_add(ready, 1u, __ATOMIC_RELEASE);
+    for (;;) {
+        sc6(98, (long)&never_woken, 128 /* FUTEX_WAIT_PRIVATE */, 0, 0, 0, 0);
+    }
+}
+
+static void park_sleep_worker(void *arg) {
+    volatile uint32_t *ready = (volatile uint32_t *)arg;
+    struct k_timespec ts = { 60, 0 };
+    __atomic_fetch_add(ready, 1u, __ATOMIC_RELEASE);
+    for (;;) {
+        sc6(101 /* SYS_nanosleep */, (long)&ts, 0, 0, 0, 0, 0);
+    }
+}
+
+static uint8_t g_stack0[65536] __attribute__((aligned(16)));
+static uint8_t g_stack1[65536] __attribute__((aligned(16)));
+
+static void fail(int code) {
+    sc6(94, code, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+void _start(void) {
+    /* 1. Hammer SIGUSR1 (SA_RESTART) against a thread looping in unbounded FUTEX_WAIT_PRIVATE. */
+    struct k_sigaction sa;
+    sa.handler = sigusr1_handler;
+    sa.flags = 0x10000000UL; /* SA_RESTART */
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (sc6(134 /* SYS_rt_sigaction */, 10 /* SIGUSR1 */, (long)&sa, 0, 8, 0, 0) != 0) {
+        fail(10);
+    }
+
+    long pid = sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0);
+    if (spawn_thread(g_stack0 + sizeof(g_stack0), sig_worker, 0) <= 0) {
+        fail(11);
+    }
+    int32_t wtid = 0;
+    while ((wtid = __atomic_load_n(&g_worker_tid, __ATOMIC_ACQUIRE)) == 0) {
+        sc6(124 /* SYS_sched_yield */, 0, 0, 0, 0, 0, 0);
+    }
+    for (int i = 0; i < 60; i++) {
+        uint32_t before = __atomic_load_n(&g_sig_count, __ATOMIC_ACQUIRE);
+        if (sc6(131 /* SYS_tgkill */, pid, wtid, 10 /* SIGUSR1 */, 0, 0, 0) != 0) {
+            fail(12);
+        }
+        while (__atomic_load_n(&g_sig_count, __ATOMIC_ACQUIRE) == before) {
+            sc6(124 /* SYS_sched_yield */, 0, 0, 0, 0, 0, 0);
+        }
+    }
+    __atomic_store_n(&g_worker_stop, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_futex_word, 1u, __ATOMIC_RELEASE);
+    sc6(98, (long)&g_futex_word, 129 /* FUTEX_WAKE_PRIVATE */, 1, 0, 0, 0);
+
+    /* 2. Repeatedly fork children that spawn threads racing into unbounded FUTEX_WAIT_PRIVATE and
+     *    nanosleep, then immediately exit_group(0) — matching Go/runc teardown. */
+    for (int iter = 0; iter < 30; iter++) {
+        long child = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (child < 0) fail(20);
+        if (child == 0) {
+            static volatile uint32_t ready = 0;
+            ready = 0;
+            if (spawn_thread(g_stack0 + sizeof(g_stack0), park_futex_worker, (void *)&ready) <= 0) {
+                fail(21);
+            }
+            if (spawn_thread(g_stack1 + sizeof(g_stack1), park_sleep_worker, (void *)&ready) <= 0) {
+                fail(22);
+            }
+            /* Alternate waiting for both workers vs exiting immediately mid-startup/mid-entry. */
+            if ((iter & 1) == 0) {
+                while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < 2u) {
+                    sc6(124 /* SYS_sched_yield */, 0, 0, 0, 0, 0, 0);
+                }
+            }
+            sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+        }
+        int status = -1;
+        long w = sc6(260 /* SYS_wait4 */, child, (long)&status, 0, 0, 0, 0);
+        if (w != child || status != 0) {
+            fail(23);
+        }
+    }
+
+    /* 3. Verify helper-local mincore(232) and msync(227) on anon guest memory and boundary checks. */
+    long page = sc6(222 /* SYS_mmap */, 0, 16384, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (page < 0 || (unsigned long)page >= (1UL << 38)) fail(30);
+    *(volatile uint32_t *)page = 0x12345678u;
+    uint8_t vec[4] = { 0xaa, 0xaa, 0xaa, 0xaa };
+    if (sc6(232 /* SYS_mincore */, page, 4096, (long)vec, 0, 0, 0) != 0) fail(31);
+    if ((vec[0] & 1u) != 1u) fail(32);
+    /* Zero-length mincore succeeds; unaligned addr returns -EINVAL. */
+    if (sc6(232, page, 0, 0, 0, 0, 0) != 0) fail(33);
+    if (sc6(232, page + 1, 4096, (long)vec, 0, 0, 0) != -22 /* -EINVAL */) fail(34);
+    /* Probing >= 256 GiB or helper SIGRET_STUB_VA (0x3ff8000000) must fail with -ENOMEM. */
+    if (sc6(232, (long)(1UL << 38), 4096, (long)vec, 0, 0, 0) != -12 /* -ENOMEM */) fail(35);
+    if (sc6(232, (long)0x3ff8000000UL, 4096, (long)vec, 0, 0, 0) != -12 /* -ENOMEM */) fail(36);
+    /* Output vec >= 256 GiB must fail with -EFAULT. */
+    if (sc6(232, page, 4096, (long)(1UL << 38), 0, 0, 0) != -14 /* -EFAULT */) fail(37);
+    /* msync(MS_SYNC) on mapped page succeeds; MS_ASYNC|MS_SYNC returns -EINVAL; >= 256 GiB or
+     * helper SIGRET_STUB_VA returns -ENOMEM. */
+    if (sc6(227 /* SYS_msync */, page, 4096, 4 /* MS_SYNC */, 0, 0, 0) != 0) fail(38);
+    if (sc6(227, page, 4096, 5 /* MS_ASYNC|MS_SYNC */, 0, 0, 0) != -22 /* -EINVAL */) fail(39);
+    if (sc6(227, (long)(1UL << 38), 4096, 4, 0, 0, 0) != -12 /* -ENOMEM */) fail(40);
+    if (sc6(227, (long)0x3ff8000000UL, 4096, 4, 0, 0, 0) != -12 /* -ENOMEM */) fail(41);
+    if (sc6(215 /* SYS_munmap */, page, 16384, 0, 0, 0, 0) != 0) fail(42);
+    /* Unmapped guest page returns -ENOMEM. */
+    if (sc6(232, page, 4096, (long)vec, 0, 0, 0) != -12 /* -ENOMEM */) fail(43);
+
+    static const char ok[] = "kick_and_exit_group_ok\n";
+    sc6(64 /* SYS_write */, 1, (long)ok, sizeof(ok) - 1, 0, 0, 0);
+    sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+}
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &["-mno-outline-atomics"],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier3 kick race guest",
+    );
+
+    for fast_svc in ["1", "0"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(["--tier", "3", "--native-guest"])
+            .arg(&helper_path)
+            .args([
+                "--env",
+                "APPINE_NATIVE_EXEC=1",
+                "--env",
+                &format!("APPINE_NATIVE_FAST_SVC={fast_svc}"),
+            ])
+            .arg(&guest_bin_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run tier3 kick race guest: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tier3 kick race (fast_svc={fast_svc}) failed: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "kick_and_exit_group_ok\n");
+        assert!(
+            !stderr(&out).contains("appine: internal error"),
+            "unexpected internal error in stderr: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");
