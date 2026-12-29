@@ -821,6 +821,176 @@ __attribute__((noreturn)) void _start(void) {
 }
 
 #[test]
+fn tier3_clone_without_vm_applies_child_stack_tls_and_ro_memfd() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_clone_without_vm_applies_child_stack_tls_and_ro_memfd: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_clone_stack_ro_memfd.so");
+    let (_, guest_src_base) = output("tier3_clone_stack_ro_memfd_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_clone_stack_ro_memfd_bin");
+    let (_, store_dir) = output("tier3_clone_stack_ro_memfd_store");
+    let (_, empty_dir) = output("tier3_clone_stack_ro_memfd_empty");
+    let (_, tar_base) = output("tier3_clone_stack_ro_memfd_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static unsigned char g_child_stack[65536] __attribute__((aligned(16)));
+static unsigned char g_child_tls[64] __attribute__((aligned(16)));
+
+static void child_entry(uint64_t magic) {
+    uint64_t cur_sp = 0;
+    uint64_t cur_tls = 0;
+    __asm__ volatile("mov %0, sp" : "=r"(cur_sp));
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur_tls));
+    uint64_t stack_lo = (uint64_t)(uintptr_t)g_child_stack;
+    uint64_t stack_hi = stack_lo + sizeof(g_child_stack);
+    if (magic != 0x123456789abcdef0ULL) sc6(94, 20, 0, 0, 0, 0, 0);
+    if (cur_sp < stack_lo || cur_sp > stack_hi) sc6(94, 21, 0, 0, 0, 0, 0);
+    if (cur_tls != (uint64_t)(uintptr_t)g_child_tls) sc6(94, 22, 0, 0, 0, 0, 0);
+    sc6(94, 42, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static long clone_with_stack_and_tls(void *stack_top, uint64_t tls) {
+    uint64_t *sp = (uint64_t *)stack_top;
+    sp -= 2;
+    sp[0] = (uint64_t)(uintptr_t)child_entry;
+    sp[1] = 0x123456789abcdef0ULL;
+
+    /* clone(SIGCHLD | CLONE_SETTLS, sp, 0, tls, 0) without CLONE_VM (like musl clone()) */
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    register long x0 __asm__("x0") = 17 | 0x00080000L; /* SIGCHLD | CLONE_SETTLS */
+    register long x1 __asm__("x1") = (long)sp;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = (long)tls;
+    register long x4 __asm__("x4") = 0;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "ldp x1, x0, [sp]\n"
+        "br x1\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+        : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) void _start(void) {
+    /* 1. Verify write-sealed memfd maps PROT_READ|MAP_SHARED and rejects mprotect(PROT_WRITE). */
+    const char name[] = "ro-test";
+    long mfd = sc6(279, (long)name, 2 /* MFD_ALLOW_SEALING */, 0, 0, 0, 0); /* SYS_memfd_create */
+    if (mfd < 0) sc6(94, 30, 0, 0, 0, 0, 0);
+    const char payload[] = "APPINE_SEALED";
+    if (sc6(64, mfd, (long)payload, 13, 0, 0, 0) != 13) sc6(94, 31, 0, 0, 0, 0, 0);
+    if (sc6(25, mfd, 1033 /* F_ADD_SEALS */, 0x0008 /* F_SEAL_WRITE */, 0, 0, 0) != 0) {
+        sc6(94, 32, 0, 0, 0, 0, 0);
+    }
+    long mapped = sc6(222, 0, 4096, 1 /* PROT_READ */, 1 /* MAP_SHARED */, mfd, 0); /* SYS_mmap */
+    if (mapped < 0) sc6(94, 33, 0, 0, 0, 0, 0);
+    const char *p = (const char *)(uintptr_t)mapped;
+    for (int i = 0; i < 13; i++) {
+        if (p[i] != payload[i]) sc6(94, 34, 0, 0, 0, 0, 0);
+    }
+    /* mprotect(PROT_READ | PROT_WRITE) must fail with -EACCES (-13). */
+    long mp = sc6(226, mapped, 4096, 3 /* PROT_READ|PROT_WRITE */, 0, 0, 0); /* SYS_mprotect */
+    if (mp != -13) sc6(94, 35, 0, 0, 0, 0, 0);
+
+    /* 2. Verify clone(SIGCHLD | CLONE_SETTLS, child_stack) without CLONE_VM. */
+    long child = clone_with_stack_and_tls(
+        g_child_stack + sizeof(g_child_stack),
+        (uint64_t)(uintptr_t)g_child_tls);
+    if (child <= 0) sc6(94, 10, 0, 0, 0, 0, 0);
+    int wstatus = 0;
+    if (sc6(260, child, (long)&wstatus, 0, 0, 0, 0) != child) sc6(94, 11, 0, 0, 0, 0, 0);
+    if ((wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 42) sc6(94, 12, 0, 0, 0, 0, 0);
+
+    const char ok[] = "clone_stack_tls_and_ro_memfd_ok\n";
+    sc6(64, 1, (long)ok, (long)(sizeof(ok) - 1), 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 clone stack tls ro memfd guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    let guest_bytes = std::fs::read(&guest_bin_path).unwrap();
+    appine_kernel::write_file(
+        &store_dir,
+        "/tier3_clone_stack_bin",
+        &guest_bytes,
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&store_dir)
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=1", "/tier3_clone_stack_bin"])
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run tier 3 clone stack guest: {e}"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "tier3 clone(stack, tls) / ro memfd failed: stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out), "clone_stack_tls_and_ro_memfd_ok\n");
+    assert!(
+        !stderr(&out).contains("appine: internal error"),
+        "unexpected internal error in stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");

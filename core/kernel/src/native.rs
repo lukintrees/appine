@@ -76,6 +76,10 @@ const MAP_FD_FLAG_PINNED: u32 = 1 << 8;
 const MAP_FD_FLAG_ACK_VA: u32 = 1 << 9;
 const MAP_FD_FLAG_NO_REWRITE: u32 = 1 << 10;
 const MAP_FD_FLAG_EXEC_MEMFD: u32 = 1 << 11;
+const MAP_FD_FLAG_NO_WRITE: u32 = 1 << 12;
+
+const FORK_RESUME_SET_SP: u32 = 1 << 0;
+const FORK_RESUME_SET_TLS: u32 = 1 << 1;
 
 pub(crate) const NATIVE_INLINE_PATH_MAX: usize = 256;
 pub(crate) const NATIVE_FAST_OUT_MAX: usize = 512;
@@ -1722,29 +1726,55 @@ fn send_ctrl_fds(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> Result<(), Errno
 }
 
 /// Duplicates `host_fd` into a `CLOEXEC` `OwnedFd` suitable for passing to the helper via
-/// `ACT_MAP_FD`. When `readonly_only` is true (read-only or write-sealed `MAP_SHARED`), ensures
-/// the returned FD is opened `O_RDONLY` (reopening `/proc/self/fd/<fd>` if needed) so helper-local
-/// `mprotect(PROT_WRITE)` cannot escalate `VM_MAYWRITE`.
-fn dup_for_map(host_fd: RawFd, readonly_only: bool) -> Result<OwnedFd, Errno> {
+/// `ACT_MAP_FD`, returning `(fd, enforce_no_write)`. When `readonly_only` is true (read-only or
+/// write-sealed `MAP_SHARED`), ensures helper-local `mprotect(PROT_WRITE)` cannot escalate
+/// `VM_MAYWRITE`:
+/// - already-`O_RDONLY` FDs are duplicated directly;
+/// - write-sealed `memfd`s (`F_SEAL_WRITE | F_SEAL_FUTURE_WRITE`) are already kernel-enforced
+///   non-writable on `MAP_SHARED` and also flagged `MAP_FD_FLAG_NO_WRITE` (avoiding
+///   `/proc/self/fd/<fd>` opens, which Android SELinux forbids on `memfd_file`);
+/// - unsealed `memfd`s avoid `/proc/self/fd` on Android (and fall back if `open` fails with
+///   `EACCES`/`EPERM` elsewhere), enforcing read-only `mprotect` in the helper via
+///   `MAP_FD_FLAG_NO_WRITE`;
+/// - non-memfd writable FDs are reopened `O_RDONLY` through `/proc/self/fd/<fd>`.
+fn dup_for_map(host_fd: RawFd, readonly_only: bool) -> Result<(OwnedFd, bool), Errno> {
+    const F_SEAL_FUTURE_WRITE: libc::c_int = 0x0010;
+
+    let mut enforce_no_write = false;
     if readonly_only {
         let fl = unsafe { libc::fcntl(host_fd, libc::F_GETFL) };
         if fl < 0 {
             return Err(Errno::EBADF);
         }
         if (fl & libc::O_ACCMODE) != libc::O_RDONLY {
-            let path = format!("/proc/self/fd/{host_fd}\0");
-            let ro = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-            if ro >= 0 {
-                return Ok(unsafe { OwnedFd::from_raw_fd(ro) });
+            let seals = unsafe { libc::fcntl(host_fd, libc::F_GET_SEALS) };
+            let is_memfd = seals >= 0;
+            let write_sealed =
+                is_memfd && (seals & (libc::F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0;
+            if write_sealed || (is_memfd && cfg!(target_os = "android")) {
+                // Write-sealed memfds already clear VM_MAYWRITE in the kernel, and Android SELinux
+                // `untrusted_app` denies `{ open }` on `memfd_file`; enforce read-only in helper.
+                enforce_no_write = true;
+            } else {
+                let path = format!("/proc/self/fd/{host_fd}\0");
+                let ro =
+                    unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                if ro >= 0 {
+                    return Ok((unsafe { OwnedFd::from_raw_fd(ro) }, false));
+                }
+                if is_memfd {
+                    enforce_no_write = true;
+                } else {
+                    return Err(Errno::EACCES);
+                }
             }
-            return Err(Errno::EACCES);
         }
     }
     let duped = unsafe { libc::fcntl(host_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
         return Err(last_errno(libc::EMFILE));
     }
-    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+    Ok((unsafe { OwnedFd::from_raw_fd(duped) }, enforce_no_write))
 }
 
 fn recv_ctrl_exact_with_optional_fd(sock: RawFd, dst: &mut [u8]) -> Result<Option<OwnedFd>, Errno> {
@@ -2672,6 +2702,7 @@ struct PendingMapFd {
     pinned: Option<Arc<dyn crate::gpu::Mapping>>,
     ovl_hold_id: u64,
     scan_fast_svc: bool,
+    no_write: bool,
     ack_mode: MapAckMode,
 }
 
@@ -2698,6 +2729,11 @@ enum PendingAction {
     },
 }
 
+struct ForkResume {
+    stack: u64,
+    tls: Option<u64>,
+}
+
 /// Per-thread native execution handle stored in `Task::native`.
 pub(crate) struct NativeThread {
     proc: Arc<NativeProc>,
@@ -2710,9 +2746,9 @@ pub(crate) struct NativeThread {
     /// True if the slot never ran a helper thread (or was aborted), so `free_slot` resets it to
     /// `SLOT_FREE` immediately instead of waiting for the helper's `ACT_EXIT_THREAD`.
     reset_slot_on_drop: bool,
-    /// True if this thread was created by `fork()` and must first receive child's `RPC_FORK_DONE`
-    /// and reply `ACT_RESUME(0)`.
-    pending_fork_resume: bool,
+    /// Present if this thread was created by `fork()`/`clone()` without `CLONE_VM` and must first
+    /// receive the child's `RPC_FORK_DONE` and reply `ACT_RESUME(0)` (with optional SP/TLS).
+    pending_fork_resume: Option<ForkResume>,
     /// True if this thread currently has a helper thread blocked waiting for an RPC reply.
     in_rpc: bool,
     pending_action: Option<PendingAction>,
@@ -2731,7 +2767,7 @@ impl NativeThread {
         slot_idx: usize,
         shared_tg: bool,
         reset_slot_on_drop: bool,
-        pending_fork_resume: bool,
+        pending_fork_resume: Option<ForkResume>,
     ) -> Self {
         proc.active_threads.fetch_add(1, Ordering::AcqRel);
         if shared_tg {
@@ -2750,15 +2786,15 @@ impl NativeThread {
     }
 
     pub(crate) fn new_main(proc: Arc<NativeProc>) -> Self {
-        Self::new(proc, 0, false, false, false)
+        Self::new(proc, 0, false, false, None)
     }
 
-    pub(crate) fn new_fork_child(proc: Arc<NativeProc>) -> Self {
-        Self::new(proc, 0, false, false, true)
+    pub(crate) fn new_fork_child(proc: Arc<NativeProc>, stack: u64, tls: Option<u64>) -> Self {
+        Self::new(proc, 0, false, false, Some(ForkResume { stack, tls }))
     }
 
     pub(crate) fn new_clone_child(proc: Arc<NativeProc>, slot_idx: usize, shared_tg: bool) -> Self {
-        Self::new(proc, slot_idx, shared_tg, true, false)
+        Self::new(proc, slot_idx, shared_tg, true, None)
     }
 
     pub(crate) fn proc(&self) -> &Arc<NativeProc> {
@@ -2808,19 +2844,19 @@ impl NativeThread {
             && aligned > 0
             && aligned <= EXEC_CACHE_MAX_SEG_BYTES;
 
-        let source = if want_exec_memfd {
+        let (source, no_write) = if want_exec_memfd {
             if let Some(cached) = exec_memfd_try_get(host_fd, offset, len) {
-                MapFdSource::CachedExec(cached)
+                (MapFdSource::CachedExec(cached), false)
             } else {
                 // Capture EXEC_CACHE_EPOCH under the BKL and dup host_fd so off-BKL memfd
                 // population aborts if any clean store inode becomes dirty during pread.
                 let epoch = exec_cache_epoch();
-                let fd = dup_for_map(host_fd, false)?;
-                MapFdSource::DeferredExec { fd, epoch }
+                let (fd, _) = dup_for_map(host_fd, false)?;
+                (MapFdSource::DeferredExec { fd, epoch }, false)
             }
         } else {
-            let fd = dup_for_map(host_fd, readonly_only)?;
-            MapFdSource::Direct(fd)
+            let (fd, no_write) = dup_for_map(host_fd, readonly_only)?;
+            (MapFdSource::Direct(fd), no_write)
         };
 
         self.pending_action = Some(PendingAction::MapFd(PendingMapFd {
@@ -2834,6 +2870,7 @@ impl NativeThread {
             pinned,
             ovl_hold_id,
             scan_fast_svc,
+            no_write,
             ack_mode,
         }));
         Ok(())
@@ -4341,6 +4378,7 @@ fn complete_fork_child_handshake(
     task: &Rc<Task>,
     proc: &NativeProc,
     slot_idx: usize,
+    fork_resume: ForkResume,
     fast: &mut crate::syscall::fast::Fast,
 ) -> Result<(), NativeExit> {
     wait_slot_or_exit(shared, task, proc, slot_idx)?;
@@ -4365,8 +4403,19 @@ fn complete_fork_child_handshake(
         ]);
         fast.refresh(shared, task, &st);
     }
+    let mut aux_u32 = 0u32;
+    let mut aux0 = 0u64;
+    let mut aux1 = 0u64;
+    if fork_resume.stack != 0 {
+        aux_u32 |= FORK_RESUME_SET_SP;
+        aux0 = fork_resume.stack;
+    }
+    if let Some(tls) = fork_resume.tls {
+        aux_u32 |= FORK_RESUME_SET_TLS;
+        aux1 = tls;
+    }
     let slot = proc.shm.slot(slot_idx);
-    slot.write_simple_reply(ACT_RESUME, 0, 0);
+    slot.write_reply(ACT_RESUME, 0, aux_u32, aux0, aux1, 0, 0);
     wake_guest_slot(slot);
     Ok(())
 }
@@ -4431,6 +4480,7 @@ fn handle_pending_map_fd(
         pinned,
         ovl_hold_id,
         scan_fast_svc,
+        no_write,
         ack_mode,
     } = req;
     let fd_lease = MapFdLease::resolve(source, offset, len);
@@ -4447,6 +4497,9 @@ fn handle_pending_map_fd(
         if exec_memfd {
             aux_flags |= MAP_FD_FLAG_EXEC_MEMFD;
         }
+    }
+    if no_write {
+        aux_flags |= MAP_FD_FLAG_NO_WRITE;
     }
     if ack_mode == MapAckMode::SyncRpc {
         aux_flags |= MAP_FD_FLAG_ACK_VA;
@@ -4871,9 +4924,10 @@ pub(crate) fn run_loop(
         };
 
         // If this is a newly forked child, wait for its RPC_FORK_DONE, populate its immutable ID
-        // cache, and reply ACT_RESUME(0).
-        if pending_fork
-            && let Err(exit) = complete_fork_child_handshake(shared, task, &proc, slot_idx, fast)
+        // cache, and reply ACT_RESUME(0) (applying any child stack / CLONE_SETTLS).
+        if let Some(fork_resume) = pending_fork
+            && let Err(exit) =
+                complete_fork_child_handshake(shared, task, &proc, slot_idx, fork_resume, fast)
         {
             return exit;
         }
@@ -7727,6 +7781,62 @@ mod tests {
         }
         unsafe {
             libc::munmap(ptr, page);
+        }
+    }
+
+    #[test]
+    fn dup_for_map_handles_sealed_memfd_and_readonly_files() {
+        let dir = TempDir::new("appine-dup-for-map");
+        let path = dir.0.join("rw.bin");
+        std::fs::write(&path, b"hello").unwrap();
+
+        // 1. Writable regular file with readonly_only=true reopens O_RDONLY without VA_FLAG_NO_WRITE.
+        let rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let (ro_fd, no_write) = dup_for_map(rw.as_raw_fd(), true).unwrap();
+        assert!(!no_write);
+        let ro_fl = unsafe { libc::fcntl(ro_fd.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(ro_fl & libc::O_ACCMODE, libc::O_RDONLY);
+
+        // 2. Already O_RDONLY file duplicates directly without VA_FLAG_NO_WRITE.
+        let ro = std::fs::File::open(&path).unwrap();
+        let (dup_ro, no_write_ro) = dup_for_map(ro.as_raw_fd(), true).unwrap();
+        assert!(!no_write_ro);
+        let dup_fl = unsafe { libc::fcntl(dup_ro.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(dup_fl & libc::O_ACCMODE, libc::O_RDONLY);
+
+        // 3. Write-sealed memfd avoids /proc/self/fd reopen and requests MAP_FD_FLAG_NO_WRITE.
+        let mfd_raw = unsafe {
+            libc::memfd_create(
+                c"appine-test-sealed".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(mfd_raw >= 0);
+        let mfd = unsafe { OwnedFd::from_raw_fd(mfd_raw) };
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        assert_eq!(
+            unsafe { libc::fcntl(mfd.as_raw_fd(), libc::F_ADD_SEALS, seals) },
+            0
+        );
+        let (sealed_dup, sealed_no_write) = dup_for_map(mfd.as_raw_fd(), true).unwrap();
+        assert!(sealed_no_write);
+        let sealed_fl = unsafe { libc::fcntl(sealed_dup.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(sealed_fl & libc::O_ACCMODE, libc::O_RDWR);
+
+        // 4. Unsealed memfd succeeds: reopens O_RDONLY on desktop Linux (or flags NO_WRITE if
+        //    reopen is disallowed / on Android).
+        let unsealed = appine_hal::memfd(c"appine-test-unsealed").unwrap();
+        let (unsealed_fd, unsealed_no_write) = dup_for_map(unsealed.as_raw_fd(), true).unwrap();
+        let unsealed_fl = unsafe { libc::fcntl(unsealed_fd.as_raw_fd(), libc::F_GETFL) };
+        if unsealed_no_write {
+            assert_eq!(unsealed_fl & libc::O_ACCMODE, libc::O_RDWR);
+        } else {
+            assert_eq!(unsealed_fl & libc::O_ACCMODE, libc::O_RDONLY);
         }
     }
 }

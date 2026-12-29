@@ -373,8 +373,13 @@ fn do_clone(cx: &mut Cx<'_>, cpu: &mut Cpu, args: CloneArgs) -> SysResult {
         p_proc.drain_deferred_maps(&mut cx.mm_mut());
         let child_mm = cx.mm().fork_native(child_host_pid);
         drop(fork_guard);
+        let fork_tls = (flags & CLONE_SETTLS != 0).then_some(tls);
         native_child = Some(NativeChild {
-            thread: crate::native::NativeThread::new_fork_child(child_proc.clone()),
+            thread: crate::native::NativeThread::new_fork_child(
+                child_proc.clone(),
+                stack,
+                fork_tls,
+            ),
             clone_slot: None,
             host_pid: child_host_pid,
             proc: child_proc,

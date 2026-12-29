@@ -64,6 +64,11 @@
 #define MAP_FD_FLAG_ACK_VA      (1u << 9)
 #define MAP_FD_FLAG_NO_REWRITE  (1u << 10)
 #define MAP_FD_FLAG_EXEC_MEMFD  (1u << 11)
+#define MAP_FD_FLAG_NO_WRITE    (1u << 12)
+
+/* ACT_RESUME aux_u32 flag bits for RPC_FORK_DONE child (clone without CLONE_VM) */
+#define FORK_RESUME_SET_SP      (1u << 0)
+#define FORK_RESUME_SET_TLS     (1u << 1)
 
 /* BOOT_CMD_GO / BOOT_CMD_MAP_SEG flag bits */
 #define BOOT_GO_FLAG_FAST_SVC   (1u << 0)

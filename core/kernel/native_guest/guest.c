@@ -603,13 +603,15 @@ static uint32_t g_island_hi;
 
 /* Tracked guest VMAs: kernel-labeled / pinned GPU/audio mappings (whose munmap / MAP_FIXED
  * overwrite / mremap must notify core/kernel), MAP_SHARED ranges (which must never take
- * handle_mprotect's private anonymous copy fallback), and writable MAP_SHARED overlay/tmpfs
- * hold_ids (tracked independently of guest VA reuse). */
+ * handle_mprotect's private anonymous copy fallback), read-only MAP_SHARED memfds whose
+ * mprotect(PROT_WRITE) must fail with -EACCES (VA_FLAG_NO_WRITE), and writable MAP_SHARED
+ * overlay/tmpfs hold_ids (tracked independently of guest VA reuse). */
 #define TRACKED_VA_CAP    4096
 #define RELEASED_HOLD_CAP TRACKED_VA_CAP
-#define VA_FLAG_TRACKED (1u << 0)
-#define VA_FLAG_PINNED  (1u << 1)
-#define VA_FLAG_SHARED  (1u << 2)
+#define VA_FLAG_TRACKED  (1u << 0)
+#define VA_FLAG_PINNED   (1u << 1)
+#define VA_FLAG_SHARED   (1u << 2)
+#define VA_FLAG_NO_WRITE (1u << 3)
 struct TrackedVa {
     uint64_t start;
     uint64_t end;
@@ -622,6 +624,7 @@ static uint32_t g_tracked_va_cnt;
 static uint32_t g_shared_va_cnt;
 static uint32_t g_shared_va_overflow;
 static uint32_t g_hold_va_overflow;
+static uint32_t g_no_write_va_overflow;
 static uint64_t g_released_holds[RELEASED_HOLD_CAP];
 static uint32_t g_released_hold_cnt;
 
@@ -733,6 +736,9 @@ static void tracked_va_append_locked(uint64_t start, uint64_t end,
     } else {
         if ((flags & (VA_FLAG_SHARED | VA_FLAG_PINNED)) != 0) {
             __atomic_store_n(&g_shared_va_overflow, 1u, __ATOMIC_RELEASE);
+        }
+        if ((flags & VA_FLAG_NO_WRITE) != 0) {
+            g_no_write_va_overflow = 1u;
         }
         if (hold_id != 0) {
             /* Fail-safe: if tracked VA table overflows, never release holds until process exit. */
@@ -1736,6 +1742,16 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
     if ((flags & MAP_SHARED) != 0) {
         tflags |= VA_FLAG_SHARED;
     }
+    if ((aux_u32 & MAP_FD_FLAG_NO_WRITE) != 0) {
+        tflags |= VA_FLAG_NO_WRITE;
+        if ((prot & PROT_WRITE) != 0) {
+            sc1(SYS_close, recv_fd);
+            lock_acquire(&g_mem_lock);
+            *commit_seq_out = publish_deferred_map_locked(slot, map_seq, -EACCES, 0);
+            lock_release(&g_mem_lock);
+            return -EACCES;
+        }
+    }
 
     lock_acquire(&g_mem_lock);
     if (is_exec_memfd && (prot & PROT_EXEC) != 0 && (flags & MAP_PRIVATE) != 0) {
@@ -2259,8 +2275,18 @@ static int handle_rpc_loop_regs(struct ThreadCtx *tctx, struct GuestStartRegs *r
 
         if (action == ACT_RESUME) {
             if (op == RPC_FORK_DONE && ret == 0) {
-                /* Fork child: refresh guest_tid from shared header */
+                /* Fork child: refresh guest_tid from shared header and apply any child stack /
+                 * CLONE_SETTLS passed to clone() without CLONE_VM. */
                 tctx->guest_tid = (int32_t)__atomic_load_n(&g_shm->hdr.ids[0], __ATOMIC_ACQUIRE);
+                if ((aux_u32 & FORK_RESUME_SET_SP) != 0) {
+                    regs->sp = aux0;
+                    force_jump = 1;
+                }
+                if ((aux_u32 & FORK_RESUME_SET_TLS) != 0) {
+                    regs->tpidr = aux1;
+                    __asm__ volatile("msr tpidr_el0, %0" :: "r"(aux1));
+                    force_jump = 1;
+                }
             }
             if ((slot->inline_flags & INLINE_FLAG_OUT_VALID) != 0) {
                 if (apply_inline_out_slices(tctx, slot) != 0) {
@@ -2513,14 +2539,20 @@ static long handle_mprotect(struct ThreadCtx *tctx, uint64_t addr, uint64_t len,
     uint64_t alen = page_up_guest_len(len);
     if (alen == 0 || !in_guest_va(addr, alen)) return -ENOMEM;
 
+    uint32_t p = (uint32_t)(prot & 7ULL);
+
     lock_acquire(&g_mem_lock);
     if (overlaps_protected_va_locked(addr, alen)) {
         lock_release(&g_mem_lock);
         return -ENOMEM;
     }
+    if ((p & PROT_WRITE) != 0 &&
+        (g_no_write_va_overflow || tracked_va_has_flag_locked(addr, alen, VA_FLAG_NO_WRITE))) {
+        lock_release(&g_mem_lock);
+        return -EACCES;
+    }
     lock_release(&g_mem_lock);
 
-    uint32_t p = (uint32_t)(prot & 7ULL);
     long r = sc3(SYS_mprotect, (long)addr, (long)alen, (long)p);
     if (r == -EACCES && (p & PROT_EXEC) != 0) {
         /* Copy-to-anonymous fallback when SELinux denies PROT_EXEC on a private app_data_file
@@ -2608,10 +2640,12 @@ static long handle_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_siz
     int old_shared = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_SHARED);
     int old_pinned = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_PINNED);
     int old_tracked = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_TRACKED);
+    int old_no_write = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_NO_WRITE);
     uint64_t old_hold_id = tracked_va_hold_id_locked(old_addr, check_len);
     uint32_t keep_flags = (old_shared ? VA_FLAG_SHARED : 0u) |
                           (old_tracked ? VA_FLAG_TRACKED : 0u) |
-                          (old_pinned ? VA_FLAG_PINNED : 0u);
+                          (old_pinned ? VA_FLAG_PINNED : 0u) |
+                          (old_no_write ? VA_FLAG_NO_WRITE : 0u);
 
     if (flags & MREMAP_FIXED) {
         if (!is_page_aligned(new_addr)) {
