@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: hal"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D7 were seeded by hand from the design doc §3 and
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D7 were seeded by hand from the design doc §3 and
 > the round records in `docs/rounds/`, so their sources cite rounds; later entries cite commits.
 
 ## Constraint index (compressed active decisions)
@@ -131,6 +131,14 @@
 - **Tradeoffs**: On an anomalous kernel `lseek` response, zeroing the remaining tail can touch sparse holes and slightly increase RSS on that fallback path, while the local closure is optimized away by the compiler.
 - **Watch out**: Preserves the `lseek` file-offset mutation invariant shared with `memfd_touched_pages`, so callers must not assume the memfd's file offset is unchanged across calls.
 - **Source**: bb7d4665, 850529e1
+
+### D32: `memory_usage_pss` reads `/proc/self/smaps_rollup` via a cached fd to deduplicate dual-mapped `memfd` pages
+
+- **What**: `core/hal/src/lib.rs` adds `memory_usage_pss()` reading a `OnceLock`-cached `/proc/self/smaps_rollup` fd from offset 0 for `Pss_Anon`, `Pss_Shmem`, and `SwapPss` (falling back to `Swap`, returning `None` when `Pss_Anon` or `Pss_Shmem` is absent), with a unit test verifying dual-mapped `memfd` deduplication.
+- **Why**: `/proc/self/status` `RssShmem` double-counts each host PTE when Tier 2 Direct Arena mirrors a `memfd` alongside its `HostRegion` view.
+- **Tradeoffs**: Reading `/proc/self/smaps_rollup` takes milliseconds on large processes and is unavailable before Linux 5.0, so callers must gate its use and retain `/proc/self/status` fallback.
+- **Watch out**: Callers fall back to `/proc/self/status` `RssShmem` on kernels or SELinux policies that omit `Pss_Shmem` from `/proc/self/smaps_rollup` (Android 9+ allows `untrusted_app` access).
+- **Source**: 5fea3e7d
 
 ## Superseded
 

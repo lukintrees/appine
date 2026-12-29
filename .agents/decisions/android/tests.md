@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -232,7 +232,24 @@
 - **Watch out**: Back-to-back `DisplayTest` cases passed 3/3 on Samsung `SM-S9110`, while `GpuTest.toggleRestartsKernel` was compile- and lint-checked without on-device execution in that pass.
 - **Source**: 984a1f99
 
+### D29: `MachineTest` parameterizes core runs via `supportedTiers()` and adds five Tier 2 Direct Arena cases
+
+- **What**: `MachineTest.kt` parameterizes `busyboxRunsUnderBothTiers`, `guestCpuTimeTracksRunningAndExitedThreads`, `bugsKillOnlyTheGuestProcess`, and `trimMemoryKeepsTheMachineWorking` over `supportedTiers()` and adds five `assumeTrue(Settings.isTier2Supported())`-gated tests covering Tier 2 Direct Arena layout, fork promotion, `trimMemory` wake-up, ART `libsigchain` isolation, and `.dbt` v4 persistence.
+- **Why**: Previously `MachineTest.kt` exercised only Tier 0 and Tier 1, leaving Tier 2 Direct Arena behavior and ART signal-chaining isolation uncovered in Android instrumentation.
+- **Tradeoffs**: Newly added Tier 2 instrumentation cases were initially compile- and unit-test checked locally (`compileDebugAndroidTestKotlin testDebugUnitTest`) pending physical 4 KiB ARM64 device runs.
+- **Watch out**: Tier 2 cases are gated by `Settings.isTier2Supported()`, so 16 KiB hosts skip them cleanly while Tier 0/1 coverage remains unaffected.
+- **Source**: 7e1ac748
+
+### D30: `MachineTest` flushes the global `DbtSpace` pool and tests explicit `dbtCacheDir` persistence in `cacheDir`
+
+- **What**: `MachineTest.withMachine` accepts an optional `dbtCacheDir: String? = null` parameter, and `tier2DbtCachePersistsAndReloadsAcrossRestarts` calls `Native.trimMemory` before both cold (`m1`) and warm (`m2`) runs while persisting and reloading v4 `.dbt` files in `File(context.cacheDir, "dbt-cache-tier2-test")` and asserting `<store>/dbt-cache` is not created.
+- **Why**: Lingering pooled `busybox` `DbtSpace` entries from earlier Tier 2 tests in the same process previously prevented cold `.dbt` export, and Android instrumentation needed end-to-end verification of the explicit `Native.start(..., dbtCacheDir)` override.
+- **Tradeoffs**: Adds two millisecond-scale `Native.trimMemory` calls inside the test and leaves the default `<store>/dbt-cache` JNI fallback covered only implicitly by other `MachineTest` cases.
+- **Watch out**: `Native.trimMemory` clears the process-global `DbtSpace` pool for subsequent test methods, and the `cacheDir` override assertions were compiled and linted rather than run on physical ARM64 hardware in `768ab333`.
+- **Source**: 424dafa8, 768ab333
+
 ## Superseded
 
 - ~~Running `NativeExecTest` native checks under Tier 1 before Tier 3 existed (b06dc000)~~ → replaced by **D27** in d6b72c7a (2026-12-26, implicit refinement)
 - ~~Waiting only for `machine == 0L` in `DisplayTest.withBoundService` teardown (D23 in part, de5bb148) and unbinding without an idle wait in `GpuTest.toggleRestartsKernel` (D4 in part, b605a0a3)~~ → replaced by **D28** in 984a1f99 (2026-12-26, implicit refinement)
+- ~~Testing `MachineTest#tier2DbtCachePersistsAndReloadsAcrossRestarts` against `<store>/dbt-cache` without flushing the process-global `DbtSpace` pool (D29 in part, 7e1ac748)~~ → replaced by **D30** in 424dafa8 and 768ab333 (2026-12-29, implicit refinement)

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/terminal"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D3 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D3 were seeded by hand from the retired design
 > doc §11.5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -151,13 +151,21 @@
 - **Watch out**: Non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) were verified with Android Lint only and still need native-speaker device review.
 - **Source**: 9a7d20f6
 
-### D84: Experimental Tier 2 and Tier 3 execution-mode strings are localized across all five app locales
+### D84: Debugging summaries, parameterized tier restart copy, and Tier 2/3 labels are localized across five locales
 
-- **What**: Add `tier_2`, `tier_2_summary`, `tier_2_enable_message`, `tier_3`, `tier_3_summary`, and `tier_3_enable_message` across `values`, `values-zh-rCN`, `values-b+zh+Hant`, `values-ja`, and `values-ko` matching existing tier and restart confirmation conventions.
-- **Why**: Exposing Tier 2 and Tier 3 in Settings requires complete, consistent five-locale resources to satisfy `lintDebug` warnings-as-errors and multi-locale users.
-- **Tradeoffs**: Minor terminology differences across locales (`Direct arena` / `直接内存映射` / `ダイレクトアリーナ`) trade strict literal equivalence for local readability.
-- **Watch out**: Future tier naming changes must update all five resource files together, and native speakers may wish to refine phrasing before release.
-- **Source**: 2ef5f4ed, d6b72c7a
+- **What**: Shorten `gpu_summary`, `gpu_dmabuf_summary`, `gui_summary`, `tier_2`, `tier_3`, `tier_2_summary`, and `tier_3_summary` without "Experimental" prefixes, replace `tier_{2,3}_enable_message` with `%1$d`-parameterized `restart_message` (ending in `Tier %1$d.` to avoid `PluralsCandidate`), and add `tier_2_unavailable`/`tier_3_unavailable` across `en`, `zh-rCN`, `zh-Hant`, `ja`, and `ko`.
+- **Why**: Debugging rows should avoid repeating "Experimental" and duplicating Tier 2/3 restart messages while disabled tiers need concise five-locale explanations passing `lintDebug`.
+- **Tradeoffs**: Relies on Debugging grouping over inline prefixes, adds two longer unavailable strings across five locales, and trades literal equivalence for local readability.
+- **Watch out**: `zh-Hant`/`ja`/`ko` phrasing and single-choice dialog wrapping need native-speaker and physical-device review, and tier copy changes must update all five locales together.
+- **Source**: 2ef5f4ed, d6b72c7a, f19e1939, 5b6f7e5a
+
+### D85: `MainActivity.onNotice()` drains queued service notices sequentially without dropping queued toasts
+
+- **What**: `MainActivity` tracks `noticeDialog` and `activeToasts` (pruned via API 30+ `Toast.Callback.onToastHidden`, cleared on privacy `onPause`), drains `onNotice()` with non-replacing long toasts (`replace = false`) and one `showPrivate()` dialog chaining `onNotice()` on dismiss, and dismisses `noticeDialog` in `onDestroy()`.
+- **Why**: Consuming one notice per callback or replacing active toasts unconditionally would strand queued notices, stack dialogs, or lose queued backup toasts.
+- **Tradeoffs**: Multiple queued dialogs dismiss sequentially, and interactive `showToast` calls still cancel active toasts including queued service toasts.
+- **Watch out**: Multi-toast queueing and dialog chaining across privacy lock/unlock were verified by inspection, compilation, and Lint rather than physical-device UI testing.
+- **Source**: 913a36aa
 
 ## Superseded
 
@@ -223,3 +231,4 @@
 - ~~D26’s root bottom padding using only `systemBars()`, `displayCutout()`, and `ime()` (cee87ba)~~ → replaced by **D26** in 49c99c9f (2026-12-04)
 - ~~Showing `TerminalLayout.statusCancel` in primary outline colors even while a backup is finalizing (7c8c57c9)~~ → replaced by **D78** in 0e8b2b24 (2026-12-09, implicit refinement)
 - ~~Verbose graphical display setting labels (`Graphical display (Wayland)` and `Experimental; run Wayland apps in a graphical window`) in de5bb148~~ → replaced by **D82** in 15cc0def (2026-12-14, implicit refinement)
+- ~~Experimental prefixes on Debugging summaries (`gpu_summary`, `gpu_dmabuf_summary`, `gui_summary` in D71, D82, and D83) and separate `tier_2_enable_message`/`tier_3_enable_message` strings (D84: 2ef5f4ed, d6b72c7a)~~ → replaced by **D84** in f19e1939 (2026-12-27)

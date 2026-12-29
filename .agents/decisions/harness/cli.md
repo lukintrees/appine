@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -10,11 +10,11 @@
 
 ### D1: CLI and cargo integration are separate from shared tooling
 
-- **What**: `harness/cli` owns the host CLI and cargo integration checks (full-refreshed in `.agents/maps/harness/cli.md` on `2026-12-16` with 10 claims verified: 9 confirmed, 1 partial patched, `13,030 B` → `5,457 B`), while shared development tooling remains in `harness`.
-- **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries, and its `2026-11-15` split-only baseline had drifted across 14 commits covering test renames, ALSA, backup, and Wayland E2E/WLCS suites.
-- **Tradeoffs**: Pre-split decisions remain in the parent snapshot, related changes may require several maps, and the refreshed map trims redundant test-case descriptions while retaining CLI flag, terminal bridge, and test-harness contracts.
-- **Watch out**: Keep CLI flag, terminal bridge, and test-harness contracts aligned across `hosts/cli/` and `tests/guest/` (no newly identified source bugs).
-- **Source**: 60790c14; 39e55b4b; f4140be4
+- **What**: `harness/cli` owns the host CLI and cargo integration checks (full-refreshed in `.agents/maps/harness/cli.md` on `2026-12-27` with 12 claims verified: 11 confirmed, 1 partial patched, `9,023 B`, `65` lines covering Tier 2/3 CLI options, `guest` `tier3_*` tests, and static `rootfs.rs` direct compilation), while shared development tooling remains in `harness`.
+- **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries, and Tier 2/3 CLI options (`--tier 0|1|2|3`, `--native-guest`, `--stats`) and integration test counts across `hosts/cli/tests/` had shifted since the `2026-12-16` snapshot.
+- **Tradeoffs**: Pre-split decisions remain in the parent snapshot, related changes may require several maps, and the refreshed map records point-in-time test counts that shift as new integration tests are added.
+- **Watch out**: Keep CLI flag, terminal bridge, test-harness contracts, and documented test counts aligned across `hosts/cli/` and `tests/guest/` as suites or CLI flags evolve.
+- **Source**: 60790c14; 39e55b4b; f4140be4; a1dc6e27
 
 ### D2: Interactive Android CLI shells preload DNS on a joined background thread
 
@@ -208,7 +208,17 @@
 - **Watch out**: Keep `thread_churn_keeps_the_host_heap_intact` rootfs-backed so host-heap `Rc` teardown coverage stays a strict superset of rootfs-free churn.
 - **Source**: eb21c3fe
 
+### D26: All eight CLI cargo integration suites exercise Tier 2 Direct Arena when supported
+
+- **What**: Gate Tier 2 (`Tier::DirectArena`) runs across all eight `hosts/cli/tests/` suites via `appine_kernel::direct_arena_supported()` (`tiers()`/`machine_tiers()`, plus `dbt_tiers()` in `wayland_apps.rs` for `foot_terminal_input_rendering_and_close` and `xwayland_rootful_xsetroot_and_resize`), update `checksums_agree_between_tiers` and `low_ports_bind_the_real_port_or_elsewhere` for three tiers, and validate `[vvar]`+`[vdso]` at `VDSO_TOP_DIRECT` or fallback `[vdso]` below `stack_top` alongside Tier 2's 4 GiB compact layout in `rootfs.rs::rlimit_stack_at_execve_sets_the_stack_and_layout`.
+- **Why**: None of the eight CLI integration suites previously exercised Tier 2 in PR or nightly CI, `wayland_apps.rs` left `foot` and `Xwayland` on Tier 1 only, and `rootfs.rs` needed updating after `loader.rs` moved host `[vvar]`+`[vdso]` to `VDSO_TOP_DIRECT`.
+- **Tradeoffs**: Adds roughly 30–40% runtime to `cargo test -p appine-run` on 4 KiB-page ARM64 hosts, while `foot` and `Xwayland` skip Tier 0 (`Tier::Interpreter`) to avoid interpreter timeouts.
+- **Watch out**: Future tests in `hosts/cli/tests/` assuming 47-bit guest virtual addresses must account for Tier 2's 4 GiB compact layout and `VDSO_TOP_DIRECT` placement.
+- **Source**: 5fea3e7d, 7e1ac748
+
 ## Superseded
 
 - ~~Detached Android DNS preload thread and host `on_tty` shell check in 86d7523c~~ → replaced by **D2** in 73394ffd (2026-11-21, implicit refinement).
 - ~~Relying on the inherited `2026-11-15` split-only verification baseline in D1 (60790c14, 39e55b4b)~~ → replaced by **D1**'s full source-verified refresh in f4140be4 (2026-12-16, implicit refinement).
+- ~~Relying on the `2026-12-16` map verification baseline in D1 (f4140be4)~~ → replaced by **D1**'s full source-verified refresh in a1dc6e27 (2026-12-27, implicit refinement).
+- ~~Asserting legacy `< 4 GiB` `[vdso]` placement on Tier 2 in `rootfs.rs::rlimit_stack_at_execve_sets_the_stack_and_layout` (5fea3e7d)~~ → replaced by **D26** in 7e1ac748 (2026-12-29, implicit refinement).

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: knowledge-loop"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 
 ## Active
 
@@ -206,6 +206,14 @@
 - **Tradeoffs**: Touches 18 registry and map files alongside hardening and keeps unchanged sections of the 16 refreshed maps on their existing full-verification baselines.
 - **Watch out**: Future changes to `kernel/native` or its cross-module hooks must keep `.agents/maps/kernel/native.md` and the cross-referenced maps synchronized per `AGENTS.md`.
 - **Source**: 5fbcb237, 9702ecdc
+
+### D27: Tier 2 dynamic Direct Arena plan, verification status, sparse high-VA design, and profiling results live in `docs/direct-arena-dynamic-upgrade.md`
+
+- **What**: Maintain the five-phase Tier 2 dynamic Direct Arena upgrade plan (dual-register `ARENA_BASE`/`ARENA_MASK` codegen, lazy buddy pool, elastic growth, `CodeGroup`/`.dbt` sharing, lazy `fork()` promotion), Section 5 release-gate verification and opt-in rollout status on `9fcb60d5`, Section 6 sparse high-VA Hybrid/Layer 2 design, Section 6.10–6.11 `fabccdb4` profiling and ROI backlog, and §6.13–§6.16 Follow-Up F/R3/LTP/`bench-proot`/`survey` results in standalone English `docs/direct-arena-dynamic-upgrade.md`, paired with targeted refreshes of the six affected subsystem maps (`android/tests`, `harness/cli`, `engine/dbt`, `engine/dbt-opt`, `kernel/mm`, `kernel/mmu`).
+- **Why**: Multi-phase Tier 2 architectural design, empirical rollout evidence, sparse high-VA Chromium/VS Code retention design, and follow-up profiling and retention decisions need one dedicated repository record without modifying frozen `docs/rounds/`.
+- **Tradeoffs**: Consolidating Phases 1–5, rollout posture, sparse high-VA design, and follow-up surveys lengthens `docs/direct-arena-dynamic-upgrade.md`, keeping Tier 2 opt-in delays default user gains, and `.agents/maps/kernel/mmu.md` reached ~83% of the 46 KiB single-read budget and may need condensation or splitting later.
+- **Watch out**: Opt-in rollout surfaces rare device-specific edge cases more slowly, `.agents/maps/kernel/mmu.md` (~83% of the 46 KiB read budget) needs monitoring for condensation or splitting, and hardware-gated 39-bit Android (`P1`) measurements must be re-verified on a 4 KiB phone.
+- **Source**: 8469a1a1, 0bfef613, bdc5c2a4, a8c603be, 7e1ac748
 
 ## Superseded
 

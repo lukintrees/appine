@@ -2,18 +2,18 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/exec"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on execve and the ELF loader made before kernel/exec was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D7, D17, D31, D41, D43, D46 and D51.
 
 ## Active
 
 ### D1: kernel/exec is split out of kernel/process
-- **What**: kernel/exec owns `loader.rs` and the execve section of `syscall/proc.rs`: arguments, targets, `#!` scripts, `ETXTBSY`, the effects of set-id bits and file capabilities, the ELF loader with doomed images, the point of no return, `exe_file`, the executable cache and the names of the program's mappings, verified against current source in `.agents/maps/kernel/exec.md`; exec credential computation reads the executing task's `no_new_privs` flag.
-- **Why**: execve and the ELF loader are a self-contained path (6.1's `fs/exec.c` and `binfmt_elf.c`) changed often on their own, and the map needed independent verification after accumulating drift off its split-only baseline.
+- **What**: kernel/exec owns `loader.rs` and the execve section of `syscall/proc.rs`: arguments, targets, `#!` scripts, `ETXTBSY`, the effects of set-id bits and file capabilities, the ELF loader with doomed images, `NativeElfPlan`/`build_native_stack`, Direct Arena loader bounds, the point of no return, `exe_file`, the executable cache and the names of the program's mappings, verified against current source in `.agents/maps/kernel/exec.md` (`f4140be4`, `a1dc6e27`); exec credential computation reads the executing task's `no_new_privs` flag.
+- **Why**: execve and the ELF loader are a self-contained path (6.1's `fs/exec.c` and `binfmt_elf.c`) changed often on their own, and the map needed full source-verified refreshes after accumulating drift and Direct Arena / Tier 3 loader additions.
 - **Tradeoffs**: Execution spans task teardown in kernel/process, host spawn in kernel/boot and timer clearing in kernel/time, alongside credentials, namespaces, memory, signals and file-related modules; tracing implementation and vDSO construction belong to kernel/ptrace and kernel/vdso.
 - **Watch out**: A step added to the point of no return without updating its ordered list in the map, or ELF loader, auxv and `exe_file` drift against `kernel/mm`, `kernel/cred` and `kernel/vdso`.
-- **Source**: b320f8e; 8a17e4a9; d053be24; 60790c14; 39e55b4b, 71790fde, f4140be4
+- **Source**: b320f8e; 8a17e4a9; d053be24; 60790c14; 39e55b4b, 71790fde, f4140be4, a1dc6e27
 
 ### D2: Automatic Tier 1 memop discovery is restricted to SHA-256-verified bundled Alpine musl
 
@@ -191,8 +191,33 @@
 - **Watch out**: Keep `build_native_stack` alignment and auxv invariants valid for both DBT and native execution paths.
 - **Source**: 9702ecdc
 
+### D24: Direct Arena initial ELF loads anchor at the `4 GiB` buddy baseline and fall back to 47-bit layout above it
+
+- **What**: `loader::fits_direct_arena` checks executables against `STACK_TOP_DIRECT - STACK_SIZE` (`4 GiB - 64 KiB - 8 MiB`) with `ET_DYN_BASE_DIRECT = 256 MiB`, falling back to the 47-bit layout for binaries exceeding that baseline span.
+- **Why**: Ordinary Direct Arena processes need to start inside a `4 GiB` buddy block and expand elastically on demand rather than reserving a larger initial window at `execve`.
+- **Tradeoffs**: Rare binaries with an `ET_EXEC` segment or static span exceeding `4 GiB - 64 KiB - 8 MiB` fall back to Tier 1 47-bit layout instead of starting in an 8–32 GiB arena.
+- **Watch out**: An `ET_DYN` interpreter pushed above `4 GiB` during loading hits `Elf::map`'s `stack_top() - STACK_SIZE` check and becomes `Image::doomed`.
+- **Source**: 8351a7f3
+
+### D25: Direct Arena `execve` maps native host `[vvar]`/`[vdso]` at high VA `VDSO_TOP_DIRECT` using `!vdso::host()`
+
+- **What**: `loader::load_prepared` sets `use_svc_vdso = !crate::vdso::host()`, places `[vvar]` and native host `vdso::image()` via `mm.find_high_vdso_base` under `VDSO_TOP_DIRECT = (1 << 47) - 16 MiB` for Direct Arena loads, and assigns `mm.vdso` before `map_anonymous` so `insert_vma` recognizes the high-VA vDSO without sparse-high-VA locking or `memfd` allocation.
+- **Why**: Foreign host `[vvar]` pages could not be mirrored into the arena, and the interim `vdso::svc_image()` workaround (`9fcb60d5`) caused 2.8x–5.5x `exits_svc` on clock-heavy workloads and needed fragile post-demotion patching, whereas Hybrid Tier 2 resolves high-VA `[vvar]` loads through `STUB_ARENA_TLB`.
+- **Tradeoffs**: Direct Arena processes place `[vdso]` near `128 TiB` instead of below `4 GiB`, matching standard 48-bit Linux layout while remaining canonical across `CodeGroup` peers.
+- **Watch out**: Placement relies on `VDSO_TOP_DIRECT` staying free below `1 << 47` at `execve` time and falls back to `find_free` if occupied.
+- **Source**: 9fcb60d5, 74c92379
+
+### D26: Non-`vfork` `execve` records `Mm::note_fork_exec()` to disable parent Tier 2 fork fast-tracking
+
+- **What**: `syscall/proc.rs::exec` invokes `cx.mm().note_fork_exec()` immediately after `g.sample_rss_at_exec(&cx.mm())` whenever `!cx.task.vfork.get()`.
+- **Why**: `ForkArenaStats` needs an immediate signal on `fork + exec` parents like `sh` and `make` so short-lived exec children are never fast-tracked into Tier 2 Direct Arenas.
+- **Tradeoffs**: `vfork + exec` children intentionally skip incrementing `execed` because they borrow the parent's `Mm` rather than creating a forked `Mm`.
+- **Watch out**: Preserve the `!cx.task.vfork.get()` guard so a `vfork` child never marks its parent's own `parent_fork_stats`.
+- **Source**: 19cfdd87
+
 ## Superseded
 
 - ~~`(st_dev, st_ino)` `st_value` symbol cache and duplicated ELF scanners in f2690b02, dc43dc57 and fd91c633~~ → replaced by **D2** in 9b3b6860 (2026-11-21).
 - ~~Scanning arbitrary executables/shared libraries and matching glibc internal IFUNC memop names in f2690b02, dc43dc57 and 9b3b6860~~ → narrowed by **D2** in 6b59a1b4 and c8f01dbf (2026-11-21, implicit refinement).
 - ~~Adding the `sha2` crate dependency for bundled musl verification in 6b59a1b4 and c8f01dbf~~ → replaced by **D3** in 189c6c98 (2026-11-21).
+- ~~Mapping `vdso::svc_image()` with `mm.vdso_svc = true` for Direct Arena loads in `loader::load_prepared` (9fcb60d5)~~ → replaced by **D25** in 74c92379 (2026-12-28, no SUPERSEDES declared).

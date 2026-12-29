@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/oom"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on memory accounting and the OOM killer made before kernel/oom was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D26, D29, D32, D35 and D44.
 
@@ -94,3 +94,11 @@
 - **Tradeoffs**: Subsequent native spawns briefly experience `ExecMemfdCache` misses after a memory-pressure reclaim pass.
 - **Watch out**: Keep `EXEC_CACHE` as a leaf mutex that never acquires the BKL so calling `clear_exec_cache()` under the BKL cannot deadlock.
 - **Source**: d5d4ff0a
+
+### D12: Direct Arena OOM accounting uses PSS deduplication behind a fast-path hysteresis watermark
+
+- **What**: `app_memory()` prefers `memory_usage_pss()` without double-subtracting `written_code_bytes()` whenever `direct_arena::has_active_arenas()` is true, `oom::check` uses `measure_root_check` with `/proc/self/status` as a fast upper bound consulting `memory_usage_pss()` only when `fast > limit` or `fast > pss_watermark` (stepping by `max(fast / 16, 1 MiB)`), and `swap_context`/`proc_score` read `host_swap_bytes()` directly.
+- **Why**: Direct Arena mirror aliases doubled `RssShmem` in `footprint()`, causing false OOM kills on ~2.1 GiB workloads under a ~4.0 GiB limit, while reading `/proc/self/smaps_rollup` unconditionally on every 20 ms OOM poll would be too costly.
+- **Tradeoffs**: Steady-state near-limit checks (`3/4` to `1x` of `limit`) can poll at 5 ms `2 us` intervals, and `peak` tracks PSS with up to ~6.25% watermark hysteresis until `reset_peak` or explicit `measure()`.
+- **Watch out**: If `/proc/self/smaps_rollup` is unreadable on a target host while Direct Arenas are active, OOM checking falls back to double-counted `RssShmem`.
+- **Source**: 5fea3e7d

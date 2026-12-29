@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/display"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 
 ## Active
 
@@ -69,6 +69,22 @@
 - **Tradeoffs**: After 3 consecutive `createHintSession` failures ADPF stays off until the next surface reattach, and on API 31–33 devices `:venus` ring discovery stops after 3 attempts (~1.5 s) until `:venus` restarts or the surface reattaches.
 - **Watch out**: Periodic 2 s `:venus` resyncs run from `Choreographer.FrameCallback` on the UI thread while `:venus` is active and should move off the UI thread if `/proc` scan latency becomes measurable on high-thread-count drivers.
 - **Source**: 11984331, 6130b0d9, 6c6a266a
+
+### D9: `.agents/maps/android/display.md` is refreshed against current source and records the `applyLockedState()` XKB bug
+
+- **What**: Full source-verified refresh of `.agents/maps/android/display.md` covers refresh-rate selection, rotation reattach, demand-started Choreographer VSync phase tracking, ADPF `DisplayPerfHintSession`/`DisplayPerfHintMath`, and `Display*` JVM tests (26/26 passed), documenting the confirmed `applyLockedState()` bug dropping XKB modifier clear when `activeMachine()` is null.
+- **Why**: Rapid display-lifecycle, VSync-pacing, and ADPF additions had drifted from the earlier map snapshot.
+- **Tradeoffs**: Records the confirmed `applyLockedState()` bug in the map without altering product code inside a map-refresh commit.
+- **Watch out**: Android display lifecycle and ADPF API 31–36 behavior remain sensitive to OS vendor differences.
+- **Source**: a1dc6e27
+
+### D10: `DisplayExtraKeysView` delegates single-character arrow drawing to `ExtraKeysView.drawCenteredGlyph`
+
+- **What**: `DisplayExtraKeysView`'s `AppCompatTextView` `onDraw` delegates single-character arrow keys (`←`, `↓`, `↑`, `→`) to `ExtraKeysView.drawCenteredGlyph(canvas, this)` while keeping multi-character uppercase keys (`ESC`, `TAB`, `CTRL`, `ALT`, `SUPER`) on `super.onDraw(canvas)`.
+- **Why**: Arrows fell back from `Roboto-Regular.ttf` to `NotoSansSymbols` and sagged below neighboring uppercase labels when drawn with default line-box gravity.
+- **Tradeoffs**: Extends `DisplayExtraKeysView`'s existing `android/keys` dependency from indicator helpers to `drawCenteredGlyph`.
+- **Watch out**: Arrow alignment and press-highlight behavior in `DisplayActivity` still need visual verification on physical devices with the IME open and fallback symbol fonts active.
+- **Source**: 95072457
 
 ## Superseded
 

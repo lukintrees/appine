@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/service"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D6 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D6 were seeded by hand from the retired design
 > doc §11.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -217,6 +217,22 @@
 - **Watch out**: Keep `isIdle` aligned with the transition flags used by backup gating whenever new asynchronous service states are added.
 - **Source**: 984a1f99
 
+### D52: `TerminalService` scales download progress safely, queues pending notices FIFO, and requires `tier3Supported` on `tierChangeTarget`
+
+- **What**: `TerminalService` adds `downloadProgress(done, total)` right-shifting byte totals until `max <= Int.MAX_VALUE`, replaces single-slot `notice` with bounded FIFO `NoticeQueue(MAX_SIZE = 16)` behind `takeNotice(): Notice?`, and requires explicit `tier3Supported: Boolean` on `tierChangeTarget` (with `setTier()` passing `Settings.isTier3Supported()`), covered by `TerminalServiceLifecycleTest` and `TierSettingsTest`.
+- **Why**: Casting large `Switch` byte totals to `Int` overflowed `setProgress`, single-slot `notice` dropped earlier unconsumed notices, and omitting `tier3Supported` in `tierChangeTarget` triggered redundant restarts on unsupported hosts.
+- **Tradeoffs**: More than 16 unconsumed notices while detached still drop the oldest entries, and callers of `tierChangeTarget` must pass both tier capability flags explicitly.
+- **Watch out**: `BackupTest` and real-device multi-notice flows were verified by JVM unit tests and Android Lint rather than re-run on physical hardware.
+- **Source**: 913a36aa
+
+### D53: `TerminalService.startKernel` stores production `.dbt` caches in `Rootfs.dbtCacheDir`
+
+- **What**: `TerminalService.startKernel` passes `dbtCacheDir = Rootfs.dbtCacheDir(this).path` to `Native.start` under `Rootfs.access.write`.
+- **Why**: Production Android kernel launches should keep `.dbt` files in `cacheDir` so Android reports them as clearable cache rather than user data.
+- **Tradeoffs**: Decouples the live `.dbt` cache path from `filesDir/rootfs`, relying on `Rootfs` lifecycle methods to retire it on reset and backup import.
+- **Watch out**: If Android clears `cacheDir` while the app is running, new writes recreate `dbt-cache` lazily while `PendingQueue::persisted` may briefly overstate on-disk counts until restart or eviction.
+- **Source**: 768ab333
+
 ## Superseded
 
 - ~~A `Session` interface in the service, with `createSession` building a `TermuxSession` or a `VtSession` by `VtNative.available` (6ffb912)~~ → narrowed to `VtSession` only by android/terminal **D8** in b38d29c (2026-11-04)
@@ -244,3 +260,4 @@
 - ~~Reporting 0–100% streaming progress without a finalizing phase and placing `ACTION_CANCEL_BACKUP` after Exit all on ongoing notification id 1 (7c8c57c9)~~ → replaced by **D44** in 0e8b2b24 (2026-12-09, implicit refinement)
 - ~~Per-field 2 s JNI polling without `pollInFlight`, unconditional `changed_dirs` tracking, and resolving `"auto"` tab login at first save (D5 in part)~~ → replaced by **D5** and **D46** in 0dbe5b03 (2026-12-12, implicit refinement)
 - ~~Accepting Tier 3 unconditionally in `Settings.normalizeTier` regardless of host support (d6b72c7a)~~ → replaced by **D50** in 5fbcb237 (2026-12-26, implicit refinement)
+- ~~Single-slot pending notice deferral in D45 (`8ec2095f`)~~ → replaced by **D52** in 913a36aa (2026-12-27)

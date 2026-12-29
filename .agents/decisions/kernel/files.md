@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/files"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on open files made before kernel/files was split from kernel/vfs keep their `kernel/vfs` tags and live in `.agents/decisions/kernel/vfs.md`: D5, D11, D17, D22, D24, D26, D27, D29, D33, D34, D41, D44, D45, the owner half of D25, the `open_pseudo` half of D19 and the file I/O halves of D36 and D37; the pre-split fd reservation decision is D55.
 
@@ -162,6 +162,14 @@
 - **Tradeoffs**: Exposes two internal tuning constants at `pub(super)` visibility within `syscall` and exercises `read_user_small` indirectly through ioctl framing.
 - **Watch out**: Raising `STACK_CMD_LEN` or `STACK_HANDLES` significantly could push `cmd_addr` plus `ids_addr` past the single test page in `gpu_tests.rs`, causing an immediate test failure rather than silently dropping heap-branch coverage.
 - **Source**: 1bec8bac, 93ffda40
+
+### D50: `StoreOpen::Reopened` defers `clone_or_reopen` past VFS checks and writable opens/truncates re-back `PrivateFile` memfds
+
+- **What**: `StoreOpen::Reopened` carries `{ host, writable, memfd }` with `reopen`/`reopen_exe` passing `host.try_clone()` so `open_store_with` invokes `clone_or_reopen` only after mount, permission, busy, lease, and CoW checks pass, while writable opens in `open_store_with` and path truncates before `truncate_regular` call `reback_private_file_memfds`.
+- **Why**: Eagerly calling `clone_or_reopen` through `/proc/self/fd` before `open_store_with` ran `EROFS`/`EACCES`/`ETXTBSY` checks turned write reopens of unlinked files on read-only mounts into `ENOENT` on `virtiofs`, and Direct Arena `PrivateFile` memfds must be re-backed before store-file mutations.
+- **Tradeoffs**: `reopen` and `reopen_exe` perform one cheap `try_clone` (`dup`) even on failing opens, and writable opens scan live `Mm`s once any `PrivateFile` `memfd` has been created.
+- **Watch out**: Reopening an unlinked file for permitted write access on a host filesystem (`virtiofs`) that forbids `/proc/self/fd` write-reopen still fails once VFS validation passes and `clone_or_reopen` runs.
+- **Source**: 5fea3e7d
 
 ## Superseded
 

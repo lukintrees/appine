@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/hostmem"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on kernel/hostmem made before it was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D2, D3, D12, D14, D15, D17, D30, D45, D47 and the host-backing parts of D4, D18, D20, D27, D33 and D38.
 
@@ -79,6 +79,22 @@
 - **Tradeoffs**: Adds two internal slab-pool helper functions in `direct_arena.rs` with no behavior change.
 - **Watch out**: Preserve the slab pool locking order and race-fallback unmap cleanup if `alloc_existing` or `alloc_dedicated_memfd` is refactored further.
 - **Source**: 850529e1
+
+### D10: `MEMFD_SLAB_POOL` chunk caps scale by host VA width (`64` on 39-bit, `128` on 48-bit)
+
+- **What**: `MEMFD_SLAB_POOL` replaces its fixed 16-chunk cap with `SLAB_MAX_CHUNKS_39BIT = 64` (`1 GiB` lazy VA) on 39-bit hosts and `SLAB_MAX_CHUNKS_48BIT = 128` (`2 GiB` lazy VA) on 48-bit hosts while retaining `SLAB_MAX_IDLE_CHUNKS = 2` (`32 MiB`) when idle.
+- **Why**: Backing Layer 2 high-VA anonymous VMAs with `memfd` overflowed the fixed `256 MiB` slab cap into `16,000+` dedicated `memfd`s on 48-bit VS Code and `1,137` on 39-bit Android Chromium.
+- **Tradeoffs**: Permits up to `1 GiB` (39-bit) or `2 GiB` (48-bit) of peak lazy slab VA under heavy multi-process workloads before shrinking back to two idle chunks.
+- **Watch out**: Monitor slab fragmentation during long multi-process sessions where small surviving allocations pin partially empty `16 MiB` chunks.
+- **Source**: ac68970a
+
+### D11: Per-segment `SegMemfd` backing tracks live extents in `occupied` and shares unified off-BKL `Unmapped::memfd_extents` release
+
+- **What**: `Mm::seg_memfds` weakly caches per-`128 MiB`-segment `Arc<SegMemfd>` instances (unmapping automatically off-BKL once the last `HostRegion` drops), guards claims with `SegMemfd::occupied` (`try_claim` falling back to `MEMFD_SLAB_POOL` on overlap), and unifies `Slab` and `Seg` deferred release under `MemfdBackingOwner::{len,release}` and `UNMAPPING`-accounted `Unmapped::memfd_extents` so `FALLOC_FL_PUNCH_HOLE` finishes strictly before `SegMemfd::release_extent`.
+- **Why**: Reusing 1:1 offsets in a per-segment `SegMemfd` across `munmap`, CoW `Borrowed` child pins, `graveyard`, `PinnedIo`, and deferred BKL teardown would silently alias live memory unless extent lifetime is serialized against off-BKL hole-punching, and slab/segment release previously duplicated deferral logic.
+- **Tradeoffs**: Reallocating the exact same address before `Mm::sync_except` and `release_unmapped` complete falls back to `MEMFD_SLAB_POOL` for that single VMA instead of blocking on teardown.
+- **Watch out**: Leaking a `SegMemfdLease` or skipping `release_extent` pins `ACTIVE_SEG_MEMFDS` and a `128 MiB` host mapping indefinitely.
+- **Source**: 1ce540eb
 
 ## Superseded
 

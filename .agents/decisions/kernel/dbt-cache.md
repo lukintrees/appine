@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/dbt-cache"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on kernel/dbt-cache made before it was split from kernel/mmu keep their `kernel/mmu` tags and live in `.agents/decisions/kernel/mmu.md`: D16–D21.
 
@@ -104,14 +104,6 @@
 - **Watch out**: Preserve strict `writer -> tracked -> pending` lock ordering (never acquiring `flock` inside `d->lock` or a template shard lock), and note that genuinely disjoint blocks in smaller cold-launch siblings wait for a later delta merge or teardown.
 - **Source**: 92309386
 
-### D13: On-disk `dbt-cache` eviction budget rises to `1 GiB` (`768 MiB` low-water mark)
-
-- **What**: `DbtDiskCache` raises only `MAX_CACHE_BYTES` from `512 MiB` to `1 GiB` (scaling the 3/4 eviction low-water mark to `768 MiB`) while leaving `MAX_IMAGE_BYTES` (256 MiB), `MAX_CACHE_FILES` (1024), `TEMPLATE_BYTES` (512 MiB), `TABLE_LIMIT` (786,432) and `BG_PREWARM_MAX_HOST_BYTES` (80 MiB) unchanged.
-- **Why**: A single heavy GUI app like Firefox already persists ~180–205 MiB of `.dbt` files, so two or three large apps or toolchains in one store crossed 512 MiB and caused mutual LRU eviction thrashing down to 384 MiB.
-- **Tradeoffs**: Allows up to 512 MiB more host disk usage per store (plus up to one transient pending batch before end-of-batch eviction, still bounded by `ENOSPC` fallback eviction).
-- **Watch out**: Monitor host storage pressure on low-capacity Android devices with multiple stores, and evaluate `MAX_IMAGE_BYTES` separately if a single binary ever exceeds 256 MiB per `.dbt` image.
-- **Source**: 3870be97
-
 ### D14: Cache filenames and tracking unify under file-base `DiskKey` with 512 MiB image/pending caps
 
 - **What**: `DbtDiskCache` introduces `DiskKey { dev, ino, base, ctime_ns, mtime_ns, size }` to key `DiskKey::name`, `SpaceState::attempts`, `ImportedTemplates`, `PendingQueue::{persisted,writing}`, and `FlushBatch::to_map`, raises `MAX_IMAGE_BYTES` and `MAX_PENDING_BYTES` to `512 MiB`, tracks covered spans in `Attempt::ranges`, passes per-waiter `(Weak<DbtSpace>, DbtSource)` through `AsyncTemplateLoad`, and exports disjoint same-key segments via `normalize_key_ranges` and `PersistCandidate::export`.
@@ -136,6 +128,38 @@
 - **Watch out**: If a workload pauses translation for over 4 s mid-startup before finishing initial UI rendering, late startup blocks fall into Tier 3 until the next cold run or pool reuse.
 - **Source**: 0881a88b
 
+### D17: Persistent `.dbt` caching supports Tier 2 Direct Arena alongside Tier 1 with end-to-end persistence and live-trim tests
+
+- **What**: `core/kernel/src/dbt_cache.rs` documents and tests full Tier 2 Direct Arena persistence, Tier 1/Tier 2 coexistence on the same rootfs store, and live `trim_memory` snapshot persistence with warm reload through real `Machine` (`Tier::DirectArena`) tests.
+- **Why**: Although `DbtDiskCache` already keyed files by `regs as u64` and activated for `options.tier.uses_dbt()`, Tier 2 lacked end-to-end store persistence, coexistence, and live-trim reload verification.
+- **Tradeoffs**: Running two full `Machine` guest boots adds modest runtime to `cargo test -p appine-kernel`.
+- **Watch out**: Native `appine-kernel` test runs under Android `adb shell` (default `umask 000`) must set `umask 0022` so test fixture files satisfy `read_image`'s `0o022` trust check.
+- **Source**: 96e96267
+
+### D18: `dbt_cache.rs` hardens partial-rejection reset, transient lock retries, two-stage `ENOSPC` eviction, `.tmp` sweeps, and quiescent handoff
+
+- **What**: `DbtDiskCache` resets `Attempt::installed = 0` on rejection (clearing `attempt.rejected` on `Ok`), retries `flock` on `EINTR` and re-queues drained `PendingImage` jobs on transient lock errors without latching `read_only`, reconciles `batch` and `pending.persisted` across two-stage `ENOSPC` eviction (non-batch files first), sweeps stale `.tmp` files on non-publishing locked batches, and advances `QuiescentTracker::handled_stores` via `mark_handled` only after confirmed persist spawn or an empty `!skipped_busy` snapshot.
+- **Why**: Five tracked reliability bugs previously blocked `require_base` repair after partial multi-range rejections, dropped pending jobs on transient lock failures, desynchronized `persisted` when `ENOSPC` deleted same-batch files, leaked stale `.tmp` files on non-publishing flushes, and skipped quiescent persistence after busy snapshots or failed spawns.
+- **Tradeoffs**: Locked non-publishing batches execute one `readdir` pass without per-file `fstatat` to clean stale `.tmp` files, and transient lock errors keep pending buffers resident up to `MAX_PENDING_BYTES` until the next flush.
+- **Watch out**: Persistent `thread::Builder::spawn` failures while guest tasks stay active will make `check_quiescent` retry every 4 s (`QUIESCENT_SETTLE_DURATION`) until spawning succeeds or tasks go idle.
+- **Source**: 0ce687d0
+
+### D19: `dbt_cache::tests` covers `seal_startup`, RELRO prewarm, abort retries, real OS `EACCES`, and v4 fault-table record strides
+
+- **What**: `core/kernel/src/dbt_cache.rs::tests` adds isolated end-to-end unit tests for live hot-swap `seal_startup`, `prewarm_relro_sources` dedup, `StaleGeneration`/`TemplatesAborted` non-rejection retries, and real OS `EACCES` `read_only` latching (via `0o500` directories and RAII `seteuid(65534)` when root), with `parse_disk_record_flags` reading v4 `nfault_words` at offset 38 and advancing by `4 * nfault_words + 40 * nfast_fixups`.
+- **Why**: Four production `dbt_cache.rs` code paths lacked direct unit-test coverage, and the test helper's record-flag parser needed updating to stay synchronized with `.dbt` v4's compacted 4-byte arena fault words and 40-byte fast-fixup entries.
+- **Tradeoffs**: Four isolated subprocess tests add ~639 lines to `dbt_cache.rs` (~5.3 s total `dbt_cache::tests` runtime), and `OutOfMemory`/`EROFS` share coverage through the `TemplatesAborted` and real OS `EACCES` paths.
+- **Watch out**: The root `EACCES` test depends on its RAII drop guard restoring credentials and `0o700` permissions before temp-dir cleanup, and any future `.dbt` record layout change must update `parse_disk_record_flags` alongside `dbt_disk.c`.
+- **Source**: 3fcd551e, 44172533
+
+### D20: On-disk `dbt-cache` eviction budget rises to `4 GiB` (`3 GiB` low-water mark) and `2,048` files/entries
+
+- **What**: `DbtDiskCache` raises `MAX_CACHE_BYTES` to `4 GiB` (`3 GiB` low-water mark) and raises `MAX_CACHE_FILES` and `MAX_PERSISTED_ENTRIES` to `2,048` (`1,536`-file low-water mark) in `core/kernel/src/dbt_cache.rs`, while keeping `MAX_IMAGE_BYTES` (`512 MiB`) and in-memory template limits unchanged.
+- **Why**: Heavy GUI and toolchain workloads (Firefox, Chromium, VS Code, LLVM) outgrew the `1 GiB` (`768 MiB` low-water) and `1,024`-file budget and thrashed `.dbt` files across multi-app stores.
+- **Tradeoffs**: Permits up to `4 GiB` of host disk cache per store (still bounded by `ENOSPC` eviction and Android `cacheDir` reclamation) and doubles the in-memory `PendingQueue::persisted` LRU cap to `2,048` entries.
+- **Watch out**: Low-storage devices or CLI stores outside Android's reclaimable `cacheDir` can accumulate up to `4 GiB` of `.dbt` files before eviction or `ENOSPC` triggers.
+- **Source**: 768ab333
+
 ## Superseded
 
 - ~~128 MiB `MAX_IMAGE_BYTES` and `MAX_PENDING_BYTES` caps in **D5** (ca867e02)~~ → replaced by **D6** in df62dd86 (2026-12-15)
@@ -145,3 +169,4 @@
 - ~~512 MiB `MAX_CACHE_BYTES` budget in `kernel/mmu` D19 (dd20574e)~~ → replaced by **D13** in 3870be97 (2026-12-20, cross-module predecessor in `.agents/decisions/kernel/mmu.md`)
 - ~~256 MiB `MAX_IMAGE_BYTES` and `MAX_PENDING_BYTES` caps in **D6** (df62dd86, retained in **D13**, 3870be97)~~ → replaced by **D14** in 0aaab611 (2026-12-20)
 - ~~Per-VMA `(start, len, offset)` `.dbt` filenames and exact `DiskSource` tracking keys in `kernel/mmu` D16 (b661cf60)~~ → replaced by **D14** in 0aaab611 (2026-12-20, implicit cross-module refinement in `.agents/decisions/kernel/mmu.md`)
+- ~~D13: On-disk `dbt-cache` eviction budget at `1 GiB` (`768 MiB` low-water mark) and `1,024` files (3870be97)~~ → replaced by **D20** in 768ab333 (2026-12-29)

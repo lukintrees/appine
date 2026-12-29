@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/keys"`
 >
-> Last distilled: 2026-11-26 (HEAD = 3ad68857)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on android/keys made before it was split from android/terminal keep their `android/terminal` tags and live in `.agents/decisions/android/terminal.md`: D4, D12, D14, D15 and D19–D23.
 
@@ -32,7 +32,16 @@
 - **Watch out**: Check one-shot and locked modifiers and the alternate page under device palettes.
 - **Source**: 71e94b55
 
+### D4: `ExtraKeysView.drawCenteredGlyph` optically centres single-character symbols and arrows except `` ` ``, `*`, and `^`
+
+- **What**: `ExtraKeysView.Companion` exposes a zero-allocation `drawCenteredGlyph(canvas, label)` helper with reused main-thread `Rect`s and `scrollX`/`scrollY` compensation, and `ExtraKeysView.label(...)` applies it to single-character labels except `` ` ``, `*`, and `^` (keeping those high-set punctuation glyphs and multi-character uppercase/digit labels on natural baseline `TextView` drawing).
+- **Why**: Single-character symbols and fallback-font arrows drifted vertically under default `TextView` gravity, while high-set punctuation (`` ` ``, `*`, `^`) keeps its recognizable top-aligned silhouette in borderless rows when left unshifted.
+- **Tradeoffs**: Leaving `` ` ``, `*`, and `^` on baseline makes those three `SYMBOLS` top-row keys sit higher than `$`, `=`, `\`, `&`, and `%`, and placing the helper in `ExtraKeysView.Companion` keeps it beside indicator helpers rather than moving generic `TextView` drawing into `Ui.kt`.
+- **Watch out**: Visually check single-line `scrollX` centring and top-row `SYMBOLS` rhythm across Roboto, RobotoFlex, and OEM fallback fonts on physical devices.
+- **Source**: 95072457, 2fada757
+
 ## Superseded
 
 - ~~The ! replacement for % in 7c3725c1 and the @ replacement for ^ in 718d7f26 (inherited android/terminal D15)~~ → both reverted by **D2** in d3723ec7 (2026-11-16).
 - ~~Unmodified primary color for active labels and indicators in android/terminal D20~~ → replaced by **D3** in 71e94b55 (2026-11-17), retaining indicator geometry.
+- ~~Centring `*` and `^` while excluding only `` ` `` in `ExtraKeysView.label(...)` (95072457)~~ → replaced by **D4** in 2fada757 (2026-12-27)

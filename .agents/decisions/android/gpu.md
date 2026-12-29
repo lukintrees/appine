@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/gpu"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on android/gpu made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D33, the GpuService portion of D34, the GPU/mapper portion of D45, the decoder/worker/renderer parts of D57, and D56, D58–D60, D65–D67.
 
@@ -13,8 +13,8 @@
 - **What**: `android/gpu` owns `hosts/android/src/gpu.rs`, `hosts/android/gpu/` (excluding `CMakeLists.txt`, which stays in `android/build`), and `GpuService.kt`, while pre-split decisions remain in `.agents/decisions/android/native.md`.
 - **Why**: Venus GPU bridging, virglrenderer patches, AHB dma-buf emulation, and C decoder/worker tests grew into a self-contained subsystem representing ~64.5% of the oversized `android/native` map with zero non-sweeping co-change.
 - **Tradeoffs**: Cross-boundary work touching `Native.start` wiring or EGL AHB import (`android/native`), virglrenderer build rules (`android/build`), or guest PRIME/render-node ioctls (`kernel/files`) spans two maps.
-- **Watch out**: Physical Adreno/Mali gralloc, coherency, and reverse-route behaviors remain under `To verify` in `.agents/maps/android/gpu.md`.
-- **Source**: 00d2f8df
+- **Watch out**: Physical Adreno/Mali gralloc, coherency, and reverse-route behaviors remain under `To verify` in `.agents/maps/android/gpu.md`, whose stale `not yet created; ` `See`-line marker was removed in `a1dc6e27` while preserving its `2026-12-24`/`2026-12-26` verification markers.
+- **Source**: 00d2f8df; a1dc6e27
 
 ### D2: Zero-copy GPU backing-FD extraction hardens `SCM_RIGHTS` parsing and validates host page alignment
 

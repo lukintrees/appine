@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/native"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D4 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D4 were seeded by hand from the retired design
 > doc §11 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -101,8 +101,8 @@
 - **What**: `android/native` owns runtime JNI (`lib.rs`, `Native.kt`, `MainApplication.kt`), `open-url.c`, in-process AAudio (`audio.rs`, `MicrophonePermission.kt`), and lazy EGL/GLES 3.0 Wayland display (`display.rs`, `display/*.rs`), while packaging belongs to `android/build`, instrumentation to `android/tests`, and Venus GPU/virglrenderer/AHB dma-buf emulation to `android/gpu`.
 - **Why**: Separating independently maintained subsystems kept `android/native.md` within the single-read budget after Venus GPU/dma-buf grew to ~64.5% of the map with zero non-sweeping co-change.
 - **Tradeoffs**: Cross-boundary work touching `Native.start` GPU/dma-buf wiring or `AndroidRenderer` ↔ `AndroidDisplay` AHB import reads both `android/native` and `android/gpu`, while historical pre-split decisions stay in `.agents/decisions/android/native.md`.
-- **Watch out**: Keep `display/import.rs` AHB format/layout expectations aligned with `android/gpu`'s AHB allocation rules; pre-split open debts (d9e1f0c) and hardware-dependent residuals remain under child maps and `To verify`.
-- **Source**: 12c4afa, 16ac7a2; d9e1f0c (bug list); ef7a803 (versionName 1.0.0, unrecorded); 67d40c70 (version correction); f61072f3; bd580227; 9c6c51a7; 9015b244, 8a17e4a9, 81f60bef; d053be24; 60790c14; 39e55b4b; f4140be4; 00d2f8df
+- **Watch out**: Keep `display/import.rs` AHB format/layout expectations aligned with `android/gpu`'s AHB allocation rules; the `2026-12-27` full refresh (`a1dc6e27`) updated JNI/audio/display parity and classified the unconsumed `EGL_ANDROID_native_fence_sync` probe as diagnostic logging, while further `Native.kt` or `display/import.rs` changes need targeted refreshes alongside child-map and `To verify` residuals.
+- **Source**: 12c4afa, 16ac7a2; d9e1f0c (bug list); ef7a803 (versionName 1.0.0, unrecorded); 67d40c70 (version correction); f61072f3; bd580227; 9c6c51a7; 9015b244, 8a17e4a9, 81f60bef; d053be24; 60790c14; 39e55b4b; f4140be4; 00d2f8df; a1dc6e27
 
 ### D6: libghostty-vt 1.0.0 is built offline with Zig into every Android library and shipped with its notices and sources
 - **What**: `scripts/fetch-ghostty` downloads libghostty-vt-1.0.0.tar.gz and its `-deps` tarball with pinned sha256s and runs no Zig; for Android targets build.rs runs `zig build -Demit-lib-vt -Dcpu=baseline -Doptimize=ReleaseFast --system <src>-deps` (Zig 0.17.0) with a global cache of its own in the source (`.zig-global-cache`), adds the Wuffs C directory found by pkg/wuffs's `build.zig.zon` hash to vt.c's include path, and links libghostty-vt.a, vt.c and the system's libjnigraphics into libappine.so; the notices list libghostty-vt 1.0.0, uucode (with the Unicode and Hoehrmann licences), simdutf, Highway, Wuffs, translate-c 2.0.0, Zig's compiler_rt and JetBrains Mono from copies in `android/licenses`.
@@ -212,6 +212,14 @@
 - **Tradeoffs**: Active `:venus` resyncs read `/proc/<venus_pid>/task` on the caller thread, accumulated pre-VSync work is capped at 1 s between swaps, and Tier 3 native-guest helpers stay outside the display ADPF session until dedicated `kernel/native` integration exists.
 - **Watch out**: Real-hardware PowerHAL response to `imports_retrying` escalation, API 36 `dlsym` workload hints, and `nice = -8` under OEM `RLIMIT_NICE` limits still require physical-device verification.
 - **Source**: 11984331, 6130b0d9, 6c6a266a
+
+### D73: `Native.start` accepts an optional trailing `dbtCacheDir` override for `MachineOptions`
+
+- **What**: `Native.start` and `Java_io_github_mthli_appine_Native_start` add a trailing nullable `dbtCacheDir: String? = null` parameter that forwards non-null, non-empty paths into `MachineOptions::dbt_cache_dir` while preserving the default `<store>/dbt-cache` fallback for omitted callers.
+- **Why**: Production Android launches need to place `.dbt` files under `context.cacheDir/dbt-cache` without breaking existing test callers of `Native.start`.
+- **Tradeoffs**: Expands `Native.start` to 8 JNI arguments, requiring `#[allow(clippy::too_many_arguments)]` in `hosts/android/src/lib.rs`.
+- **Watch out**: Null or empty strings silently fall back to `<store>/dbt-cache`, so production Android callers must explicitly pass `Rootfs.dbtCacheDir(this).path`.
+- **Source**: 768ab333
 
 ## Superseded
 

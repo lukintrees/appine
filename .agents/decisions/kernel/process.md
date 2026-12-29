@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/process"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D13 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D13 were seeded by hand from the retired design
 > doc §6 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -126,6 +126,19 @@
 - **D100** — Thread-local `tl_sweep::ReleasedInos` (up to 16 unique inodes inline, gated on atomic `EVICTABLE_INODES != 0`) edge-triggers unlinked tmpfs eviction in `run_post_syscall_sweeps`, so every new store-inode release path must call `note_inode_released` (363206a6)
 - **D101** — `Task::last_ro_regular_fd: Cell<Option<(i32, u64)>>` holds a non-owning per-thread hint for glibc canonical library reservations that `syscall::mem::mmap` must `.take()` and re-verify (`ino`, regular, readable, non-tmpfs, non-noexec) from `cx.fds()` (06556564)
 
+> Full text of D102–D111: `git show 988c6c0c92fe344f1fe9938d526e735b2bb1b5e5:.agents/decisions/kernel/process.md`
+
+- **D102** — Direct Arena is opt-in via `Tier::DirectArena` (`Tier::{uses_dbt,uses_direct_arena}`), allocating Direct Arena slots in `task.rs` only for Tier 2 while every `match tier` must cover `Tier::DirectArena` alongside `Tier::Dbt` (2ef5f4ed)
+- **D103** — `Tier::Native` (`uses_native()`, `uses_dbt()`, `!uses_direct_arena()`) stores per-machine `native_guest` on `Kernel`/`RunOptions`, skips initial DBT `CodeSpace` allocation for native tasks, and falls back uniformly to Tier 1 DBT (d6b72c7a)
+- **D104** — BKL-protected `ThreadGroup::native_proc` (must be updated/cleared across spawn, fork, exec, and `finish_group`), packed `TaskSync::native_host_ids`, eager `host_tid` refresh, `do_clone` `MAX_PROCS`/`killed` checks, `SYS_setregid`/multi-thread cred ID-cache sync, and off-BKL `NativeProc` drop coordinate Tier 3 lifecycle (5fbcb237)
+- **D105** — `Task::attach_native_main` and `Mm::fork_native` centralize native main-thread attach and clone setup, while `task::run` relies on `space == (None, None)` for native tasks (9702ecdc)
+- **D106** — `task::exit` scopes its BKL-held body in an inner block with `let mut k = shared.lock()` before all `Rc` locals and moves `task.native` into an outer `Send` `exiting_native` binding so every `Rc` drops under BKL while `NativeProc::drop` runs unlocked (eb21c3fe)
+- **D107** — `Machine::trim_memory` calls `native::clear_exec_cache()` right after `trim_dbt_pool()` to reclaim unused cached `ExecMemfdCache` shmem handles without affecting already-mapped running helpers (d5d4ff0a)
+- **D108** — `OverlayStatCache` invalidation checks `OpenFile::node()` for `fchmod`/`fchown` (so Store FIFOs and device nodes invalidate) and `OvlWritableMapHold::for_regular` propagates persistent-store `HostWriterState` across peer `Machine`s (keep `OvlWritableMapHold::new` `#[cfg(test)]`-only) (254f0694)
+- **D109** — `OvlMutationGuard`/`Shared::ovl_mutation_guard`, `should_skip_ovl_invalidate`, extracted `fast.rs` native-stat helpers, and shared `NATIVE_INLINE_{PATH,OUT}_MAX` unify overlay invalidation and BKL-free native stat dispatch while preserving atomic orderings and guard scopes (f29e6ad7)
+- **D110** — `Cx::write_user` short-circuits `data.is_empty()` without flushing staged inline outputs (preserving sticky `flush_fault` and VA checks; never rely on 0-byte writes as flush barriers) and `syscall::dispatch` traces syscalls after flush-fault overrides (ba3a47b7)
+- **D111** — `Cx::{try_inline_read,try_inline_write}` skips empty flushes, isolates the 4096 B copy buffer into `#[inline(never)] fn flush_staged_out_slices`, guards `Cx::unlocked` on `native_inline_active.get()`, and extracts `finalize_native_inline_io`/`is_restart_errno` in `syscall/mod.rs` (62e1521c)
+
 ## Active (full detail)
 
 ### D6: A few hot syscalls run without the BKL
@@ -150,11 +163,11 @@
 - **Source**: round 162 (`162-time-namespaces`); 16364c0
 
 ### D14: kernel/process owns task execution, dispatch, the BKL, waits and accounting
-- **What**: kernel/process owns tasks, processes, the BKL, syscall dispatch, the fast path, waits, scheduling and accounting, while bug containment, kill reports, test hooks and the BKL watchdog belong to `kernel/bug`, time and periodic checks to `kernel/time`, machine lifecycle and PID 1 to `kernel/boot`, and the existing exec, namespace, futex and credential boundaries remain.
-- **Why**: Even after five splits, `kernel/process.md` remained 42,070 B (91.3% of one read) while still carrying standalone bug-containment and BKL-watchdog files.
+- **What**: kernel/process owns tasks, processes, the BKL, syscall dispatch, the fast path, waits, scheduling and accounting (full source-verified map refresh in `a1dc6e27` covering Direct Arena dispatch, Tier 3 handoff, `OverlayStatCache`, and `Cx` inline I/O), while bug containment, kill reports, test hooks and the BKL watchdog belong to `kernel/bug`, time and periodic checks to `kernel/time`, machine lifecycle and PID 1 to `kernel/boot`, and the existing exec, namespace, futex and credential boundaries remain.
+- **Why**: Even after five splits, `kernel/process.md` remained 42,070 B (91.3% of one read) while still carrying standalone bug-containment and BKL-watchdog files, and subsequent Direct Arena, Tier 3, and fast-path additions required a full source-verified refresh (`a1dc6e27`).
 - **Tradeoffs**: Shared files (`kernel.rs`, `machine.rs`, `syscall/mod.rs`) carry explicit exceptions in `.agents/MODULES.md`, cross-boundary changes consult several maps, pre-split decisions stay here, and vDSO construction belongs to `kernel/vdso`.
-- **Watch out**: BKL acquisition and task entry/exit paths must keep updating `Hold` and calling `kernel::doing`/`done` and `bug::catch` as `kernel/bug` requires, alongside preserving `fast_sleep` handover, BKL charging and vfork freezer accounting.
-- **Source**: dd6c288, d2b1dc3, b320f8e (bug list since updated by 1459292, 4e64e74, ce8a9ce and d9e1f0c, and shortened by D29, D30, D32, D43, D44, D52, D53, D54, D61 and D63); cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5
+- **Watch out**: BKL acquisition and task entry/exit paths must keep updating `Hold` and calling `kernel::doing`/`done` and `bug::catch` as `kernel/bug` requires, alongside preserving `fast_sleep` handover, BKL charging and vfork freezer accounting, and high cross-module coupling in `task.rs` and `syscall/fast.rs` requires targeted map refreshes on future edits.
+- **Source**: dd6c288, d2b1dc3, b320f8e (bug list since updated by 1459292, 4e64e74, ce8a9ce and d9e1f0c, and shortened by D29, D30, D32, D43, D44, D52, D53, D54, D61 and D63); cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; a1dc6e27
 
 ### D38: A watchdog thread reports long BKL holds without waiting for the BKL
 - **What**: Every BKL acquisition records its holder (count, host tid, guest tid, tgid, comm, `Doing` and pc) in the cache-line `Hold`; a `bkl-watchdog` thread samples it every fifth of the threshold (10 s by default, `APPINE_BKL_WATCHDOG` in seconds, 0 off), reports a hold unchanged that long on stderr and in `Shared::stall` (which `Machine::stall` reads without the BKL), and queues end-of-hold lines in `Mutex<PendingLog>` for at most one on-demand `bkl-watchdog-log` drainer thread that acquires the BKL, writes all queued KERN_ERR records to `klog::printk` in FIFO order under `bug::catch`, and exits when empty; nothing is killed.
@@ -163,85 +176,29 @@
 - **Watch out**: Anything added to `Hold` must stay on its cache line as a plain store, a drainer blocked on an unreleased BKL holds `Arc<Shared>` until freed, a stall storm queues lines in memory while the BKL is contended, and an unending hold still blocks `Machine`'s drop.
 - **Source**: 64a6107, d20fd3c (the blocking `ended` recorded in d9e1f0c), 1e6c63a9
 
-### D102: Direct Arena is exposed as opt-in `Tier::DirectArena` (Tier 2)
+### D112: `Kernel::direct_arenas` wraps `ArenaOwners` in `Rc<RefCell<_>>`, `task::run` reloads dynamic arena windows via `SpaceAttachment`, and `trim_memory` trims idle superblocks
 
-- **What**: Add `Tier::DirectArena` alongside `Tier::uses_dbt()` and `Tier::uses_direct_arena()`, allocating Direct Arena slots in `task.rs` only for `Tier::DirectArena` while keeping `Tier::Dbt` on `mm.code_space`.
-- **Why**: Direct Arena must be an explicit opt-in execution mode rather than globally enabled on 4 KiB aarch64 hosts where it also altered Tier 0 layouts.
-- **Tradeoffs**: Expands `Tier` from two to three variants and reserves higher tier numbers (or folding into Tier 2) for future optimizing tiers.
-- **Watch out**: Ensure every `match tier` site handles `Tier::DirectArena` alongside `Tier::Dbt`.
-- **Source**: 2ef5f4ed
+- **What**: `Kernel::direct_arenas` becomes `Rc<RefCell<ArenaOwners>>`, `task::run` encapsulates attachment in `SpaceAttachment` with an in-place `now.3 != seen.3` `Dbt::set_arena` reload path for live arena growth, and `Machine::trim_memory` calls `direct_arena::trim_idle_superblocks()` off-BKL.
+- **Why**: Live buddy arena expansion inside `Mm` needs access to `ArenaOwners` without threading it through every VMA syscall, `task::run` must pick up grown `(base, size)` windows cleanly, and memory trimming must return idle secondary superblocks to the host OS.
+- **Tradeoffs**: Adds an `Rc` clone per attached Direct Arena `Mm` and a `SpaceAttachment` handoff struct in `task::run`, while keeping one primary superblock warm across `trim_idle_superblocks()` so the next `execve` avoids an immediate host `mmap`.
+- **Watch out**: Any `Mm` drop or demotion path running off-BKL would violate `Rc<RefCell<ArenaOwners>>`'s BKL-only invariant already required for all `Mm` `Rc` fields.
+- **Source**: 8351a7f3
 
-### D103: `Tier::Native` (Tier 3) tracks per-machine `native_guest` and falls back uniformly to Tier 1 DBT
+### D113: `task::run` stamps `arena_activity` lock-free, checks Tier 2 promotion on `Flow::Continue`, and `trim_memory` reclaims sleeping arenas first
 
-- **What**: Add `Tier::Native` (`uses_native() == true`, `uses_dbt() == true`, `uses_direct_arena() == false`), store per-machine `native_guest` on `Kernel` and `RunOptions`, and skip initial DBT `CodeSpace` allocation in `task.rs` for native tasks.
-- **Why**: Enabling native execution globally ignored `Kernel::tier` and unexpectedly ran native processes under explicit Tier 0, 1, or 2 selections.
-- **Tradeoffs**: Tier 3 processes that fall back on 4 KiB hosts execute on Tier 1 DBT rather than Tier 2 Direct Arena.
-- **Watch out**: Keep exhaustive `Tier` matches updated when adding tier-gated behavior.
-- **Source**: d6b72c7a
+- **What**: `task::run` stamps `generations.arena_activity` lock-free on `FastOutcome::LeftGuest` and `FastOutcome::Fallback` (zero work on `FastOutcome::InGuest`), calls `mm.maybe_promote_direct_arena` under BKL on `Flow::Continue` when `tier.uses_direct_arena() && mm.needs_arena_promotion_check()`, and `Machine::trim_memory` reclaims all sleeping Direct Arena owners under BKL before `trim_dbt_pool()` and `trim_idle_superblocks()`.
+- **Why**: Reversible arena scheduling and Tier 1-to-Tier 2 re-promotion need live execution signals without slowing the BKL-free fast path, and `trim_memory` must release sleeping arena leases before trimming DBT pools and secondary superblocks.
+- **Tradeoffs**: Adds one `Option::is_some` check on `LeftGuest`/`Fallback` (with a vDSO monotonic clock read only when `arena_activity` is present) and one inline bool/option check on `Flow::Continue` under `Tier::DirectArena`.
+- **Watch out**: Preserve `Rc` drop ordering before `Bkl::drop` in `Machine::trim_memory`'s Direct Arena reclaim path.
+- **Source**: 69b27513
 
-### D104: `ThreadGroup::native_proc`, packed `TaskSync::native_host_ids`, and off-BKL `NativeProc` drop coordinate Tier 3 lifecycle
+### D114: `task::run` gates lazy Tier 2 promotion on `!task.vfork` and passes a lazy `cpu_ns()` closure
 
-- **What**: Store BKL-protected `ThreadGroup::native_proc: Option<Arc<NativeProc>>` (cleared in `finish_group`), pack `(pid, tid)` into one `AtomicU64` (`TaskSync::native_host_ids`), refresh cloned `host_tid` eagerly on `wait_slot_req`/`RPC_VFORK_WAIT`, enforce `MAX_PROCS` and `killed`/`ptrace::event` checks in `do_clone`, sync `SYS_setregid` (143) and multi-thread cred divergence with the ID cache, skip DBT attach on native `Flow::Exec`, and drop exiting `NativeProc` handles outside the BKL.
-- **Why**: Reparenting and cross-thread lookups previously borrowed another task's thread-local `Task::native` `RefCell`, split `(pid, tid)` atomics tore, cloned teardown could reuse slots prematurely or race `CLONE_VFORK`, and `task::exit` dropped `NativeProc` under the BKL.
-- **Tradeoffs**: Maintains an additional `Arc<NativeProc>` on `ThreadGroup` that must stay synchronized across spawn, fork, exec, and group exit.
-- **Watch out**: Failing to update or clear `ThreadGroup::native_proc` on a future lifecycle transition can leave stale ID-cache updates or pin a helper after group exit.
-- **Source**: 5fbcb237
-
-### D105: `Task::attach_native_main` and `Mm::fork_native` centralize native task attach and clone setup
-
-- **What**: Add `Task::attach_native_main` in `task.rs`, switch `do_clone` in `syscall/proc.rs` to `Mm::fork_native`, and simplify `task::run`'s DBT attach where `space` is already `(None, None)` for native tasks.
-- **Why**: `Machine::spawn` and `exec` duplicated the 3-line native main-thread attach sequence and `task::run` checked `task.native_exec.get()` redundantly.
-- **Tradeoffs**: None.
-- **Watch out**: Keep `Task::attach_native_main` aligned with all fields required for native spawn, fork, and exec transitions.
-- **Source**: 9702ecdc
-
-### D106: `task::exit` scopes its BKL cleanup in an inner block so `Rc` locals drop before unlock while `NativeProc` drops unlocked
-
-- **What**: Scope the BKL-held body of `task::exit` inside an inner block with `let mut k = shared.lock()` declared before every `Rc` local and move `task.native` into an outer `exiting_native` binding inside the block so reverse-declaration drop order drops every `Rc` under the BKL while `NativeProc::drop` runs unlocked.
-- **Why**: Calling explicit `drop(k)` at the end of `task::exit` released the BKL before `vfs: Option<Rc<Vfs>>` dropped at function exit, racing non-atomic `Rc` refcounts across threads.
-- **Tradeoffs**: Adds one level of indentation in `task::exit` to structurally prevent future `Rc` locals from outliving the BKL.
-- **Watch out**: Keep `exiting_native` (`NativeThread`) `Send` so its post-BKL drop can never touch non-atomic `Rc` or `RefCell` state.
-- **Source**: eb21c3fe
-
-### D107: `Machine::trim_memory` clears `ExecMemfdCache` alongside `trim_dbt_pool`
-
-- **What**: Call `crate::native::clear_exec_cache()` immediately after `appine_engine::trim_dbt_pool()` in `Machine::trim_memory()`.
-- **Why**: `Machine::trim_memory()` previously left up to 512 MiB of cached `ExecMemfdCache` shmem `memfd`s pinned in RAM and FD tables under Android memory pressure.
-- **Tradeoffs**: Backgrounded apps repopulate sealed `memfd`s on the next `PROT_EXEC` shared-library load after a memory trim.
-- **Watch out**: Running helpers retain their own kernel VMA references to already-mapped `memfd`s, so clearing drops only unused cache handles.
-- **Source**: d5d4ff0a
-
-### D108: `OverlayStatCache` invalidation checks `OpenFile::node()` for `fchmod`/`fchown` and propagates persistent writable-map holds across machines
-
-- **What**: Gate `skip_ovl_invalidate` on `fb.node()` for `fchmod` (52) and `fchown` (55) (skipping only `None`, `Node::Pseudo`, `fb.pseudo`, or unpinned tmpfs) and extend `OvlWritableMapHold::for_regular` with an optional `Arc<HostWriterState>` entered/left for persistent-store writable `MAP_SHARED` mappings.
-- **Why**: Unconditionally skipping `fchmod`/`fchown` on non-overlay `Pipe`/`Pty`/`Render`/`Alsa*` fds left `OverlayStatCache` stale for `Node::Store` FIFOs and device nodes, and `OvlWritableMapHold` previously bypassed only the owning `Kernel`'s cache rather than peer `Machine`s sharing the same `Store`.
-- **Tradeoffs**: `fchmod`/`fchown` on Store-backed FIFOs and device nodes enter `OvlInvalidateGuard`, and persistent writable `MAP_SHARED` holds add one atomic add/sub on `HostWriterState` at map/unmap.
-- **Watch out**: Keep `OvlWritableMapHold::new` `#[cfg(test)]`-only so production callers always pass `host_writers` through `for_regular`.
-- **Source**: 254f0694
-
-### D109: `OvlMutationGuard` and extracted `fast.rs` helpers unify overlay invalidation and BKL-free native stat dispatch
-
-- **What**: Introduce `OvlMutationGuard` and `Shared::ovl_mutation_guard` in `kernel.rs`, extract `should_skip_ovl_invalidate` in `syscall/mod.rs` and private `with_valid_{read,write}`/`has_unnormalized_segments`/`matches_path_prefix`/`native_{fstat,overlay_stat,store_stat}` helpers in `fast.rs`, share `NATIVE_INLINE_{PATH,OUT}_MAX` across `task.rs` and `fast.rs`, and tighten internal visibility.
-- **Why**: Stacked PR #54 commits left duplicate RAII mutation guards in `syscall/mod.rs` and `coredump.rs`, an 85-line inline skip block, a 210-line `Fast::native_syscall`, hardcoded `256`/`512` inline buffer constants, and duplicated test fixtures.
-- **Tradeoffs**: Adds small private helper functions without changing cache semantics, invalidation rules, or module layout.
-- **Watch out**: Preserve atomic orderings and `OvlMutationGuard` scopes on any future overlay or fast-stat mutation path.
-- **Source**: f29e6ad7
-
-### D110: `Cx::write_user` skips inline flushes on 0-byte writes and `dispatch` traces syscalls after flush-fault overrides
-
-- **What**: Short-circuit `data.is_empty()` in `Cx::write_user` (preserving sticky `flush_fault` propagation and `Mm::write` VA validation without calling `flush_native_inline_out`) and move `debug::trace_syscall` after flush-fault overrides in `syscall::dispatch`.
-- **Why**: Zero-byte writes (such as `recvmsg` writing an empty `msg_name` on an unbound socketpair) prematurely flushed staged inline outputs, and syscall trace logging previously ran before late `EFAULT` overrides.
-- **Tradeoffs**: Adds a minor branch in `Cx::write_user`'s inline path to avoid unnecessary `process_vm_writev` syscalls.
-- **Watch out**: Never rely on a 0-byte `write_user` as an implicit flush barrier; call `flush_native_inline_out` or `invalidate_native_inline_io` explicitly when ordering requires it.
-- **Source**: ba3a47b7
-
-### D111: `Cx` inline I/O staging uses cold flush helpers, `native_inline_active` fast checks, and extracted `dispatch` finalization
-
-- **What**: Extract `Cx::{try_inline_read,try_inline_write}` (skipping `flush_native_inline_out` when `out_cnt == 0`), isolate the 4096 B copy buffer into `#[inline(never)] fn flush_staged_out_slices`, guard `Cx::unlocked`'s native borrow on `native_inline_active.get()`, and extract `finalize_native_inline_io` and `is_restart_errno` in `syscall/mod.rs`.
-- **Why**: `flush_native_inline_out` zeroed a 4096 B stack buffer before checking `out_cnt == 0`, `Cx::unlocked` borrowed `task.native` on DBT tasks, and `syscall::dispatch` carried an inline 44-line finalization block with duplicated `ERESTART*` matches.
-- **Tradeoffs**: Adds one `#[inline(never)]` call on non-empty flushes to eliminate 4 KiB stack zeroing on empty flushes and avoid `RefCell` borrows on DBT `Cx::unlocked`.
-- **Watch out**: Preserve flush ordering, sticky `EFAULT` propagation, and `out_cnt`/`in_cnt` invalidation semantics across future `Cx` uaccess edits.
-- **Source**: 62e1521c
+- **What**: `task::run`'s `Flow::Continue` promotion check is gated on `!cx.task.vfork.get()` and passes a lazy `|| cx.task.cpu_ns()` closure into `Mm::maybe_promote_direct_arena` so `pthread_getcpuclockid` sampling runs only after `FORK_PROMOTE_CPU_MS` elapses with fewer than `FORK_PROMOTE_EXITS` exits.
+- **Why**: Lazy fork-child promotion must trigger on syscall activity or CPU usage without promoting active `vfork` children or charging `clock_gettime` overhead to short-lived `fork + exec` children.
+- **Tradeoffs**: A pure-CPU forked child issuing no BKL syscalls waits up to `FORK_PROMOTE_TIMER_INTERVAL` (50 ms) for `direct_arena::check_maintenance` on the timer thread to promote it.
+- **Watch out**: Keep `Task::vfork` accurate across `clone(CLONE_VFORK)` and `release_mm` so `vfork` children never trigger premature promotion.
+- **Source**: 8e723fcd
 
 ## Superseded
 

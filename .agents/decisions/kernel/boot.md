@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/boot"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions made before kernel/boot was split from kernel/process retain their `kernel/process` tags in `.agents/decisions/kernel/process.md`: D9, D35, D53, the host-stop part of D30 and the host-spawn part of D43; D16 retains the process-reaping contract.
 
@@ -79,6 +79,14 @@
 - **Tradeoffs**: Adds one level of closure nesting inside `spawn_process` to eliminate fragile manual `drop(k)` error paths.
 - **Watch out**: Populate `keep_native` immediately after `spawn_and_load` succeeds so `NativeProc` stays alive until after the inner closure releases the BKL.
 - **Source**: eb21c3fe
+
+### D10: `MachineOptions::dbt_cache_dir` lets hosts override the persistent `.dbt` cache directory
+
+- **What**: `MachineOptions` adds `dbt_cache_dir: Option<PathBuf>`, and `Machine::start_kernel` resolves `options.dbt_cache_dir.clone().unwrap_or_else(|| vfs.store().dbt_cache_dir())` when initializing `Kernel::dbt_cache`.
+- **Why**: Android needs persistent `.dbt` templates stored under `context.cacheDir` while CLI runs and isolated store tests continue defaulting to `<store_dir>/dbt-cache`.
+- **Tradeoffs**: Adds one field to `MachineOptions`, requiring struct-literal callers and tests to specify `dbt_cache_dir: None`.
+- **Watch out**: Hosts overriding `dbt_cache_dir` are responsible for clearing or isolating that directory when swapping or resetting the backing rootfs store.
+- **Source**: 768ab333
 
 ## Superseded
 

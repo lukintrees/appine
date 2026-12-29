@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/native"`
 >
-> Last distilled: 2026-12-27 (HEAD = 4841bd58)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 
 ## Active
 
@@ -85,3 +85,11 @@
 - **Tradeoffs**: Adds small private helpers and 64-byte alignment on heap-allocated `Box<NativeInlineIo>` (~8.4 KiB) with no change to SHM v3 wire layout or behavior.
 - **Watch out**: Keep `ABI_*_SIZE` constants aligned with AArch64 Linux ABI structs and retain the compile-time alignment assertion on `NativeInlineIo`.
 - **Source**: 62e1521c
+
+### D11: `.agents/maps/kernel/native.md` is fully source-verified and records the compile-time `NativeSlot` size (`9728 B`)
+
+- **What**: `.agents/maps/kernel/native.md` receives a full source-verified refresh covering `ExecMemfdCache`, `--zygote` prewarmed spawning, `OverlayStatCache` fast-stat routing, and 4-slice inline I/O staging, removes the stale `(not yet created)` marker on its `See` line, and records `NativeSlot` as `9728 B` (`152 * 64 B`) matching `protocol.h` and `native.rs` compile-time assertions.
+- **Why**: Tier 3 native execution evolved substantially past its earlier map baseline and `.agents/decisions/kernel/native.md` had just been created, while an external prompt cited an outdated `9472 B` slot size that contradicted code assertions.
+- **Tradeoffs**: Overrides the `9472 B` figure from the map-refresh prompt so the architecture map reflects authoritative compile-time invariants.
+- **Watch out**: Any future change to `NativeSlot`'s `4096 B` inline input/output staging buffers must update both `protocol.h` assertions and `.agents/maps/kernel/native.md`.
+- **Source**: a1dc6e27
