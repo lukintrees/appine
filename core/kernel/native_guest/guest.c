@@ -120,6 +120,10 @@
 #define ABI_SYNC_FILE_INFO_SIZE  56u
 #define ABI_SYNC_FENCE_INFO_SIZE 80u
 
+#define AT_FDCWD            (-100)
+#define O_RDONLY            0
+#define O_CLOEXEC           02000000
+
 #define PROT_NONE           0
 #define PROT_READ           1
 #define PROT_WRITE          2
@@ -604,14 +608,16 @@ static uint32_t g_island_hi;
 /* Tracked guest VMAs: kernel-labeled / pinned GPU/audio mappings (whose munmap / MAP_FIXED
  * overwrite / mremap must notify core/kernel), MAP_SHARED ranges (which must never take
  * handle_mprotect's private anonymous copy fallback), read-only MAP_SHARED memfds whose
- * mprotect(PROT_WRITE) must fail with -EACCES (VA_FLAG_NO_WRITE), and writable MAP_SHARED
- * overlay/tmpfs hold_ids (tracked independently of guest VA reuse). */
+ * mprotect(PROT_WRITE) must fail with -EACCES (VA_FLAG_NO_WRITE), anonymous-backed file/ELF
+ * mappings whose MREMAP_DONTUNMAP must duplicate rather than zero-fill old_addr
+ * (VA_FLAG_FILE_ANON), and writable MAP_SHARED overlay/tmpfs hold_ids. */
 #define TRACKED_VA_CAP    4096
 #define RELEASED_HOLD_CAP TRACKED_VA_CAP
-#define VA_FLAG_TRACKED  (1u << 0)
-#define VA_FLAG_PINNED   (1u << 1)
-#define VA_FLAG_SHARED   (1u << 2)
-#define VA_FLAG_NO_WRITE (1u << 3)
+#define VA_FLAG_TRACKED   (1u << 0)
+#define VA_FLAG_PINNED    (1u << 1)
+#define VA_FLAG_SHARED    (1u << 2)
+#define VA_FLAG_NO_WRITE  (1u << 3)
+#define VA_FLAG_FILE_ANON (1u << 4)
 struct TrackedVa {
     uint64_t start;
     uint64_t end;
@@ -864,24 +870,249 @@ static void island_slot_write_locked(struct FastIsland *isl,
 
 /* ---- Guest VA allocator (< 256 GiB) ---- */
 static void free_va_record_locked(uint64_t addr, uint64_t len) {
-    if (len == 0 || addr < NATIVE_MMAP_FLOOR || addr + len > NATIVE_MMAP_TOP) return;
-    /* Coalesce with existing entry if adjacent */
-    for (uint32_t i = 0; i < g_free_va_cnt; i++) {
-        if (g_free_va[i].start + g_free_va[i].len == addr) {
-            g_free_va[i].len += len;
-            return;
+    if (len == 0) return;
+    uint64_t end = (len > UINT64_MAX - addr) ? UINT64_MAX : addr + len;
+    uint64_t lo = addr < NATIVE_MMAP_FLOOR ? NATIVE_MMAP_FLOOR : addr;
+    uint64_t hi = end > NATIVE_MMAP_TOP ? NATIVE_MMAP_TOP : end;
+    if (hi <= lo) return;
+
+    /* Two-sided coalescing: absorb every adjacent or overlapping entry. */
+    for (uint32_t i = 0; i < g_free_va_cnt; ) {
+        uint64_t es = g_free_va[i].start;
+        uint64_t ee = es + g_free_va[i].len;
+        if (ee >= lo && es <= hi) {
+            if (es < lo) lo = es;
+            if (ee > hi) hi = ee;
+            g_free_va[i] = g_free_va[g_free_va_cnt - 1];
+            g_free_va_cnt--;
+            continue;
         }
-        if (addr + len == g_free_va[i].start) {
-            g_free_va[i].start = addr;
-            g_free_va[i].len += len;
-            return;
-        }
+        i++;
     }
+
+    uint64_t new_len = hi - lo;
     if (g_free_va_cnt < FREE_VA_CAP) {
-        g_free_va[g_free_va_cnt].start = addr;
-        g_free_va[g_free_va_cnt].len = len;
+        g_free_va[g_free_va_cnt].start = lo;
+        g_free_va[g_free_va_cnt].len = new_len;
         g_free_va_cnt++;
+        return;
     }
+
+    /* Table full: replace the smallest entry if this freed region is larger. */
+    uint32_t min_idx = 0;
+    uint64_t min_len = g_free_va[0].len;
+    for (uint32_t i = 1; i < g_free_va_cnt; i++) {
+        if (g_free_va[i].len < min_len) {
+            min_len = g_free_va[i].len;
+            min_idx = i;
+        }
+    }
+    if (new_len > min_len) {
+        g_free_va[min_idx].start = lo;
+        g_free_va[min_idx].len = new_len;
+    }
+}
+
+/* Remove [addr, addr + len) from g_free_va (splitting entries when carving from the middle). */
+static void free_va_consume_locked(uint64_t addr, uint64_t len) {
+    if (len == 0 || g_free_va_cnt == 0) return;
+    uint64_t end = (len > UINT64_MAX - addr) ? UINT64_MAX : addr + len;
+    if (end <= NATIVE_MMAP_FLOOR || addr >= NATIVE_MMAP_TOP) return;
+    /* Defer inserting any middle-split tail until after the loop so swap-remove/eviction in
+     * free_va_record_locked cannot shift or overwrite entries while iterating. */
+    uint64_t split_start = 0;
+    uint64_t split_len = 0;
+    for (uint32_t i = 0; i < g_free_va_cnt; ) {
+        uint64_t es = g_free_va[i].start;
+        uint64_t ee = es + g_free_va[i].len;
+        if (ee <= addr || es >= end) {
+            i++;
+            continue;
+        }
+        if (addr <= es && end >= ee) {
+            g_free_va[i] = g_free_va[g_free_va_cnt - 1];
+            g_free_va_cnt--;
+            continue;
+        }
+        if (addr <= es) {
+            g_free_va[i].start = end;
+            g_free_va[i].len = ee - end;
+            i++;
+        } else if (end >= ee) {
+            g_free_va[i].len = addr - es;
+            i++;
+        } else {
+            g_free_va[i].len = addr - es;
+            split_start = end;
+            split_len = ee - end;
+            i++;
+        }
+    }
+    if (split_len > 0) {
+        free_va_record_locked(split_start, split_len);
+    }
+}
+
+static inline int parse_hex_nibble(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+/* Streams host /proc/self/maps line-by-line (zero heap allocation, arbitrary line length) and
+ * invokes `cb(start, end, prot, ctx)` for every VMA until EOF or `cb` returns non-zero.
+ * Returns 0 on success or -1 if /proc/self/maps could not be opened. */
+static int scan_proc_self_maps_locked(int (*cb)(uint64_t start, uint64_t end, uint32_t prot,
+                                                void *ctx),
+                                      void *ctx) {
+    long mfd = sc4(SYS_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    if (mfd < 0) return -1;
+
+    int state = 0; /* 0=start hex, 1=end hex, 2=perms (rwx), 3=skip to '\n' */
+    uint64_t cur_start = 0;
+    uint64_t cur_end = 0;
+    int perm_idx = 0;
+    uint32_t perm_bits = 0;
+    int stop = 0;
+    char buf[4096];
+
+    while (!stop) {
+        long n = sc3(SYS_read, mfd, (long)buf, (long)sizeof(buf));
+        if (n == -EINTR) continue;
+        if (n <= 0) break;
+        for (long i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)buf[i];
+            if (state == 0) {
+                int nib = parse_hex_nibble(c);
+                if (nib >= 0) {
+                    cur_start = (cur_start << 4) | (uint64_t)nib;
+                } else if (c == '-') {
+                    cur_end = 0;
+                    state = 1;
+                } else if (c == '\n') {
+                    cur_start = 0;
+                } else {
+                    state = 3;
+                }
+            } else if (state == 1) {
+                int nib = parse_hex_nibble(c);
+                if (nib >= 0) {
+                    cur_end = (cur_end << 4) | (uint64_t)nib;
+                } else if (c == ' ') {
+                    perm_idx = 0;
+                    perm_bits = 0;
+                    state = 2;
+                } else {
+                    state = (c == '\n') ? 0 : 3;
+                    if (state == 0) cur_start = 0;
+                }
+            } else if (state == 2) {
+                if (perm_idx == 0 && c == 'r') perm_bits |= PROT_READ;
+                else if (perm_idx == 1 && c == 'w') perm_bits |= PROT_WRITE;
+                else if (perm_idx == 2 && c == 'x') perm_bits |= PROT_EXEC;
+                perm_idx++;
+                if (perm_idx >= 3 || c == ' ' || c == '\n') {
+                    if (cb(cur_start, cur_end, perm_bits, ctx) != 0) {
+                        stop = 1;
+                        break;
+                    }
+                    state = (c == '\n') ? 0 : 3;
+                    if (state == 0) cur_start = 0;
+                }
+            } else if (c == '\n') {
+                cur_start = 0;
+                state = 0;
+            }
+        }
+    }
+    sc1(SYS_close, mfd);
+    return 0;
+}
+
+static uint64_t preferred_mmap_align(uint64_t aligned_len) {
+    if (aligned_len >= (2ULL << 20)) {
+        if ((aligned_len & (aligned_len - 1ULL)) == 0) {
+            uint64_t cap = 16ULL << 30;
+            return aligned_len <= cap ? aligned_len : cap;
+        }
+        return 2ULL << 20;
+    }
+    return g_page_size;
+}
+
+struct MapsGapCtx {
+    uint64_t aligned_len;
+    uint64_t align;
+    uint64_t cursor;
+    uint64_t best_aligned;
+    uint64_t best_unaligned;
+};
+
+static void record_maps_gap_candidate(uint64_t gap_lo, uint64_t gap_hi, struct MapsGapCtx *ctx) {
+    if (gap_hi <= gap_lo || gap_hi - gap_lo < ctx->aligned_len) return;
+    if (ctx->align > g_page_size) {
+        uint64_t cand = (gap_hi - ctx->aligned_len) & ~(ctx->align - 1ULL);
+        if (cand >= gap_lo && cand > ctx->best_aligned &&
+            !overlaps_protected_va_locked(cand, ctx->aligned_len)) {
+            ctx->best_aligned = cand;
+        }
+    }
+    uint64_t cand = (gap_hi - ctx->aligned_len) & ~g_page_mask;
+    if (cand >= gap_lo && cand > ctx->best_unaligned &&
+        !overlaps_protected_va_locked(cand, ctx->aligned_len)) {
+        ctx->best_unaligned = cand;
+    }
+}
+
+static int maps_gap_scan_cb(uint64_t start, uint64_t end, uint32_t prot, void *arg) {
+    (void)prot;
+    struct MapsGapCtx *ctx = (struct MapsGapCtx *)arg;
+    if (start >= NATIVE_MMAP_TOP) return 1;
+    if (end > NATIVE_MMAP_FLOOR) {
+        uint64_t gap_hi = start < NATIVE_MMAP_TOP ? start : NATIVE_MMAP_TOP;
+        if (gap_hi > ctx->cursor) {
+            record_maps_gap_candidate(ctx->cursor, gap_hi, ctx);
+        }
+        if (end > ctx->cursor) ctx->cursor = end;
+        if (ctx->cursor >= NATIVE_MMAP_TOP) return 1;
+    }
+    return 0;
+}
+
+/* Exact free-gap fallback: scans host /proc/self/maps within [NATIVE_MMAP_FLOOR, NATIVE_MMAP_TOP)
+ * so large aligned cages (e.g. Chromium V8/PartitionAlloc/Oilpan) never fail with -ENOMEM while a
+ * sufficiently large contiguous gap exists. */
+static long map_guest_region_via_proc_maps_locked(uint64_t aligned_len, uint64_t align,
+                                                  uint32_t prot, uint32_t base_flags,
+                                                  int fd, uint64_t off) {
+    struct MapsGapCtx ctx = {
+        .aligned_len = aligned_len,
+        .align = align,
+        .cursor = NATIVE_MMAP_FLOOR,
+        .best_aligned = 0,
+        .best_unaligned = 0,
+    };
+    if (scan_proc_self_maps_locked(maps_gap_scan_cb, &ctx) != 0) return -ENOMEM;
+
+    if (ctx.cursor < NATIVE_MMAP_TOP) {
+        record_maps_gap_candidate(ctx.cursor, NATIVE_MMAP_TOP, &ctx);
+    }
+
+    uint64_t tries[2] = { ctx.best_aligned, ctx.best_unaligned };
+    for (int t = 0; t < 2; t++) {
+        uint64_t cand = tries[t];
+        if (cand == 0) continue;
+        if (t == 1 && cand == tries[0]) continue;
+        long r = sc6(SYS_mmap, (long)cand, (long)aligned_len, (long)prot,
+                     (long)base_flags, (long)fd, (long)off);
+        if (r == (long)cand) {
+            free_va_consume_locked(cand, aligned_len);
+            return r;
+        }
+        if (r != -EEXIST) return r;
+    }
+    return -ENOMEM;
 }
 
 static void islands_cleanup_on_munmap_locked(uint64_t start, uint64_t len) {
@@ -916,8 +1147,10 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
         if (overlaps_protected_va_locked(hint, aligned_len)) {
             return -ENOMEM;
         }
-        return sc6(SYS_mmap, (long)hint, (long)aligned_len, (long)prot,
-                   (long)flags, (long)fd, (long)off);
+        long r = sc6(SYS_mmap, (long)hint, (long)aligned_len, (long)prot,
+                     (long)flags, (long)fd, (long)off);
+        if (r == (long)hint) free_va_consume_locked(hint, aligned_len);
+        return r;
     }
 
     /* 2. Respect non-zero hint if inside safe guest window */
@@ -929,21 +1162,39 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
             !overlaps_protected_va_locked(h, aligned_len)) {
             long r = sc6(SYS_mmap, (long)h, (long)aligned_len, (long)prot,
                          (long)base_flags, (long)fd, (long)off);
-            if (r == (long)h) return r;
+            if (r == (long)h) {
+                free_va_consume_locked(h, aligned_len);
+                return r;
+            }
         }
     }
 
-    /* 3. Try reusing a freed VA range */
-    for (uint32_t i = 0; i < g_free_va_cnt; i++) {
-        if (g_free_va[i].len >= aligned_len) {
-            uint64_t va = g_free_va[i].start + g_free_va[i].len - aligned_len;
+    uint64_t align = preferred_mmap_align(aligned_len);
+
+    /* 3. Try reusing a freed VA range (prefer natural alignment first, then page alignment) */
+    for (int pass = 0; pass < (align > g_page_size ? 2 : 1); pass++) {
+        uint64_t use_align = (pass == 0) ? align : g_page_size;
+        for (uint32_t i = 0; i < g_free_va_cnt; i++) {
+            uint64_t es = g_free_va[i].start;
+            uint64_t ee = es + g_free_va[i].len;
+            if (ee - es < aligned_len) continue;
+            uint64_t va = (ee - aligned_len) & ~(use_align - 1ULL);
+            if (va < es) continue;
             long r = sc6(SYS_mmap, (long)va, (long)aligned_len, (long)prot,
                          (long)base_flags, (long)fd, (long)off);
             if (r == (long)va) {
-                g_free_va[i].len -= aligned_len;
-                if (g_free_va[i].len == 0) {
-                    g_free_va[i] = g_free_va[g_free_va_cnt - 1];
-                    g_free_va_cnt--;
+                uint64_t tail = ee - (va + aligned_len);
+                if (va == es) {
+                    if (tail == 0) {
+                        g_free_va[i] = g_free_va[g_free_va_cnt - 1];
+                        g_free_va_cnt--;
+                    } else {
+                        g_free_va[i].start = va + aligned_len;
+                        g_free_va[i].len = tail;
+                    }
+                } else {
+                    g_free_va[i].len = va - es;
+                    if (tail > 0) free_va_record_locked(va + aligned_len, tail);
                 }
                 return r;
             }
@@ -959,9 +1210,9 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
     }
 
     /* 4. Top-down bump cursor with wrap-around retry */
-    uint64_t align = (aligned_len >= (2ULL << 20)) ? (2ULL << 20) : g_page_size;
+    int max_tries = (aligned_len >= (16ULL << 20)) ? 64 : 4096;
     for (int wrap = 0; wrap < 2; wrap++) {
-        for (int tries = 0; tries < 4096; tries++) {
+        for (int tries = 0; tries < max_tries; tries++) {
             if (g_mmap_cursor < NATIVE_MMAP_FLOOR + aligned_len) break;
             uint64_t cand = (g_mmap_cursor - aligned_len) & ~(align - 1ULL);
             if (cand < NATIVE_MMAP_FLOOR) break;
@@ -969,19 +1220,24 @@ static long map_guest_region_locked(uint64_t hint, uint64_t len, uint32_t prot,
                          (long)base_flags, (long)fd, (long)off);
             if (r == (long)cand) {
                 g_mmap_cursor = cand;
+                free_va_consume_locked(cand, aligned_len);
                 return r;
             }
             if (r == -EEXIST) {
                 uint64_t step = aligned_len > (64ULL << 10) ? aligned_len : (64ULL << 10);
-                if (cand <= NATIVE_MMAP_FLOOR + step) break;
-                g_mmap_cursor = cand - (step - aligned_len);
+                if (step > (64ULL << 20)) step = 64ULL << 20;
+                uint64_t next_cur = cand + aligned_len;
+                if (next_cur <= NATIVE_MMAP_FLOOR + step) break;
+                g_mmap_cursor = next_cur - step;
                 continue;
             }
             return r;
         }
         g_mmap_cursor = NATIVE_MMAP_TOP;
     }
-    return -ENOMEM;
+
+    /* 5. Exact /proc/self/maps free-gap scan fallback */
+    return map_guest_region_via_proc_maps_locked(aligned_len, align, prot, base_flags, fd, off);
 }
 
 /* ---- Control socket helpers (SCM_RIGHTS) ---- */
@@ -1689,10 +1945,16 @@ static long map_fd_anon_exec_locked(int recv_fd, uint64_t addr, uint64_t mlen,
         free_va_record_locked((uint64_t)map_res, mlen);
         return mp;
     }
-    if (tflags != 0) {
-        *overwritten_tracked_out |= tracked_va_add_locked((uint64_t)map_res, mlen, tflags, 0);
-    }
+    tflags |= VA_FLAG_FILE_ANON;
+    *overwritten_tracked_out |= tracked_va_add_locked((uint64_t)map_res, mlen, tflags, 0);
     return map_res;
+}
+
+static void latch_memfd_exec_blocked(void) {
+    __atomic_store_n(&g_shm->hdr.memfd_exec_blocked, 1u, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&g_memfd_exec_blocked, 1u, __ATOMIC_RELAXED) == 0) {
+        debug_err("appine_native_guest: memfd PROT_EXEC denied by SELinux, using anon fallback\n");
+    }
 }
 
 /* Executes ACT_MAP_FD: receives 1 FD over ctrl_sock, maps it into guest VA (< 256 GiB),
@@ -1767,12 +2029,7 @@ static long handle_act_map_fd(struct NativeSlot *slot, uint32_t aux_u32, uint64_
             tried_direct &&
             (map_res == -EACCES || (map_res == -EPERM && (flags & MAP_LOCKED) == 0));
         if (!tried_direct || selinux_denied) {
-            if (selinux_denied) {
-                __atomic_store_n(&g_shm->hdr.memfd_exec_blocked, 1u, __ATOMIC_RELEASE);
-                if (__atomic_exchange_n(&g_memfd_exec_blocked, 1u, __ATOMIC_RELAXED) == 0) {
-                    debug_err("appine_native_guest: memfd PROT_EXEC denied by SELinux, using anon fallback\n");
-                }
-            }
+            if (selinux_denied) latch_memfd_exec_blocked();
             map_res = map_fd_anon_exec_locked(recv_fd, addr, mlen, mlen, 0, prot, flags, tflags,
                                               0, overwritten_tracked_out);
         } else {
@@ -2583,6 +2840,9 @@ static long handle_mprotect(struct ThreadCtx *tctx, uint64_t addr, uint64_t len,
             memcpy((void *)(uintptr_t)addr, (const void *)tmp, (size_t)alen);
             clear_icache(addr, alen);
             r = sc3(SYS_mprotect, (long)addr, (long)alen, (long)p);
+            if (r == 0) {
+                tracked_va_add_locked(addr, alen, VA_FLAG_FILE_ANON, 0);
+            }
         }
         sc2(SYS_munmap, tmp, (long)alen);
         lock_release(&g_mem_lock);
@@ -2618,9 +2878,132 @@ static long handle_brk(uint64_t req) {
     return cur;
 }
 
+/* Returns 1 if [start, start + len) overlaps any executable segment patched for Fast-SVC. */
+static int overlaps_fast_island_seg_locked(uint64_t start, uint64_t len) {
+    if (len == 0) return 0;
+    uint64_t end = start + len;
+    uint32_t hi = g_island_hi;
+    for (uint32_t i = 0; i < hi; i++) {
+        if (g_islands[i].island_va != 0 &&
+            ranges_overlap(start, end, g_islands[i].seg_start, g_islands[i].seg_end)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+struct MapsProtCtx {
+    uint64_t addr;
+    uint32_t prot;
+};
+
+static int maps_prot_scan_cb(uint64_t start, uint64_t end, uint32_t prot, void *arg) {
+    struct MapsProtCtx *ctx = (struct MapsProtCtx *)arg;
+    if (start > ctx->addr) return 1;
+    if (ctx->addr >= start && ctx->addr < end) {
+        ctx->prot = prot;
+        return 1;
+    }
+    return 0;
+}
+
+/* Queries current host prot flags (PROT_READ|PROT_WRITE|PROT_EXEC) for the VMA containing `addr`
+ * by scanning /proc/self/maps. Falls back to PROT_READ|PROT_EXEC if /proc/self/maps is unreadable. */
+static uint32_t query_proc_maps_prot_locked(uint64_t addr) {
+    struct MapsProtCtx ctx = { .addr = addr, .prot = PROT_READ | PROT_EXEC };
+    scan_proc_self_maps_locked(maps_prot_scan_cb, &ctx);
+    return ctx.prot;
+}
+
+/* Emulates Linux 5.13+ file-backed MREMAP_DONTUNMAP on VA_FLAG_FILE_ANON mappings (boot ELF
+ * segments and SELinux PROT_EXEC fallbacks) by copying into a scratch mapping, applying final
+ * protections before atomically moving onto dst, and leaving old_addr intact. Caller holds
+ * g_mem_lock. */
+static long mremap_file_anon_dontunmap_locked(struct ThreadCtx *tctx, uint64_t old_addr,
+                                              uint64_t old_len, uint64_t new_len, uint64_t flags,
+                                              uint64_t new_addr, int old_pinned, int old_tracked,
+                                              uint32_t keep_flags, uint64_t old_hold_id,
+                                              struct KernelUnmapList *unmaps) {
+    if ((flags & MREMAP_MAYMOVE) == 0 || old_len == 0 || old_len != new_len ||
+        old_pinned || overlaps_fast_island_seg_locked(old_addr, old_len)) {
+        return -EINVAL;
+    }
+
+    uint64_t dst = 0;
+    int allocated_dst = 0;
+    if (flags & MREMAP_FIXED) {
+        if (!is_page_aligned(new_addr) ||
+            ranges_overlap(old_addr, old_addr + old_len, new_addr, new_addr + new_len)) {
+            return -EINVAL;
+        }
+        if (!in_guest_va(new_addr, new_len) || overlaps_protected_va_locked(new_addr, new_len)) {
+            return -ENOMEM;
+        }
+        dst = new_addr;
+    } else {
+        long rdst = map_guest_region_locked(0, new_len, PROT_NONE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (rdst < 0) return rdst;
+        dst = (uint64_t)rdst;
+        allocated_dst = 1;
+    }
+
+    uint32_t dst_prot = query_proc_maps_prot_locked(old_addr);
+    long err = -ENOMEM;
+    long tmp = sc6(SYS_mmap, 0, (long)new_len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tmp < 0) {
+        err = tmp;
+        goto fail_dst;
+    }
+    if (safe_copy_from_guest(tctx, (void *)tmp,
+                             (const void *)(uintptr_t)old_addr, (size_t)new_len) < 0) {
+        err = -EFAULT;
+        goto fail_tmp;
+    }
+    if ((dst_prot & PROT_EXEC) != 0) {
+        clear_icache((uint64_t)tmp, new_len);
+    }
+    if (dst_prot != (PROT_READ | PROT_WRITE)) {
+        long mp = sc3(SYS_mprotect, tmp, (long)new_len, (long)dst_prot);
+        if (mp < 0) {
+            err = mp;
+            goto fail_tmp;
+        }
+    }
+    long mv = sc6(SYS_mremap, tmp, (long)new_len, (long)new_len,
+                  (long)(MREMAP_MAYMOVE | MREMAP_FIXED), (long)dst, 0);
+    if (mv != (long)dst) {
+        err = (mv < 0) ? mv : -ENOMEM;
+        goto fail_tmp;
+    }
+
+    free_va_consume_locked(dst, new_len);
+    release_guest_range_locked(dst, new_len, 0,
+                               old_tracked ? (struct KernelUnmapList *)0 : unmaps);
+    if (keep_flags != 0 || old_hold_id != 0) {
+        tracked_va_add_locked(dst, new_len, keep_flags, old_hold_id);
+    }
+    if (old_tracked) {
+        unmap_list_set_mremap_locked(unmaps, old_addr, old_len, new_len,
+                                     flags | MREMAP_FIXED, dst);
+    }
+    return (long)dst;
+
+fail_tmp:
+    sc2(SYS_munmap, tmp, (long)new_len);
+fail_dst:
+    if (allocated_dst) {
+        sc2(SYS_munmap, (long)dst, (long)new_len);
+        free_va_record_locked(dst, new_len);
+    }
+    return err;
+}
+
 /* ---- Helper-local mremap ---- */
-static long handle_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_size,
-                          uint64_t flags, uint64_t new_addr, struct KernelUnmapList *unmaps) {
+static long handle_mremap(struct ThreadCtx *tctx, uint64_t old_addr, uint64_t old_size,
+                          uint64_t new_size, uint64_t flags, uint64_t new_addr,
+                          struct KernelUnmapList *unmaps) {
     if (!is_page_aligned(old_addr)) return -EINVAL;
     if (old_size >= NATIVE_GUEST_VA_LIMIT) return -EFAULT;
     uint64_t old_len = page_up(old_size);
@@ -2641,11 +3024,21 @@ static long handle_mremap(uint64_t old_addr, uint64_t old_size, uint64_t new_siz
     int old_pinned = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_PINNED);
     int old_tracked = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_TRACKED);
     int old_no_write = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_NO_WRITE);
+    int old_file_anon = tracked_va_has_flag_locked(old_addr, check_len, VA_FLAG_FILE_ANON);
     uint64_t old_hold_id = tracked_va_hold_id_locked(old_addr, check_len);
     uint32_t keep_flags = (old_shared ? VA_FLAG_SHARED : 0u) |
                           (old_tracked ? VA_FLAG_TRACKED : 0u) |
                           (old_pinned ? VA_FLAG_PINNED : 0u) |
-                          (old_no_write ? VA_FLAG_NO_WRITE : 0u);
+                          (old_no_write ? VA_FLAG_NO_WRITE : 0u) |
+                          (old_file_anon ? VA_FLAG_FILE_ANON : 0u);
+
+    if ((flags & MREMAP_DONTUNMAP) != 0 && old_file_anon) {
+        long r = mremap_file_anon_dontunmap_locked(tctx, old_addr, old_len, new_len, flags,
+                                                   new_addr, old_pinned, old_tracked, keep_flags,
+                                                   old_hold_id, unmaps);
+        lock_release(&g_mem_lock);
+        return r;
+    }
 
     if (flags & MREMAP_FIXED) {
         if (!is_page_aligned(new_addr)) {
@@ -2866,7 +3259,7 @@ static int try_local_syscall(struct ThreadCtx *tctx, uint64_t nr,
     }
 
     if (nr == SYS_mremap) {
-        *ret_out = (uint64_t)handle_mremap(a0, a1, a2, a3, a4, unmaps);
+        *ret_out = (uint64_t)handle_mremap(tctx, a0, a1, a2, a3, a4, unmaps);
         return 1;
     }
 
@@ -3275,6 +3668,30 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
 
     /* Preserve bytes from a preceding PT_LOAD if two or more segments share a host page. */
     int shares_first = (seg_start < *prev_seg_end && seg_start + g_page_size == *prev_seg_end);
+
+    /* Fast zero-copy direct mmap for isolated read-only / sealed-exec-memfd PT_LOAD segments:
+     * shares physical RAM across multi-process binaries (Chromium/VS Code/Firefox) instead of
+     * duplicating 200+ MiB of anonymous RAM per process. Falls back cleanly to anonymous pread
+     * if SELinux denies memfd PROT_EXEC. */
+    if ((msg->aux0 & BOOT_MAP_FLAG_DIRECT) != 0 && !shares_first && nfds == 1 && recv_fd >= 0 &&
+        is_page_aligned(msg->vaddr) && is_page_aligned(msg->file_off)) {
+        uint32_t dprot = msg->prot & 7u;
+        int is_exec_mfd = (msg->aux0 & BOOT_MAP_FLAG_EXEC_MEMFD) != 0;
+        int try_direct = !is_exec_mfd || !__atomic_load_n(&g_memfd_exec_blocked, __ATOMIC_RELAXED);
+        if (try_direct) {
+            long m = sc6(SYS_mmap, (long)seg_start, (long)seg_len, (long)dprot,
+                         MAP_PRIVATE | MAP_FIXED, recv_fd, (long)msg->file_off);
+            if (m == (long)seg_start) {
+                *prev_seg_prot = dprot;
+                *prev_seg_end = seg_end;
+                return 0;
+            }
+            if (is_exec_mfd && (m == -EACCES || m == -EPERM)) {
+                latch_memfd_exec_blocked();
+            }
+        }
+    }
+
     int32_t st = 0;
     if (shares_first) {
         long mp = sc3(SYS_mprotect, (long)seg_start, (long)g_page_size, PROT_READ | PROT_WRITE);
@@ -3301,6 +3718,9 @@ static int32_t boot_map_seg(const struct BootMsg *msg, int *recv_fd_ptr, int nfd
     }
     if (st != 0) {
         return st;
+    }
+    if (msg->filesz > 0) {
+        tracked_va_add_locked(seg_start, seg_len, VA_FLAG_FILE_ANON, 0);
     }
 
     uint32_t prot = msg->prot & 7u;

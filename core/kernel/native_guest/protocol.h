@@ -18,7 +18,7 @@
 
 #define NATIVE_ET_DYN_BASE      0x0400000000ULL /* 16 GiB */
 #define NATIVE_MMAP_TOP         0x3700000000ULL /* 220 GiB */
-#define NATIVE_MMAP_FLOOR       0x1000000000ULL /* 64 GiB */
+#define NATIVE_MMAP_FLOOR       0x0800000000ULL /* 32 GiB */
 #define NATIVE_INTERP_BASE      0x3800000000ULL /* 224 GiB */
 #define NATIVE_STACK_TOP        0x3ff0000000ULL /* ~255.75 GiB */
 #define NATIVE_STACK_SIZE       0x0000800000ULL /* 8 MiB */
@@ -71,7 +71,9 @@
 #define FORK_RESUME_SET_TLS     (1u << 1)
 
 /* BOOT_CMD_GO / BOOT_CMD_MAP_SEG flag bits */
-#define BOOT_GO_FLAG_FAST_SVC   (1u << 0)
+#define BOOT_GO_FLAG_FAST_SVC    (1u << 0)
+#define BOOT_MAP_FLAG_DIRECT     (1u << 1)
+#define BOOT_MAP_FLAG_EXEC_MEMFD (1u << 2)
 
 /* Bootstrap commands over ctrl_sock (before seccomp is armed) */
 #define BOOT_CMD_MAP_SEG        1u

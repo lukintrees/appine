@@ -991,6 +991,195 @@ __attribute__((noreturn)) void _start(void) {
 }
 
 #[test]
+fn tier3_large_va_cages_and_file_anon_mremap_dontunmap() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_large_va_cages_and_file_anon_mremap_dontunmap: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_va_mremap.so");
+    let (_, guest_src_base) = output("tier3_va_mremap_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_va_mremap_bin");
+    let (_, store_dir) = output("tier3_va_mremap_store");
+    let (_, empty_dir) = output("tier3_va_mremap_empty");
+    let (_, tar_base) = output("tier3_va_mremap_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) void _start(void) {
+    const uint64_t gib = 1ULL << 30;
+    const uint64_t va_limit = 0x4000000000ULL;
+    const uint64_t pg = 65536ULL; /* compatible with both 4 KiB and 16 KiB hosts */
+
+    /* 1. Multi-GiB Chromium/V8/PartitionAlloc/Oilpan-style VA reservations + fragmentation. */
+    long p1 = sc6(222, 0, (long)(16ULL * gib), 0 /* PROT_NONE */, 0x4022 /* PRIVATE|ANON|NORESERVE */, -1, 0);
+    if (p1 < 0 || (uint64_t)p1 + 16ULL * gib > va_limit) sc6(94, 10, 0, 0, 0, 0, 0);
+    if (((uint64_t)p1 & (16ULL * gib - 1ULL)) != 0) sc6(94, 11, 0, 0, 0, 0, 0);
+
+    long p2 = sc6(222, 0, (long)(16ULL * gib), 0, 0x4022, -1, 0);
+    if (p2 < 0 || (uint64_t)p2 + 16ULL * gib > va_limit) sc6(94, 12, 0, 0, 0, 0, 0);
+
+    /* Interleave small pins and a large trimmed allocation to fragment cursor & g_free_va. */
+    long pin1 = sc6(222, 0, (long)pg, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (pin1 < 0) sc6(94, 13, 0, 0, 0, 0, 0);
+
+    long p3 = sc6(222, 0, (long)(20ULL * gib), 0, 0x4022, -1, 0);
+    if (p3 < 0 || (uint64_t)p3 + 20ULL * gib > va_limit) sc6(94, 14, 0, 0, 0, 0, 0);
+
+    /* Free part of p3 to exercise coalescing, then request 32 GiB - pg (matching Oilpan
+     * CagedHeap) while pins and other pools remain mapped. */
+    if (sc6(215, p3, (long)(4ULL * gib), 0, 0, 0, 0) != 0) sc6(94, 15, 0, 0, 0, 0, 0);
+    long p4 = sc6(222, 0, (long)(16ULL * gib), 0, 0x4022, -1, 0);
+    if (p4 < 0 || (uint64_t)p4 + 16ULL * gib > va_limit) sc6(94, 16, 0, 0, 0, 0, 0);
+
+    long oilpan = sc6(222, 0, (long)(32ULL * gib - pg), 0, 0x4022, -1, 0);
+    if (oilpan < 0 || (uint64_t)oilpan + (32ULL * gib - pg) > va_limit) sc6(94, 17, 0, 0, 0, 0, 0);
+
+    /* 2. MREMAP_DONTUNMAP on VA_FLAG_FILE_ANON (private PROT_EXEC file mapping):
+     *    must preserve old_addr intact AND duplicate executable code to dst. */
+    const char path[] = "/code.bin";
+    long fd = sc6(56 /* SYS_openat */, -100 /* AT_FDCWD */, (long)path, 0 /* O_RDONLY */, 0, 0, 0);
+    if (fd < 0) sc6(94, 20, 0, 0, 0, 0, 0);
+    long code_src = sc6(222, 0, (long)pg, 5 /* PROT_READ|PROT_EXEC */, 2 /* MAP_PRIVATE */, fd, 0);
+    sc6(57 /* SYS_close */, fd, 0, 0, 0, 0, 0);
+    if (code_src < 0) sc6(94, 21, 0, 0, 0, 0, 0);
+
+    long code_dst_res = sc6(222, 0, (long)pg, 0 /* PROT_NONE */, 0x22, -1, 0);
+    if (code_dst_res < 0) sc6(94, 22, 0, 0, 0, 0, 0);
+
+    /* MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP = 7 */
+    /* Overlapping MREMAP_FIXED must be rejected with -EINVAL (-22). */
+    if (sc6(216 /* SYS_mremap */, code_src, (long)pg, (long)pg, 7, code_src, 0) != -22) {
+        sc6(94, 26, 0, 0, 0, 0, 0);
+    }
+    long remapped = sc6(216 /* SYS_mremap */, code_src, (long)pg, (long)pg, 7, code_dst_res, 0);
+    if (remapped != code_dst_res) sc6(94, 23, 0, 0, 0, 0, 0);
+
+    uint64_t w_old = *(volatile uint64_t *)(uintptr_t)code_src;
+    uint64_t w_new = *(volatile uint64_t *)(uintptr_t)remapped;
+    if (w_old == 0 || w_old != w_new) sc6(94, 24, 0, 0, 0, 0, 0);
+    int (*fn_old)(void) = (int (*)(void))(uintptr_t)code_src;
+    int (*fn_new)(void) = (int (*)(void))(uintptr_t)remapped;
+    if (fn_old() != 42 || fn_new() != 42) sc6(94, 25, 0, 0, 0, 0, 0);
+
+    /* Non-fixed MREMAP_MAYMOVE | MREMAP_DONTUNMAP = 5 must also preserve old_addr and execute. */
+    long remapped2 = sc6(216, code_src, (long)pg, (long)pg, 5, 0, 0);
+    if (remapped2 < 0 || remapped2 == code_src) sc6(94, 27, 0, 0, 0, 0, 0);
+    if (*(volatile uint64_t *)(uintptr_t)code_src != w_old) sc6(94, 28, 0, 0, 0, 0, 0);
+    int (*fn_new2)(void) = (int (*)(void))(uintptr_t)remapped2;
+    if (fn_new2() != 42) sc6(94, 29, 0, 0, 0, 0, 0);
+
+    /* 3. Genuine anonymous MREMAP_DONTUNMAP must still move pages and zero-fill old_addr. */
+    long anon_src = sc6(222, 0, (long)pg, 3 /* RW */, 0x22, -1, 0);
+    long anon_dst_res = sc6(222, 0, (long)pg, 0, 0x22, -1, 0);
+    if (anon_src < 0 || anon_dst_res < 0) sc6(94, 30, 0, 0, 0, 0, 0);
+    *(volatile uint64_t *)(uintptr_t)anon_src = 0xfeedfacecafebeefULL;
+    long anon_remapped = sc6(216, anon_src, (long)pg, (long)pg, 7, anon_dst_res, 0);
+    if (anon_remapped != anon_dst_res) sc6(94, 31, 0, 0, 0, 0, 0);
+    if (*(volatile uint64_t *)(uintptr_t)anon_remapped != 0xfeedfacecafebeefULL) {
+        sc6(94, 32, 0, 0, 0, 0, 0);
+    }
+    if (*(volatile uint64_t *)(uintptr_t)anon_src != 0) sc6(94, 33, 0, 0, 0, 0, 0);
+
+    const char ok[] = "va_cages_and_mremap_dontunmap_ok\n";
+    sc6(64, 1, (long)ok, (long)(sizeof(ok) - 1), 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 va cages and mremap guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    let guest_bytes = std::fs::read(&guest_bin_path).unwrap();
+    appine_kernel::write_file(
+        &store_dir,
+        "/tier3_va_mremap_bin",
+        &guest_bytes,
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+    // Write a 64 KiB file containing ARM64 `mov w0, #42; ret` (0x52800540, 0xd65f03c0).
+    let mut code_file = vec![0u8; 65536];
+    code_file[0..4].copy_from_slice(&0x5280_0540u32.to_le_bytes());
+    code_file[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+    appine_kernel::write_file(&store_dir, "/code.bin", &code_file, 0o755, true, 0, 0).unwrap();
+
+    // Run both with default Fast-SVC and with APPINE_NATIVE_FAST_SVC=0 (which exercises
+    // BOOT_MAP_FLAG_DIRECT / BOOT_MAP_FLAG_EXEC_MEMFD zero-copy boot segment mapping).
+    for fast_svc in ["1", "0"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(["--rootfs"])
+            .arg(&store_dir)
+            .args(["--tier", "3", "--native-guest"])
+            .arg(&helper_path)
+            .args([
+                "--env",
+                "APPINE_NATIVE_EXEC=1",
+                "--env",
+                &format!("APPINE_NATIVE_FAST_SVC={fast_svc}"),
+                "/tier3_va_mremap_bin",
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run tier 3 va/mremap guest: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tier3 va/mremap (fast_svc={fast_svc}) failed: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "va_cages_and_mremap_dontunmap_ok\n");
+        assert!(
+            !stderr(&out).contains("appine: internal error"),
+            "unexpected internal error in stderr: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn exit_code_is_propagated() {
     for (tier, out) in run("exit42", &[]) {
         assert_eq!(out.status.code(), Some(42), "tier {tier}");

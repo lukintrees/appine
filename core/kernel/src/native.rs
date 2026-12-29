@@ -36,7 +36,7 @@ const NATIVE_MAX_SLOTS: usize = 128;
 const GUEST_VA_MIN: u64 = 0x0000_010000;
 pub(crate) const GUEST_VA_LIMIT: u64 = 0x40_0000_0000;
 pub(crate) const ET_DYN_BASE: u64 = 0x04_0000_0000;
-pub(crate) const MMAP_FLOOR: u64 = 0x10_0000_0000;
+pub(crate) const MMAP_FLOOR: u64 = 0x08_0000_0000;
 const MMAP_TOP: u64 = 0x37_0000_0000;
 pub(crate) const INTERP_BASE: u64 = 0x38_0000_0000;
 pub(crate) const STACK_TOP: u64 = 0x3f_f000_0000;
@@ -255,6 +255,8 @@ impl Drop for InlineIoGuard<'_> {
 }
 
 const BOOT_GO_FLAG_FAST_SVC: u32 = 1 << 0;
+const BOOT_MAP_FLAG_DIRECT: u32 = 1 << 1;
+const BOOT_MAP_FLAG_EXEC_MEMFD: u32 = 1 << 2;
 
 const BOOT_CMD_MAP_SEG: u32 = 1;
 const BOOT_CMD_MAP_STACK: u32 = 2;
@@ -479,7 +481,7 @@ static MEMFD_EXEC_BLOCKED: AtomicBool = AtomicBool::new(false);
 
 const EXEC_CACHE_MAX_ENTRIES: usize = 512;
 const EXEC_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
-pub(crate) const EXEC_CACHE_MAX_SEG_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const EXEC_CACHE_MAX_SEG_BYTES: u64 = 384 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ExecCacheKey {
@@ -3927,20 +3929,133 @@ fn recv_boot_hello(proc: &NativeProc) -> Result<BootHello, LoadError> {
     Ok(hello)
 }
 
+enum BootSegBacking<'a> {
+    None,
+    Host(&'a std::fs::File),
+    CachedExec(Arc<OwnedFd>),
+    TempMemfd(OwnedFd),
+}
+
+impl BootSegBacking<'_> {
+    fn raw_fd(&self) -> Option<RawFd> {
+        match self {
+            Self::None => None,
+            Self::Host(f) => Some(f.as_raw_fd()),
+            Self::CachedExec(f) => Some(f.as_raw_fd()),
+            Self::TempMemfd(f) => Some(f.as_raw_fd()),
+        }
+    }
+}
+
+/// Checks if an unpatched, page-isolated, non-writable `PT_LOAD` segment can be shared directly
+/// across processes via `MAP_PRIVATE` (host file for `PROT_READ`, or sealed `ExecMemfdCache` for
+/// `PROT_EXEC`) rather than duplicating anonymous RAM per process.
+fn try_direct_boot_segment<'a>(
+    seg: &'a loader::NativeLoadSeg,
+    seg_start: u64,
+    seg_len: u64,
+    host_page: u64,
+) -> Option<(BootMsg, BootSegBacking<'a>)> {
+    let f = seg.host_file.as_ref()?;
+    let page_mask = host_page - 1;
+    let vaddr_off = seg.vaddr & page_mask;
+    if seg_len == 0
+        || seg.filesz == 0
+        || seg.filesz != seg.memsz
+        || (seg.file_off & page_mask) != vaddr_off
+        || (seg.prot & libc::PROT_WRITE as u32) != 0
+    {
+        return None;
+    }
+    let map_off = seg.file_off - vaddr_off;
+    let is_exec = (seg.prot & libc::PROT_EXEC as u32) != 0;
+    let (flags, file_off, backing) = if is_exec {
+        if memfd_exec_blocked() || seg_len > EXEC_CACHE_MAX_SEG_BYTES {
+            return None;
+        }
+        let mfd =
+            exec_memfd_get_or_create(f.as_raw_fd(), map_off, seg_len, exec_cache_epoch()).ok()?;
+        (
+            u64::from(BOOT_MAP_FLAG_DIRECT | BOOT_MAP_FLAG_EXEC_MEMFD),
+            0,
+            BootSegBacking::CachedExec(mfd),
+        )
+    } else {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let ok_size = unsafe { libc::fstat(f.as_raw_fd(), &mut st) } == 0
+            && st.st_size >= 0
+            && (st.st_size as u64) >= seg.file_off.saturating_add(seg.filesz)
+            && (st.st_size as u64)
+                .checked_next_multiple_of(host_page)
+                .is_some_and(|e| e >= map_off.saturating_add(seg_len));
+        if !ok_size {
+            return None;
+        }
+        (
+            u64::from(BOOT_MAP_FLAG_DIRECT),
+            map_off,
+            BootSegBacking::Host(f),
+        )
+    };
+    let msg = BootMsg {
+        cmd: BOOT_CMD_MAP_SEG,
+        prot: seg.prot,
+        vaddr: seg_start,
+        memsz: seg_len,
+        file_off,
+        filesz: seg_len,
+        aux0: flags,
+        aux1: 0,
+    };
+    Some((msg, backing))
+}
+
 fn map_plan_segments(
     proc: &NativeProc,
     plan: &NativeElfPlan,
     fast_flag: u64,
+    host_page: u64,
 ) -> Result<(), LoadError> {
     // Always scan the dynamic linker and static binaries; for dynamically linked mains only scan
     // segments <= 4 MiB so large C++/Qt/LLVM executables skip pointless `.text` scanning (seccomp
     // stays 100% armed as fallback).
     let has_interp = plan.interp_path.is_some();
-    for seg in &plan.segments {
-        let mut temp_memfd: Option<OwnedFd> = None;
-        let send_fd = if seg.filesz > 0 {
-            if let Some(ref f) = seg.host_file {
-                Some(f.as_raw_fd())
+    let page_mask = host_page - 1;
+    let spans: Vec<(u64, u64)> = plan
+        .segments
+        .iter()
+        .map(|s| {
+            let start = s.vaddr & !page_mask;
+            let end = s
+                .vaddr
+                .saturating_add(s.memsz)
+                .checked_next_multiple_of(host_page)
+                .unwrap_or(u64::MAX);
+            (start, end)
+        })
+        .collect();
+
+    for (idx, seg) in plan.segments.iter().enumerate() {
+        let (seg_start, seg_end) = spans[idx];
+        let seg_len = seg_end.saturating_sub(seg_start);
+        let isolated_pages = spans
+            .iter()
+            .enumerate()
+            .all(|(j, &(os, oe))| j == idx || oe <= seg_start || os >= seg_end);
+        let scan_seg = fast_flag != 0
+            && seg.host_file.is_some()
+            && (seg.is_interp || !has_interp || seg.filesz <= 4 * 1024 * 1024);
+
+        let (msg, backing) = if isolated_pages
+            && !scan_seg
+            && let Some(direct) = try_direct_boot_segment(seg, seg_start, seg_len, host_page)
+        {
+            direct
+        } else {
+            let (file_off, backing) = if seg.filesz == 0 {
+                (seg.file_off, BootSegBacking::None)
+            } else if let Some(ref f) = seg.host_file {
+                (seg.file_off, BootSegBacking::Host(f))
             } else if let Some(ref data) = seg.fallback_bytes {
                 let mfd: OwnedFd = appine_hal::memfd(c"appine-native-seg")
                     .map_err(|e| LoadError::Memory(Errno(e)))?
@@ -3951,34 +4066,28 @@ fn map_plan_segments(
                         .map_err(|e| LoadError::Memory(Errno(e)))?;
                     written += n;
                 }
-                let raw = mfd.as_raw_fd();
-                temp_memfd = Some(mfd);
-                Some(raw)
+                (0, BootSegBacking::TempMemfd(mfd))
             } else {
-                None
-            }
-        } else {
-            None
+                (seg.file_off, BootSegBacking::None)
+            };
+            let msg = BootMsg {
+                cmd: BOOT_CMD_MAP_SEG,
+                prot: seg.prot,
+                vaddr: seg.vaddr,
+                memsz: seg.memsz,
+                file_off,
+                filesz: seg.filesz,
+                aux0: if scan_seg { fast_flag } else { 0 },
+                aux1: 0,
+            };
+            (msg, backing)
         };
 
-        let scan_seg =
-            temp_memfd.is_none() && (seg.is_interp || !has_interp || seg.filesz <= 4 * 1024 * 1024);
-        let msg = BootMsg {
-            cmd: BOOT_CMD_MAP_SEG,
-            prot: seg.prot,
-            vaddr: seg.vaddr,
-            memsz: seg.memsz,
-            file_off: if temp_memfd.is_some() {
-                0
-            } else {
-                seg.file_off
-            },
-            filesz: seg.filesz,
-            aux0: if scan_seg { fast_flag } else { 0 },
-            aux1: 0,
-        };
-        send_boot_cmd(proc, &msg, send_fd).map_err(LoadError::Memory)?;
-        drop(temp_memfd);
+        send_boot_cmd(proc, &msg, backing.raw_fd()).map_err(LoadError::Memory)?;
+        if (msg.aux0 & u64::from(BOOT_MAP_FLAG_EXEC_MEMFD)) != 0 {
+            sync_memfd_exec_blocked(proc);
+        }
+        drop(backing);
     }
     Ok(())
 }
@@ -4079,7 +4188,7 @@ pub(crate) fn spawn_and_load(
     HOST_HWCAP2.store(guest_hwcap2, Ordering::Relaxed);
 
     // 2. Map every PT_LOAD segment of main ELF and interpreter ELF.
-    map_plan_segments(&proc, &plan, fast_flag)?;
+    map_plan_segments(&proc, &plan, fast_flag, host_page)?;
 
     // 3–4. Map and populate the initial guest stack + auxv.
     let stack_img = setup_initial_stack(

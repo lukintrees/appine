@@ -3016,7 +3016,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(prep_exec_ov.plan_native_with_page_size(PAGE_SIZE).is_err());
 
-        // 10. Main ELF extending past MMAP_FLOOR (64 GiB) is rejected so brk stays valid.
+        // 10. Main ELF extending past MMAP_FLOOR (32 GiB) is rejected so brk stays valid.
         let past_floor = exe(&two_segment_elf(ET_EXEC, &code, crate::native::MMAP_FLOOR));
         let prep_past_floor = prepare(&past_floor, &mut |_, _| Err(Errno::ENOENT), &mut 0).unwrap();
         assert!(
