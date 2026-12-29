@@ -40,6 +40,7 @@ import kotlin.concurrent.write
 internal object Rootfs {
     private const val TAG = "Rootfs"
     private const val TRASH_MARKER = ".trash-"
+    private const val DBT_CACHE_NAME = "dbt-cache"
 
     /** Serializes background deletion of retired rootfs trees so swaps and cancellations return promptly. */
     private val cleanup = Executors.newSingleThreadExecutor { r ->
@@ -179,6 +180,12 @@ internal object Rootfs {
 
     fun store(context: Context): File = File(context.filesDir, "rootfs")
 
+    /** App-private cache directory holding persistent Tier 1/2 `.dbt` translation templates. */
+    fun dbtCacheDir(context: Context): File = File(context.cacheDir, DBT_CACHE_NAME)
+
+    private fun dbtCacheFor(context: Context, store: File): File? =
+        if (store == store(context)) dbtCacheDir(context) else null
+
     /** The store has been imported and configured. */
     fun isReady(context: Context): Boolean = isReady(store(context))
 
@@ -204,16 +211,20 @@ internal object Rootfs {
 
     /**
      * Completes or rolls back an interrupted backup store swap before [isReady] / startup runs:
-     * restores `rootfs.old` if the process died between the two renames, and retires leftover
-     * `rootfs.tmp` / `rootfs.old` / `rootfs.trash-*` directories once `rootfs/meta.db` is present.
+     * restores `rootfs.old` if the process died between the two renames, retires leftover
+     * `rootfs.tmp` / `rootfs.old` / `rootfs.trash-*` directories once `rootfs/meta.db` is present,
+     * removes any legacy `rootfs/dbt-cache` left from before the `cacheDir` migration, and retires
+     * leftover `dbt-cache.trash-*` directories in [dbtCache]'s parent.
      */
     fun recoverSwap(context: Context) = recoverSwap(
         store = store(context),
+        dbtCache = dbtCacheDir(context),
         retire = { deleteInBackground(it, "leftover ${it.path}") },
     )
 
     internal fun recoverSwap(
         store: File,
+        dbtCache: File? = null,
         syncParent: (File) -> Unit = ::syncDir,
         retire: (File) -> Unit = { it.deleteQuietly("leftover ${it.path}") },
     ) {
@@ -229,14 +240,25 @@ internal object Rootfs {
                     Log.w(TAG, "cannot restore ${old.path} to ${store.path}")
                 }
             }
-            if (!isReady(store)) return@write emptyList()
+            val cacheTrash = dbtCache?.let(::trashDirsFor).orEmpty()
+            if (!isReady(store)) return@write cacheTrash
             buildList {
                 for (stale in listOf(tmp, old)) {
                     stageForCleanup(stale, store.name, "leftover ${stale.path}")?.let(::add)
                 }
-                for (trash in trashDirs(parent, store.name)) {
-                    if (trash !in this) add(trash)
+                if (dbtCache != null) {
+                    val legacyCache = File(store, DBT_CACHE_NAME)
+                    if (legacyCache != dbtCache) {
+                        stageForCleanup(
+                            dir = legacyCache,
+                            storeName = store.name,
+                            what = "legacy ${legacyCache.path}",
+                            trashParent = parent,
+                        )?.let(::add)
+                    }
                 }
+                addUnique(trashDirs(parent, store.name))
+                addUnique(cacheTrash)
             }
         }
         for (dir in toRetire) retire(dir)
@@ -289,9 +311,11 @@ internal object Rootfs {
         val parent = store.parentFile ?: throw IOException("store has no parent directory")
         val tmp = File(parent, "${store.name}.tmp")
         val old = File(parent, "${store.name}.old")
+        val dbtCache = dbtCacheFor(context, store)
         awaitCleanup()
         tmp.deleteRecursively()
-        for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
+        deleteTrashDirs(store)
+        dbtCache?.let(::deleteTrashDirs)
         try {
             runBackupNative { Native.importRootfsFd(tmp.path, pfd.fd, cancelFlag, onProgress) }
             if (isCancelled()) throw Cancelled()
@@ -309,6 +333,7 @@ internal object Rootfs {
                 tmp = tmp,
                 store = store,
                 old = old,
+                dbtCache = dbtCache,
                 onSwapped = { if (store == store(context)) commitDistro(context, distro) },
                 retireOld = { deleteInBackground(it, "old rootfs ${it.path}") },
             )
@@ -324,13 +349,14 @@ internal object Rootfs {
     /**
      * Atomically replaces [store] with staged [tmp] under [access], rolling back to [old] if the
      * second rename fails, advancing [generation], invoking [onSwapped] after directory sync, and
-     * renaming [old] aside for [retireOld] outside the write lock.
+     * renaming [old] (and optional [dbtCache]) aside for [retireOld] outside the write lock.
      */
     @Throws(IOException::class)
     internal fun swapStore(
         tmp: File,
         store: File,
         old: File,
+        dbtCache: File? = null,
         syncParent: (File) -> Unit = ::syncDir,
         rename: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
         onSwapped: () -> Unit = {},
@@ -352,25 +378,30 @@ internal object Rootfs {
             syncParent(parent)
             onSwapped()
             generation++
-            stageForCleanup(old, store.name, "old rootfs ${old.path}", rename)
+            buildList {
+                stageForCleanup(old, store.name, "old rootfs ${old.path}", rename)?.let(::add)
+                if (dbtCache != null) {
+                    stageForCleanup(dbtCache, what = "dbt cache ${dbtCache.path}", rename = rename)?.let(::add)
+                }
+            }
         }
-        if (toRetire != null) retireOld(toRetire)
+        for (dir in toRetire) retireOld(dir)
     }
 
     /**
-     * Renames [dir] to a unique sibling trash name so deletion can happen outside [access] or on
-     * [cleanup], falling back to inline deletion if renaming fails.
+     * Renames [dir] to a unique trash name under [trashParent] so deletion can happen outside
+     * [access] or on [cleanup], falling back to inline deletion if renaming fails.
      */
     private fun stageForCleanup(
         dir: File,
-        storeName: String,
+        storeName: String = dir.name,
         what: String,
         rename: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+        trashParent: File? = dir.parentFile,
     ): File? {
         if (!dir.exists()) return null
-        val parent = dir.parentFile
-        if (parent != null) {
-            val trash = trashDir(parent, storeName)
+        if (trashParent != null) {
+            val trash = trashDir(trashParent, storeName)
             if (rename(dir, trash)) return trash
         }
         dir.deleteQuietly(what)
@@ -383,6 +414,17 @@ internal object Rootfs {
     private fun trashDirs(parent: File, storeName: String): List<File> {
         val prefix = "$storeName$TRASH_MARKER"
         return parent.listFiles { f -> f.name.startsWith(prefix) }?.toList().orEmpty()
+    }
+
+    private fun trashDirsFor(dir: File): List<File> =
+        dir.parentFile?.let { trashDirs(it, dir.name) }.orEmpty()
+
+    private fun deleteTrashDirs(dir: File) {
+        for (stale in trashDirsFor(dir)) stale.deleteQuietly("stale ${stale.path}")
+    }
+
+    private fun MutableList<File>.addUnique(files: Iterable<File>) {
+        for (file in files) if (file !in this) add(file)
     }
 
     private fun deleteInBackground(dir: File, what: String = dir.path) {
@@ -429,11 +471,14 @@ internal object Rootfs {
         store: File = store(context),
         startMirrorProbes: (Distro) -> Map<String, Future<Double?>> = { emptyMap() },
     ) {
-        recoverSwap(store)
+        val dbtCache = dbtCacheFor(context, store)
+        recoverSwap(store, dbtCache = dbtCache)
         if (isReady(store)) return
         awaitCleanup()
-        store.parentFile?.let { parent ->
-            for (stale in trashDirs(parent, store.name)) stale.deleteQuietly("stale ${stale.path}")
+        deleteTrashDirs(store)
+        if (dbtCache != null) {
+            dbtCache.deleteQuietly("stale ${dbtCache.path}")
+            deleteTrashDirs(dbtCache)
         }
         // The next launch resumes this distro if the app is killed before the store is in place,
         // and once the store is there, the record is its own. Only the app's own store has one (the
@@ -1756,14 +1801,15 @@ netns = "host"
     private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
 
     /**
-     * Retires the app's store (distro switch, rootfs reset). The kernel must be stopped first.
-     * Stages the store and any leftover trees aside under [access] and deletes them asynchronously
-     * so replacement does not block on synchronous directory removal. Throws [IOException] if the
-     * store directory still exists afterward.
+     * Retires the app's store and DBT cache (distro switch, rootfs reset). The kernel must be
+     * stopped first. Stages the store, DBT cache, and any leftover trees aside under [access] and
+     * deletes them asynchronously so replacement does not block on synchronous directory removal.
+     * Throws [IOException] if the store directory still exists afterward.
      */
     @Throws(IOException::class)
     fun reset(context: Context) {
         val dir = store(context)
+        val dbtCache = dbtCacheDir(context)
         val parent = dir.parentFile ?: throw IOException("store has no parent directory")
         val toRetire = access.write {
             generation++
@@ -1773,15 +1819,15 @@ netns = "host"
                 for (stale in listOf(tmp, old)) {
                     stageForCleanup(stale, dir.name, "stale ${stale.path}")?.let(::add)
                 }
-                stageForCleanup(dir, dir.name, "rootfs ${dir.path}")?.let(::add)
+                stageForCleanup(dir, what = "rootfs ${dir.path}")?.let(::add)
+                stageForCleanup(dbtCache, what = "dbt cache ${dbtCache.path}")?.let(::add)
             }
             if (dir.exists()) throw IOException("cannot remove existing rootfs ${dir.path}")
             syncDir(parent)
             buildList {
                 addAll(staged)
-                for (trash in trashDirs(parent, dir.name)) {
-                    if (trash !in this) add(trash)
-                }
+                addUnique(trashDirs(parent, dir.name))
+                addUnique(trashDirsFor(dbtCache))
             }
         }
         for (trash in toRetire) deleteInBackground(trash, "retired ${trash.path}")

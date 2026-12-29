@@ -22,7 +22,7 @@ const MIN_PERSIST_HOST_BYTES: usize = 32 * 1024;
 const GROWTH_BLOCKS: usize = 256;
 const GROWTH_DIVISOR: usize = 4;
 const TEMPLATE_GROWTH_MAX_BLOCKS: usize = 8192;
-const MAX_PERSISTED_ENTRIES: usize = 1024;
+const MAX_PERSISTED_ENTRIES: usize = 2048;
 const DISK_HEADER_BYTES: usize = 160;
 const MAX_IMAGE_BYTES: u64 = 512 << 20;
 /// Images up to this size are eagerly prewarmed into each `DbtSpace`'s 128 MiB code cache; larger
@@ -44,8 +44,8 @@ const TABLE_RESERVE_MAX_BLOCKS: usize = 196_608;
 const BG_PREWARM_MAX_HOST_BYTES: usize = 80 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
-const MAX_CACHE_BYTES: u64 = 1 << 30;
-const MAX_CACHE_FILES: usize = 1024;
+const MAX_CACHE_BYTES: u64 = 4 << 30;
+const MAX_CACHE_FILES: usize = 2048;
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Minimum anonymous template arena occupancy before quiescent live export reclaims
 /// `templates.arena` via `MADV_DONTNEED` when no single published image exceeded
@@ -2560,10 +2560,11 @@ mod tests {
         crate::loader::tests::tiny_elf(2, &bytes)
     }
 
-    fn boot(path: &Path, expect: i32) -> u64 {
+    fn boot_with_cache(path: &Path, dbt_cache_dir: Option<&Path>, expect: i32) -> u64 {
         let machine = Machine::start(&MachineOptions {
             tier: Tier::Dbt,
             rootfs: Some(path.into()),
+            dbt_cache_dir: dbt_cache_dir.map(Path::to_path_buf),
             ..Default::default()
         })
         .unwrap();
@@ -2572,6 +2573,10 @@ mod tests {
             .unwrap();
         assert_eq!(machine.wait(pid), ExitStatus::Exited(expect));
         machine.dbt_stats().unwrap().blocks
+    }
+
+    fn boot(path: &Path, expect: i32) -> u64 {
+        boot_with_cache(path, None, expect)
     }
 
     // Pool trimming and exact cold-start counters require an isolated process with the host fault
@@ -6480,5 +6485,43 @@ mod tests {
         // Silence unused mut warning while ensuring guard runs drop before Temp::drop.
         guard.dirs_to_restore.push(dir.0.clone());
         drop(guard);
+    }
+
+    #[test]
+    fn custom_dbt_cache_dir_overrides_store_default() {
+        if !appine_engine::Dbt::is_supported() {
+            return;
+        }
+        if !isolated() {
+            return;
+        }
+        let store_dir = Temp::new();
+        let cache_parent = Temp::new();
+        let custom_cache = cache_parent.0.join("dbt-cache");
+        drop(Store::create(&store_dir.0).unwrap());
+        crate::write_file(
+            &store_dir.0,
+            "/program",
+            &executable(900, 0),
+            0o755,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+
+        appine_engine::trim_dbt_pool();
+        assert!(boot_with_cache(&store_dir.0, Some(&custom_cache), 0) >= 900);
+        assert!(
+            !store_dir.0.join("dbt-cache").exists(),
+            "store-local dbt-cache must not be created when dbt_cache_dir is overridden"
+        );
+        let mut files = fs::read_dir(&custom_cache).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert_eq!(path.extension().unwrap(), "dbt");
+        assert!(files.next().is_none());
+
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot_with_cache(&store_dir.0, Some(&custom_cache), 0), 0);
     }
 }

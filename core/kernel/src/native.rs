@@ -6750,6 +6750,7 @@ mod tests {
             tier: crate::Tier::Interpreter,
             native_guest: None,
             rootfs: None,
+            dbt_cache_dir: None,
             memory_limit: Some(u64::MAX),
             low_port_offset: None,
             always_map_low_ports: false,

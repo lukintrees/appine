@@ -187,6 +187,7 @@ fn wayland_shm_guest_end_to_end() {
             tier,
             native_guest: None,
             rootfs: Some(store.path().to_path_buf()),
+            dbt_cache_dir: None,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: false,

@@ -289,4 +289,140 @@ class BackupUnitTest {
         exportJob.updateProgress(done = 42L, total = 42L, bytes = 8192L)
         assertEquals(TerminalService.BackupJob.STREAM_MAX_PERCENT, exportJob.percent)
     }
+
+    @Test
+    fun recoverSwapRetiresLegacyStoreDbtCacheAndCacheTrashOutsideWriteLock() {
+        val filesBase = tempDir("appine-recover-legacy-dbt-files")
+        val cacheBase = tempDir("appine-recover-legacy-dbt-cache")
+        try {
+            val store = File(filesBase, "rootfs")
+            makeStore(store, "active-store")
+            val legacyCache = File(store, "dbt-cache").apply {
+                mkdirs()
+                File(this, "stale.dbt").writeText("old-data")
+            }
+            val activeCache = File(cacheBase, "dbt-cache").apply {
+                mkdirs()
+                File(this, "fresh.dbt").writeText("new-data")
+            }
+            val cacheTrash = File(cacheBase, "dbt-cache.trash-99-1").apply {
+                mkdirs()
+                File(this, "old.dbt").writeText("trash-data")
+            }
+
+            val retired = mutableListOf<File>()
+            var allUnlocked = true
+            Rootfs.recoverSwap(
+                store = store,
+                dbtCache = activeCache,
+                syncParent = {},
+                retire = { dir ->
+                    if (Rootfs.access.isWriteLockedByCurrentThread) allUnlocked = false
+                    retired.add(dir)
+                    dir.deleteRecursively()
+                },
+            )
+
+            assertTrue(allUnlocked)
+            assertFalse("legacy rootfs/dbt-cache must be moved out of store", legacyCache.exists())
+            assertTrue("active cacheDir/dbt-cache must stay intact", File(activeCache, "fresh.dbt").exists())
+            assertFalse("leftover dbt-cache trash must be retired", cacheTrash.exists())
+            assertEquals(2, retired.size)
+            assertTrue(retired.any { it.parentFile == filesBase && it.name.startsWith("rootfs.trash-") })
+            assertTrue(retired.contains(cacheTrash))
+        } finally {
+            filesBase.deleteRecursively()
+            cacheBase.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recoverSwapRetiresCacheTrashEvenWhenStoreIsNotReady() {
+        val filesBase = tempDir("appine-recover-unready-files")
+        val cacheBase = tempDir("appine-recover-unready-cache")
+        try {
+            val store = File(filesBase, "rootfs")
+            val activeCache = File(cacheBase, "dbt-cache")
+            val cacheTrash = File(cacheBase, "dbt-cache.trash-77-1").apply {
+                mkdirs()
+                File(this, "old.dbt").writeText("trash-data")
+            }
+
+            val retired = mutableListOf<File>()
+            Rootfs.recoverSwap(
+                store = store,
+                dbtCache = activeCache,
+                syncParent = {},
+                retire = { dir ->
+                    retired.add(dir)
+                    dir.deleteRecursively()
+                },
+            )
+
+            assertEquals(listOf(cacheTrash), retired)
+            assertFalse(cacheTrash.exists())
+        } finally {
+            filesBase.deleteRecursively()
+            cacheBase.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun swapStoreRetiresDbtCacheOnCommitAndPreservesItOnRollback() {
+        val filesBase = tempDir("appine-swap-dbt-files")
+        val cacheBase = tempDir("appine-swap-dbt-cache")
+        try {
+            val store = File(filesBase, "rootfs")
+            val tmp = File(filesBase, "rootfs.tmp")
+            val old = File(filesBase, "rootfs.old")
+            val dbtCache = File(cacheBase, "dbt-cache").apply {
+                mkdirs()
+                File(this, "keep.dbt").writeText("cached")
+            }
+            makeStore(store, "original")
+            makeStore(tmp, "imported")
+
+            // Failed swap must leave dbtCache intact.
+            try {
+                Rootfs.swapStore(
+                    tmp = tmp,
+                    store = store,
+                    old = old,
+                    dbtCache = dbtCache,
+                    syncParent = {},
+                    rename = { from, to ->
+                        if (from == tmp && to == store) false else from.renameTo(to)
+                    },
+                )
+                fail("Expected IOException on failed swap")
+            } catch (_: IOException) {
+                // Expected
+            }
+            assertTrue("dbtCache must survive failed swap", File(dbtCache, "keep.dbt").exists())
+
+            // Successful swap retires both old store and dbtCache outside write lock.
+            val retired = mutableListOf<File>()
+            var allUnlocked = true
+            Rootfs.swapStore(
+                tmp = tmp,
+                store = store,
+                old = old,
+                dbtCache = dbtCache,
+                syncParent = {},
+                retireOld = { dir ->
+                    if (Rootfs.access.isWriteLockedByCurrentThread) allUnlocked = false
+                    retired.add(dir)
+                    dir.deleteRecursively()
+                },
+            )
+            assertTrue(allUnlocked)
+            assertFalse(dbtCache.exists())
+            assertEquals(2, retired.size)
+            assertTrue(retired.any { it.parentFile == filesBase && it.name.startsWith("rootfs.trash-") })
+            assertTrue(retired.any { it.parentFile == cacheBase && it.name.startsWith("dbt-cache.trash-") })
+        } finally {
+            filesBase.deleteRecursively()
+            cacheBase.deleteRecursively()
+        }
+    }
 }

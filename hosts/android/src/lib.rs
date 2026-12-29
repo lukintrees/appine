@@ -1114,6 +1114,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_isNativeSupported<'l>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     mut env: JNIEnv<'l>,
@@ -1123,10 +1124,19 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
     gpu: jboolean,
     gui: jboolean,
     dmabuf: jboolean,
+    dbt_cache_dir: JString<'l>,
 ) -> jlong {
     guarded!("Native.start", throws env, 0, {
         let Some(store) = string(&mut env, &store) else {
             return 0;
+        };
+        let dbt_cache_dir = if dbt_cache_dir.is_null() {
+            None
+        } else {
+            let Some(dir) = string(&mut env, &dbt_cache_dir) else {
+                return 0;
+            };
+            (!dir.is_empty()).then(|| PathBuf::from(dir))
         };
         let options = MachineOptions {
             tier: match tier {
@@ -1137,6 +1147,7 @@ pub extern "system" fn Java_io_github_mthli_appine_Native_start<'l>(
             },
             native_guest: None,
             rootfs: Some(PathBuf::from(store)),
+            dbt_cache_dir,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: false,

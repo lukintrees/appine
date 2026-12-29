@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-16 (full mapping, 15 claims independently verified; 2 confirmed bugs, 2 external-verification residuals)
 >
-> Maintained: 2026-12-27 (targeted verification only since the full mapping; latest change: scaled switch download progress for >2 GiB totals, replaced single-slot notice with bounded FIFO NoticeQueue, and passed tier3Supported to tierChangeTarget)
+> Maintained: 2026-12-29 (targeted verification only since the full mapping; latest change: TerminalService.startKernel passes Rootfs.dbtCacheDir(this).path to Native.start)
 
 ## Responsibilities
 
@@ -58,7 +58,7 @@ The single `appine-worker` orders polls, routes, saves, trims, stop/shutdown, an
 
 ### Private startup, publication, and recovery
 
-- `start` sets `starting`, updates wake lock, and runs on `appine-start`. If `distro != null`, `Rootfs.prepare` imports with `Rootfs::probeMirrors`. `startKernel` calls `prepareStartBridge` (`BrowserBridge` + `Rootfs.prepareStart(gpu, gui, browserConfig, importing)`), enters `Rootfs.access.write` for `Native.start(store, tier, gpu, gui, gpuDmabuf)`, computes `gpuAvailable`/`guiAvailable`, and runs `Rootfs.ensureOpenRc` on Alpine unless `prep.openRcDone` is true. Existing-store config/OpenRC `IOException` degrades to `Diagnostics.record` / `setupError`; fresh-import errors abort and close the bridge / stop handle.
+- `start` sets `starting`, updates wake lock, and runs on `appine-start`. If `distro != null`, `Rootfs.prepare` imports with `Rootfs::probeMirrors`. `startKernel` calls `prepareStartBridge` (`BrowserBridge` + `Rootfs.prepareStart(gpu, gui, browserConfig, importing)`), enters `Rootfs.access.write` for `Native.start(store, tier, gpu, gui, gpuDmabuf, dbtCacheDir = Rootfs.dbtCacheDir(this).path)`, computes `gpuAvailable`/`guiAvailable`, and runs `Rootfs.ensureOpenRc` on Alpine unless `prep.openRcDone` is true. Existing-store config/OpenRC `IOException` degrades to `Diagnostics.record` / `setupError`; fresh-import errors abort and close the bridge / stop handle.
 - On main, `completeStart` handles `destroyed` (updates lock, closes bridge, `appine-stop` shutdown), `exiting` (closes bridge, `finishExit`), else dispatches `started` or `startFailed`.
 - `started` installs `browserBridge`, `consoleTracker`, `loginRules`, `autoRoots`, `machine`, `gpuAvailable`, `guiAvailable`, resets display fields, sets `Native.displaySetListener` if `guiAvailable`, sets `booting`, resets `guestActivity`, clears `progress`, calls `Documents.rootsChanged`. A `pendingReplace` triggers `replace` immediately **before** notices/restore/boot; otherwise main updates lock, calls `tell(setupError)`, `Tabs.markRunning`, `restoreTabs`, arms `periodicSave`, spawns `appine-boot` (`Rootfs.boot` unless `kernel.booted`, then `failedServices` -> clears `booting`, resets activity, posts boot failures), registers default-network callback, posts `poll`, refreshes id 1, and fires `onMachineReady(null)`.
 - `startFailed` falls back to Alpine (deleting failed distro tarball/`.part` via `Rootfs.deleteTarball`) when `distro != null && distro != ALPINE && !Rootfs.isReady`; else consumes `pendingReplace`, or records `startError`, fires `onMachineReady(error)`, and checks `stopIfFailed` (`machine == 0L && startError != null && switching == null && backup == null && listeners.isEmpty() && !starting && !transitioning && !exiting`).

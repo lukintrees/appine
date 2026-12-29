@@ -86,9 +86,10 @@ class MachineTest {
         store: String,
         tier: Int = 1,
         shutdown: Boolean = false,
+        dbtCacheDir: String? = null,
         test: (Long) -> T,
     ): T {
-        var machine = Native.start(store, tier, false)
+        var machine = Native.start(store, tier, false, dbtCacheDir = dbtCacheDir)
         return try {
             val result = test(machine)
             if (shutdown) {
@@ -2497,40 +2498,46 @@ class MachineTest {
     @Test
     fun tier2DbtCachePersistsAndReloadsAcrossRestarts() = withAlpineStore("store-tier2-dbt") { store ->
         assumeTier2()
-        val script = "i=0; while [ \$i -lt 300 ]; do i=\$((i+1)); echo \"\$i\"; done | sha256sum; " +
-            "awk 'BEGIN { s=0; for (i=0; i<2000; i++) s+=i; print s }'"
-        val coldOut = withMachine(store, tier = 2, shutdown = true) { m1 ->
-            // Drop any pooled DbtSpaces left by earlier tests in this instrumentation process so
-            // m1 translates cold and persists fresh v4 .dbt files into the isolated store.
-            Native.trimMemory(m1)
-            checkedShell(m1, script)
-        }
-        val cacheDir = File(store, "dbt-cache")
-        val dbtFiles = cacheDir.listFiles { f -> f.isFile && f.extension == "dbt" }.orEmpty()
-        assertTrue("expected persisted .dbt files in $cacheDir", dbtFiles.isNotEmpty())
-        val verified = dbtFiles.any { file ->
-            if (file.length() < 160L) return@any false
-            val header = ByteArray(12)
-            file.inputStream().use { input ->
-                var read = 0
-                while (read < header.size) {
-                    val n = input.read(header, read, header.size - read)
-                    if (n <= 0) break
-                    read += n
-                }
-                if (read < header.size) return@any false
+        val cacheDir = File(context.cacheDir, "dbt-cache-tier2-test")
+        cacheDir.deleteRecursively()
+        try {
+            val script = "i=0; while [ \$i -lt 300 ]; do i=\$((i+1)); echo \"\$i\"; done | sha256sum; " +
+                "awk 'BEGIN { s=0; for (i=0; i<2000; i++) s+=i; print s }'"
+            val coldOut = withMachine(store, tier = 2, shutdown = true, dbtCacheDir = cacheDir.path) { m1 ->
+                // Drop any pooled DbtSpaces left by earlier tests in this instrumentation process so
+                // m1 translates cold and persists fresh v4 .dbt files into the isolated cacheDir.
+                Native.trimMemory(m1)
+                checkedShell(m1, script)
             }
-            val magicOk = header.copyOfRange(0, 8).contentEquals("APPDBTC1".toByteArray(Charsets.US_ASCII))
-            val version = ByteBuffer.wrap(header, 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
-            magicOk && version == 4
+            assertFalse("expected no store-local dbt-cache when dbtCacheDir is set", File(store, "dbt-cache").exists())
+            val dbtFiles = cacheDir.listFiles { f -> f.isFile && f.extension == "dbt" }.orEmpty()
+            assertTrue("expected persisted .dbt files in $cacheDir", dbtFiles.isNotEmpty())
+            val verified = dbtFiles.any { file ->
+                if (file.length() < 160L) return@any false
+                val header = ByteArray(12)
+                file.inputStream().use { input ->
+                    var read = 0
+                    while (read < header.size) {
+                        val n = input.read(header, read, header.size - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    if (read < header.size) return@any false
+                }
+                val magicOk = header.copyOfRange(0, 8).contentEquals("APPDBTC1".toByteArray(Charsets.US_ASCII))
+                val version = ByteBuffer.wrap(header, 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                magicOk && version == 4
+            }
+            assertTrue("expected valid APPDBTC1 v4 .dbt file", verified)
+            val warmOut = withMachine(store, tier = 2, shutdown = true, dbtCacheDir = cacheDir.path) { m2 ->
+                // Clear the in-memory DbtSpace pool so m2 exercises loading the persisted .dbt files.
+                Native.trimMemory(m2)
+                checkedShell(m2, script)
+            }
+            assertEquals(coldOut, warmOut)
+        } finally {
+            cacheDir.deleteRecursively()
         }
-        assertTrue("expected valid APPDBTC1 v4 .dbt file", verified)
-        val warmOut = withMachine(store, tier = 2, shutdown = true) { m2 ->
-            // Clear the in-memory DbtSpace pool so m2 exercises loading the persisted .dbt files.
-            Native.trimMemory(m2)
-            checkedShell(m2, script)
-        }
-        assertEquals(coldOut, warmOut)
     }
 
     /**

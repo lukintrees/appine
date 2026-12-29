@@ -1077,7 +1077,14 @@ class TerminalService : Service() {
         try {
             // Exclude DocumentsProvider opens while the kernel opens the store.
             handle = Rootfs.access.write {
-                Native.start(store, tier, gpu = gpu, gui = gui, dmabuf = gpuDmabuf)
+                Native.start(
+                    store = store,
+                    tier = tier,
+                    gpu = gpu,
+                    gui = gui,
+                    dmabuf = gpuDmabuf,
+                    dbtCacheDir = Rootfs.dbtCacheDir(this).path,
+                )
             }
             val gpuAvailable = gpu && Native.hasGpu(handle)
             val guiAvailable = gui && Native.hasGui(handle)

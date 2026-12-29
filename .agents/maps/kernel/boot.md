@@ -5,7 +5,7 @@
 >
 > Verified: 2026-12-17 (full refresh: 12 claims independently verified — 12 confirmed, 0 partial, 0 refuted)
 >
-> Maintained: 2026-12-26 (targeted verification only since the full refresh; latest change: `MachineOptions::native_guest`, `Tier::Native` helper resolution in `start_kernel`, and native spawn with DBT fallback in `Machine::spawn`)
+> Maintained: 2026-12-29 (targeted verification only since the full refresh; latest change: added MachineOptions::dbt_cache_dir override for Kernel::dbt_cache in start_kernel)
 
 ## Responsibilities
 
@@ -32,7 +32,7 @@ terminal bridge behaviour (`kernel/tty`).
 
 - `Machine` owns one `Shared` kernel, the `timers` thread handle, and the `Watchdog`; dropping it
   ends all guest processes, flushes caches/store, closes consoles, and joins/stops those workers.
-- `MachineOptions` supplies `tier`, `native_guest: Option<PathBuf>`, `rootfs`, `memory_limit`,
+- `MachineOptions` supplies `tier`, `native_guest: Option<PathBuf>`, `rootfs`, `dbt_cache_dir: Option<PathBuf>`, `memory_limit`,
   `low_port_offset`, `always_map_low_ports`, and `exception_trace`; `Stdio` chooses `Host` stdio
   or `Console(id)`.
 - `inittab::Entry` (`runlevels`, `action`, `process`); `inittab::Power` (`Reboot`, `Halt`,
@@ -68,7 +68,7 @@ terminal bridge behaviour (`kernel/tty`).
   is enabled.
 - Under the BKL, startup installs the store's deferred-commit waker (`shared.timers.signal()`),
   `guard_with_bkl(shared.id())`, `Kernel::native_guest` (`Option<Arc<HelperLaunch>>`),
-  `Kernel::dbt_cache` (`DbtDiskCache::new(dbt_cache_dir)` when `options.tier.uses_dbt()` and `vfs`
+  `Kernel::dbt_cache` (`DbtDiskCache::new` using `options.dbt_cache_dir` or `vfs.store().dbt_cache_dir()` when `options.tier.uses_dbt()` and `vfs`
   is present), `AudioCard::new`, `oom.limit`, `portmap` options, `debug.exception-trace = 1` if
   `options.exception_trace` (Android sets it on; CLI `run` leaves it off), and the `INIT` group
   (`tgid = 1, ppid = 0`).

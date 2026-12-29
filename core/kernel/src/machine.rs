@@ -54,6 +54,9 @@ pub struct MachineOptions {
     /// The host directory of the inode store. When set, program paths are resolved as guest paths
     /// in the store; otherwise they are read as host paths and the guest sees no filesystem at all.
     pub rootfs: Option<PathBuf>,
+    /// Explicit host directory for persistent Tier 1/2 `.dbt` translation templates. When `None`,
+    /// defaults to `<store_dir>/dbt-cache` whenever [`Self::rootfs`] is set.
+    pub dbt_cache_dir: Option<PathBuf>,
     /// The limit on the app process's anonymous memory (bytes): when exceeded a guest process is
     /// ended, so that Android's LMK does not kill the whole app (design doc §12 item 4). None means
     /// half the host's physical memory, and `u64::MAX` means no limit.
@@ -189,9 +192,11 @@ impl Machine {
             if let Some(vfs) = &vfs {
                 vfs.store().guard_with_bkl(shared.id());
                 if options.tier.uses_dbt() {
-                    k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(
-                        vfs.store().dbt_cache_dir(),
-                    )));
+                    let cache_dir = options
+                        .dbt_cache_dir
+                        .clone()
+                        .unwrap_or_else(|| vfs.store().dbt_cache_dir());
+                    k.dbt_cache = Some(Arc::new(crate::dbt_cache::DbtDiskCache::new(cache_dir)));
                 }
             }
             k.native_guest = native_guest;
@@ -1511,6 +1516,7 @@ pub fn run(
         tier: options.tier,
         native_guest: options.native_guest.clone(),
         rootfs: options.rootfs.clone(),
+        dbt_cache_dir: None,
         memory_limit: options.memory_limit,
         low_port_offset: options.low_port_offset,
         always_map_low_ports: options.always_map_low_ports,

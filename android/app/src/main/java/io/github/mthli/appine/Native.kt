@@ -241,7 +241,8 @@ internal object Native {
      * (Direct Arena DBT on 4 KiB-page hosts, falling back to Tier 1 otherwise), and 3 is Tier 3
      * (ARM64 native execution with Tier 1 DBT fallback); [gpu] probes the
      * Venus renderer; [gui] exposes the native Wayland compositor at `/run/appine/wayland-0`;
-     * [dmabuf] enables experimental dma-buf emulation and presentation when [gpu] is also on.
+     * [dmabuf] enables experimental dma-buf emulation and presentation when [gpu] is also on;
+     * [dbtCacheDir] overrides the persistent `.dbt` cache directory (null uses `<store>/dbt-cache`).
      */
     @JvmStatic
     @Throws(IOException::class)
@@ -251,6 +252,7 @@ internal object Native {
         gpu: Boolean,
         gui: Boolean = false,
         dmabuf: Boolean = false,
+        dbtCacheDir: String? = null,
     ): Long
 
     /** Whether the running kernel registered a host GPU renderer. */

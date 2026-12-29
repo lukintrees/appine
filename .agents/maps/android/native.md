@@ -4,6 +4,8 @@
 > See `.agents/decisions/android/native.md` for the paired decision history.
 >
 > Verified: 2026-12-27 (full refresh: direct source inspection across hosts/android, MainApplication.kt, Native.kt, MicrophonePermission.kt, and wayland/kernel interfaces; 16 adversarial claims independently verified — 13 confirmed, 3 partial patched)
+>
+> Maintained: 2026-12-29 (targeted verification only since the full mapping; latest change: added optional dbtCacheDir parameter to Native.start forwarding to MachineOptions::dbt_cache_dir)
 
 ## Responsibilities
 
@@ -41,7 +43,7 @@ Provides the Android native host crate (`hosts/android`), its Kotlin/JNI bridge 
 
 - **Android shell & guest binary**: `MainApplication.onCreate()`, `Native` static initializer (`init(BuildConfig.DEBUG)`), and guest `open-url.c` `main(argc, argv)` (`/usr/bin/xdg-open`).
 - **JNI bridge (`Native.kt` ↔ `hosts/android/src/lib.rs`)**: 79 `@JvmStatic external` methods (`3` private: `init`, `portMappings`, `pollBatch`; `76` internal; `25` annotated `@Throws(IOException::class)`), matched 1:1 to `Java_io_github_mthli_appine_Native_*`:
-  - Lifecycle & capabilities (7): `start(store, tier, gpu, gui = false, dmabuf = false)`, `shutdown`, `stop`, `isNativeSupported`, `hasGpu`, `hasGui`, `trimMemory`.
+  - Lifecycle & capabilities (7): `start(store, tier, gpu, gui = false, dmabuf = false, dbtCacheDir = null)`, `shutdown`, `stop`, `isNativeSupported`, `hasGpu`, `hasGui`, `trimMemory`.
   - Rootfs & backup (8): `importRootfs`, `syncRootfs`, `newCancelFlag`, `cancelFlag`, `freeCancelFlag`, `exportRootfs`, `importRootfsFd`, `validateBackupStore`.
   - Store & SAF browse (18): `withStore`, `storeWriteFile`, `storeReadFile`, `writeFile`, `readFile`, `browseStat`, `browseGenerations`, `browseList`, `browseOpen`, `browseSniff`, `browseSearch`, `browseImport`, `browseCreate`, `browseRemove`, `browseRename`, `browseMove`, `browseOpenWrite`, `browseWritten`.
   - Display, VSync, ADPF & input (24): `displaySetListener`, `displayAttachSurface`, `displayDetachSurface`, `displayVsync`, `displayVsyncNanos`, `displayPerfThreadIds`, `displayPerfNotifyWorkload`, `displaySetScale`, `displaySetRefreshRate`, `displayWindows`, `displayActivateWindow`, `displayCloseWindow`, `displayPointerMotion`, `displayPointerDelta`, `displayPointerButton`, `displayPointerAxis`, `displayPointerAxisStop`, `displaySetCursorVisible`, `displayTouch`, `displayKey`, `displayImePreedit`, `displayImeCommit`, `displayImeDeleteSurrounding`, `displaySetClipboard`.
@@ -55,7 +57,7 @@ Provides the Android native host crate (`hosts/android`), its Kotlin/JNI bridge 
 
 - `MainApplication.onCreate()` skips initialization in `:venus`; otherwise it initializes `GpuService.app`, `MicrophonePermission`, `Privacy`, and `Diagnostics`. Loading `Native` calls `Native.init(BuildConfig.DEBUG)`: `redirect_stderr` uses `Once` to pipe fd 2 to a `"stderr-log"` thread writing `__android_log_write(ANDROID_LOG_INFO, "appine", ...)`, and `verbose != 0` sets `APPINE_LOG=1`.
 - Every Rust JNI entrypoint in `hosts/android/src/lib.rs` wraps its body in `guarded!` (`catch_unwind`). Panics log to stderr and, for `throws` variants without a pending Java exception, throw `java/io/IOException` before returning a fallback value.
-- `Native.start` maps `tier` (`3` -> `Tier::Native` if `native_supported()`, `2` -> `Tier::DirectArena` if `direct_arena_supported()`, `1..=3` fallback -> `Tier::Dbt`, `_` -> `Tier::Interpreter`), probes `gpu::renderer` when `gpu != 0` (`dmabuf_active = renderer.dmabuf()`), creates `AndroidAudioBackend` and (when `gui != 0`) `AndroidDisplay::new`, starts `Machine::start_with_devices`, and registers `RegisteredMachine` in `MACHINES`.
+- `Native.start` maps `tier` (`3` -> `Tier::Native` if `native_supported()`, `2` -> `Tier::DirectArena` if `direct_arena_supported()`, `1..=3` fallback -> `Tier::Dbt`, `_` -> `Tier::Interpreter`), forwards non-null/non-empty `dbtCacheDir` to `MachineOptions::dbt_cache_dir`, probes `gpu::renderer` when `gpu != 0` (`dmabuf_active = renderer.dmabuf()`), creates `AndroidAudioBackend` and (when `gui != 0`) `AndroidDisplay::new`, starts `Machine::start_with_devices`, and registers `RegisteredMachine` in `MACHINES`.
 - `shutdown` keeps the handle in `MACHINES` across `m.shutdown(Power::PowerOff, SHUTDOWN_TIMEOUT)`, then removes and drops it outside the lock; `stop` removes the entry first before calling `m.machine.kill_all()`. Calls on missing handles return safe defaults or throw `"the machine is stopped"` (`openConsole`, `spawn`).
 
 ### Store, backup, SAF browse, routes, polling, and `open-url.c`

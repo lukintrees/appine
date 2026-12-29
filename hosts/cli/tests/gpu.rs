@@ -251,6 +251,7 @@ fn run_prime(mode: &str, dmabuf: bool) {
             tier,
             native_guest: None,
             rootfs: Some(store.0.clone()),
+            dbt_cache_dir: None,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: false,
