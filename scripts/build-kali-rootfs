@@ -1,0 +1,59 @@
+#!/bin/sh
+# Builds a minimal Kali GNU/Linux Rolling (aarch64) rootfs tarball for Appine.
+#
+# It takes the official `kalilinux/kali-rolling` Docker image (the arm64 manifest), exports its
+# filesystem and trims documentation, locales, headers and package caches, leaving the base apt
+# system (bash, coreutils, util-linux, apt and the Kali archive keyring). The tarball is written
+# to target/rootfs by default; its size and sha256 are printed last for pinning in Rootfs.kt.
+#
+# Requires Docker and GNU tar (run through a Debian-based container so files keep root ownership).
+#
+# Usage: scripts/build-kali-rootfs [work directory]
+set -eu
+
+work=${1:-${TMPDIR:-/var/tmp}/appine-kali-rootfs}
+root_out=$(cd "$(dirname "$0")/.." && pwd)/target/rootfs
+name=kali-rolling-aarch64-minimal.tar.gz
+
+say() { printf '%s\n' "build-kali-rootfs: $*" >&2; }
+die() { say "$*"; exit 1; }
+
+command -v docker >/dev/null || die "docker not found"
+mkdir -p "$work" "$root_out"
+work=$(cd "$work" && pwd)
+
+say "pulling kalilinux/kali-rolling (linux/arm64)"
+docker pull --platform linux/arm64 kalilinux/kali-rolling:latest >&2
+
+say "exporting the image filesystem"
+cid=$(docker create --platform linux/arm64 kalilinux/kali-rolling:latest)
+trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+docker export "$cid" >"$work/raw.tar"
+docker rm "$cid" >/dev/null
+trap - EXIT
+
+say "trimming and packing"
+docker run --rm -v "$work:/work" node:22-bookworm-slim sh -eu -c '
+    rm -rf /work/root && mkdir -p /work/root
+    tar -xf /work/raw.tar -C /work/root
+    rm -rf /work/root/usr/share/doc/* /work/root/usr/share/man/* /work/root/usr/share/info/* \
+        /work/root/usr/share/locale/* /work/root/usr/share/i18n/locales/* \
+        /work/root/usr/share/gtk-doc/* /work/root/usr/share/help/* /work/root/usr/include/* \
+        /work/root/usr/lib/pkgconfig/* /work/root/usr/lib/*.a /work/root/usr/lib/*.o \
+        /work/root/var/lib/apt/lists/* /work/root/var/cache/apt/archives/* /work/root/var/log/*
+    printf "localhost\n" > /work/root/etc/hostname
+    printf "nameserver 127.0.0.53\n" > /work/root/etc/resolv.conf
+    mkdir -p /work/root/etc/sudoers.d /work/root/root
+    chmod 700 /work/root/root
+    chmod 1777 /work/root/tmp
+    cd /work/root
+    tar --numeric-owner --xattrs --xattrs-include="*" --acls \
+        --exclude="./dev/*" --exclude="./proc/*" --exclude="./sys/*" --exclude="./run/*" \
+        -I "gzip -1" -cf "/work/'"$name"'" .
+' >&2
+mv "$work/$name" "$root_out/$name"
+rm -f "$work/raw.tar"
+
+say "rootfs: $root_out/$name"
+ls -l "$root_out/$name" >&2
+printf '%s  %s\n' "$(sha256sum "$root_out/$name" | cut -d' ' -f1)" "$name"

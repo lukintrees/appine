@@ -195,7 +195,7 @@
     <string name="backup_import_cancelled">バックアップのインポートをキャンセルしました。以前のシステムは保持されます。</string>
     <string name="backup_import_failed">バックアップをインポートできません：%1$s</string>
     <string name="backup_error_no_space">空き容量が不足しています</string>
-    <string name="backup_error_unsupported_distro">Alpine LinuxとDebianのバックアップのみ対応しています</string>
+    <string name="backup_error_unsupported_distro">Only Alpine Linux, Debian, Arch Linux and Kali Linux backups are supported</string>
     <string name="backup_error_wrong_arch">このバックアップは64ビットARM（aarch64）向けではありません</string>
     <string name="backup_error_invalid_archive">有効なLinux rootfsバックアップアーカイブではありません</string>
 

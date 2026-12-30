@@ -195,7 +195,7 @@
     <string name="backup_import_cancelled">已取消导入备份，原有系统已保留</string>
     <string name="backup_import_failed">无法导入备份：%1$s</string>
     <string name="backup_error_no_space">可用存储空间不足</string>
-    <string name="backup_error_unsupported_distro">仅支持 Alpine Linux 和 Debian 备份</string>
+    <string name="backup_error_unsupported_distro">Only Alpine Linux, Debian, Arch Linux and Kali Linux backups are supported</string>
     <string name="backup_error_wrong_arch">此备份不适用于 64 位 ARM（aarch64）架构</string>
     <string name="backup_error_invalid_archive">该文件不是有效的 Linux rootfs 备份归档</string>
 

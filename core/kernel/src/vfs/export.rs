@@ -62,6 +62,7 @@ pub enum BackupDistro {
     Alpine,
     Debian,
     Arch,
+    Kali,
 }
 
 impl BackupDistro {
@@ -71,6 +72,7 @@ impl BackupDistro {
             BackupDistro::Alpine => "alpine",
             BackupDistro::Debian => "debian",
             BackupDistro::Arch => "arch",
+            BackupDistro::Kali => "kali",
         }
     }
 }
@@ -78,7 +80,8 @@ impl BackupDistro {
 /// Why an imported backup store was rejected before activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupValidationError {
-    /// Neither `/etc/alpine-release`, `/etc/debian_version` nor `/etc/arch-release` was found.
+    /// No supported distro marker (`/etc/alpine-release`, `/etc/debian_version`,
+    /// `/etc/arch-release`, or Kali's sources/keyring) was found.
     UnsupportedDistro,
     /// `/bin/sh` (or its `#!` interpreter) is an ELF for an unsupported architecture.
     WrongArchitecture,
@@ -183,6 +186,8 @@ pub fn validate_imported_store(store: &Store) -> Result<BackupDistro, BackupVali
 fn validate_in_snapshot(store: &Store) -> Result<BackupDistro, BackupValidationError> {
     let distro = if resolves_to_regular(store, b"/etc/alpine-release")? {
         BackupDistro::Alpine
+    } else if resolves_to_regular(store, b"/etc/apt/sources.list.d/kali.sources")? {
+        BackupDistro::Kali
     } else if resolves_to_regular(store, b"/etc/debian_version")? {
         BackupDistro::Debian
     } else if resolves_to_regular(store, b"/etc/arch-release")? {

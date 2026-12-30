@@ -197,7 +197,7 @@
     <string name="backup_import_cancelled">Backup import cancelled. Your previous system was kept.</string>
     <string name="backup_import_failed">Could not import backup: %1$s</string>
     <string name="backup_error_no_space">Not enough storage space available</string>
-    <string name="backup_error_unsupported_distro">Only Alpine Linux and Debian backups are supported</string>
+    <string name="backup_error_unsupported_distro">Only Alpine Linux, Debian, Arch Linux and Kali Linux backups are supported</string>
     <string name="backup_error_wrong_arch">This backup is not for 64-bit ARM (aarch64)</string>
     <string name="backup_error_invalid_archive">The file is not a valid Linux rootfs backup archive</string>
 

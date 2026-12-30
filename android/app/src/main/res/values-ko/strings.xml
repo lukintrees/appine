@@ -195,7 +195,7 @@
     <string name="backup_import_cancelled">백업 가져오기가 취소되었습니다. 기존 시스템이 유지됩니다.</string>
     <string name="backup_import_failed">백업을 가져올 수 없습니다: %1$s</string>
     <string name="backup_error_no_space">사용 가능한 저장 공간이 부족합니다</string>
-    <string name="backup_error_unsupported_distro">Alpine Linux 및 Debian 백업만 지원됩니다</string>
+    <string name="backup_error_unsupported_distro">Only Alpine Linux, Debian, Arch Linux and Kali Linux backups are supported</string>
     <string name="backup_error_wrong_arch">이 백업은 64비트 ARM(aarch64)용이 아닙니다</string>
     <string name="backup_error_invalid_archive">올바른 Linux rootfs 백업 아카이브가 아닙니다</string>
 

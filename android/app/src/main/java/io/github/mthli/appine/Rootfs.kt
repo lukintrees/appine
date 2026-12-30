@@ -123,12 +123,38 @@ internal object Rootfs {
             "/etc/pacman.d/mirrorlist",
             "aarch64/core/core.db",
         ),
+
+        /**
+         * A minimal Kali GNU/Linux Rolling rootfs trimmed from the official
+         * `kalilinux/kali-rolling` Docker image (Kali 2026.4): apt, bash, coreutils and the base
+         * system, with docs, manuals, locales and package caches removed. Appine hosts the tarball
+         * as a release asset. Kali is Debian-based, so it uses the Debian apt path and the
+         * kali-archive-keyring.
+         */
+        KALI(
+            "Kali Linux",
+            Download(
+                listOf(
+                    "https://github.com/lukintrees/appine-arch/releases/download/" +
+                        "kali-rootfs-20261230/kali-rolling-aarch64-minimal.tar.gz",
+                ),
+                "1c254675f3c28423504360bcd0564f39ffdf286947a93b3cc7baf809e4c5ddfc",
+                33_705_470,
+            ),
+            "/etc/apt/sources.list.d/kali.sources",
+            "dists/kali-rolling/InRelease",
+        ),
         ;
 
         fun address(mirror: Mirror): String = when (this) {
             ALPINE -> "https://${mirror.alpineHost}/alpine"
             DEBIAN -> mirror.debianHost
             ARCH -> "https://${mirror.alpineHost}/archlinuxarm"
+            KALI -> if (mirror == Mirror.OFFICIAL) {
+                "http://${mirror.alpineHost}/kali"
+            } else {
+                "https://${mirror.alpineHost}/kali"
+            }
         }
 
         val mirrors: List<String> get() = Mirror.entries.map(::address)
@@ -518,6 +544,7 @@ internal object Rootfs {
                 "alpine" -> Distro.ALPINE
                 "debian" -> Distro.DEBIAN
                 "arch" -> Distro.ARCH
+                "kali" -> Distro.KALI
                 else -> throw BackupError(BackupFailure.INVALID_ARCHIVE, "unknown backup distro: $distroName")
             }
             if (isCancelled()) throw Cancelled()
@@ -758,7 +785,7 @@ internal object Rootfs {
                 )
                 write(access, "/etc/resolv.conf", "nameserver 127.0.0.53\n")
             }
-            Distro.DEBIAN -> {
+            Distro.DEBIAN, Distro.KALI -> {
                 // Debian's has no hosts, and resolv.conf points at 1.1.1.1. DNS must go through the
                 // kernel layer's stub (the kernel/net map) for the system's Private DNS and VPNs to
                 // take effect
@@ -771,6 +798,7 @@ internal object Rootfs {
             Distro.ALPINE -> listOf("apk", "apk update", "apk search", "apk add")
             Distro.DEBIAN -> listOf("apt", "apt update", "apt search", "apt install")
             Distro.ARCH -> listOf("pacman", "pacman -Sy", "pacman -Ss", "pacman -S")
+            Distro.KALI -> listOf("apt", "apt update", "apt search", "apt install")
         }
         write(
             access, "/etc/motd",
@@ -823,6 +851,15 @@ internal object Rootfs {
         Distro.ARCH ->
             (listOf(address) + mirrors.filter { it != address })
                 .joinToString("") { "Server = $it/${'$'}arch/${'$'}repo\n" }
+        Distro.KALI ->
+            """
+            Types: deb
+            URIs: $address
+            Suites: kali-rolling
+            Components: main contrib non-free non-free-firmware
+            Signed-By: /usr/share/keyrings/kali-archive-keyring.gpg
+
+            """.trimIndent()
         }
     }
 
