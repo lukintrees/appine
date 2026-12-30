@@ -123,11 +123,16 @@
     <string name="settings">設定</string>
     <string name="settings_group_system">系統</string>
 
-    <string name="settings_distro">發行版</string>
-    <string name="distro_installed">已安裝</string>
+    <string name="settings_rootfs">根檔案系統</string>
+    <string name="add_rootfs">新增根檔案系統</string>
+    <string name="add_rootfs_title">新建根檔案系統</string>
+    <string name="rootfs_name_hint">根檔案系統名稱</string>
+    <string name="rootfs_active">執行中</string>
+    <string name="rootfs_not_installed">未安裝</string>
+    <string name="switch_message_new">將把 %1$s 安裝為新的根檔案系統。目前的根檔案系統及其檔案會保留。</string>
+    <string name="switch_message_new_download">將先下載 %1$s（%2$d MB），目前的系統會繼續執行。目前的根檔案系統及其檔案會保留。</string>
     <string name="switch_title">切換至 %1$s？</string>
     <string name="switch_message">所有工作階段都會結束，rootfs 中的所有檔案（包括 /root）都會刪除，然後匯入 %1$s。</string>
-    <string name="switch_message_download">先下載 %1$s（%2$d MB），期間仍可使用目前的系統。下載完成後，所有工作階段都會結束，rootfs 中的所有檔案（包括 /root）都會刪除。</string>
     <string name="switch_confirm">繼續</string>
     <string name="switch_downloading">正在下載 %1$s：%2$d / %3$d MB，輕觸即可取消</string>
     <string name="cancel_download_title">停止下載 %1$s？</string>

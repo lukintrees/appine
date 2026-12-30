@@ -123,11 +123,16 @@
     <string name="settings">設定</string>
     <string name="settings_group_system">システム</string>
 
-    <string name="settings_distro">ディストリビューション</string>
-    <string name="distro_installed">インストール済み</string>
+    <string name="settings_rootfs">ルートファイルシステム</string>
+    <string name="add_rootfs">ルートファイルシステムを追加</string>
+    <string name="add_rootfs_title">新しいルートファイルシステム</string>
+    <string name="rootfs_name_hint">ルートファイルシステム名</string>
+    <string name="rootfs_active">実行中</string>
+    <string name="rootfs_not_installed">未インストール</string>
+    <string name="switch_message_new">%1$s は新しいルートファイルシステムとしてインストールされます。現在のルートファイルシステムとファイルは保持されます。</string>
+    <string name="switch_message_new_download">まず %1$s (%2$d MB) がダウンロードされます。現在のシステムはその間も動作します。現在のルートファイルシステムとファイルは保持されます。</string>
     <string name="switch_title">%1$sに切り替えますか？</string>
     <string name="switch_message">すべてのセッションが終了し、/rootを含むrootfs内のすべてのファイルが削除されます。その後、%1$sがインポートされます。</string>
-    <string name="switch_message_download">まず%1$s（%2$d MB）をダウンロードします。その間は現在のシステムを引き続き使用できます。完了後、すべてのセッションが終了し、/rootを含むrootfs内のすべてのファイルが削除されます。</string>
     <string name="switch_confirm">続行</string>
     <string name="switch_downloading">%1$sをダウンロード中… %2$d / %3$d MB。タップでキャンセル</string>
     <string name="cancel_download_title">%1$sのダウンロードを中止しますか？</string>

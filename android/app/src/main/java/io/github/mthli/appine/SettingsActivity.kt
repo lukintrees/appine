@@ -194,7 +194,7 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
-        distro = action(R.string.settings_distro) { onDistro() }
+        distro = action(R.string.settings_rootfs) { onDistro() }
         packageSource = action(R.string.settings_package_source) { updateSources(openPicker = true) }
         exportBackup = action(R.string.settings_export_backup) { onExportBackup() }
         importBackup = action(R.string.settings_import_backup) { onImportBackup() }
@@ -627,12 +627,13 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         }
         val running = s.machine != 0L
         val sw = s.switching
+        val activeEntry = Rootfs.active(requireContext())
         val installed = Rootfs.installed(requireContext())
         val idle = running && sw == null
         distro.set(
             when {
-                sw != null -> getString(R.string.switch_downloading, sw.distro.label, sw.done shr 20, sw.total shr 20)
-                running || s.startError != null -> installed?.label.orEmpty()
+                sw != null -> getString(R.string.switch_downloading, sw.entry.name, sw.done shr 20, sw.total shr 20)
+                running || s.startError != null -> activeEntry?.let { "${it.name} — ${it.distro.label}" } ?: installed?.label.orEmpty()
                 else -> s.progress ?: getString(R.string.starting)
             },
             sw != null || s.canSwitch,
@@ -647,8 +648,8 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         exportBackup.set(getString(R.string.export_backup_summary), s.canExport && !backupPending.exportBusy)
         importBackup.set(getString(R.string.import_backup_summary), s.canImport && !backupPending.importBusy)
         reset.set(getString(R.string.reset_summary), s.canSwitch)
-        // Removing is only offered with more than one rootfs installed, and never for the running one
-        val removable = Rootfs.stores(requireContext()).size > 1
+        // Removing is only offered when another rootfs is registered besides the running one
+        val removable = Rootfs.stores(requireContext()).any { it.dir != activeEntry?.dir }
         remove.isVisible = removable
         remove.set(getString(R.string.remove_summary), s.canRemove && removable)
         tier.set(getString(tierSummaryRes(s.tier)), idle)
@@ -823,23 +824,63 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
         val s = service ?: return
         s.switching?.let { sw ->
             MaterialAlertDialogBuilder(requireContext())
-                .setTitle(getString(R.string.cancel_download_title, sw.distro.label))
+                .setTitle(getString(R.string.cancel_download_title, sw.entry.name))
                 .setPositiveButton(R.string.cancel_download) { _, _ -> s.cancelSwitch() }
                 .setNegativeButton(R.string.keep_downloading, null)
                 .showPrivate()
             return
         }
-        val distros = Rootfs.Distro.entries
-        val installed = Rootfs.installed(requireContext())
-        val installedSet = Rootfs.stores(requireContext()).map { it.distro }.toSet()
-        val labels = distros.map {
-            if (it in installedSet) "${it.label} (${getString(R.string.distro_installed)})" else it.label
+        val entries = Rootfs.stores(requireContext())
+        val active = Rootfs.active(requireContext())
+        if (entries.isEmpty()) {
+            onAddRootfs()
+            return
+        }
+        val labels = entries.map { entry ->
+            val state = when {
+                entry.dir == active?.dir -> getString(R.string.rootfs_active)
+                !Rootfs.isInstalled(requireContext(), entry) -> getString(R.string.rootfs_not_installed)
+                else -> null
+            }
+            if (state != null) "${entry.name} — ${entry.distro.label} ($state)" else "${entry.name} — ${entry.distro.label}"
         }
         MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.settings_distro)
-            .setSingleChoiceItems(labels.toTypedArray(), distros.indexOf(installed)) { dialog, i ->
+            .setTitle(R.string.settings_rootfs)
+            .setSingleChoiceItems(labels.toTypedArray(), entries.indexOfFirst { it.dir == active?.dir }) { dialog, i ->
                 dialog.dismiss()
-                if (distros[i] != installed) confirmSwitch(distros[i], getString(R.string.switch_title, distros[i].label))
+                if (entries[i].dir != active?.dir) {
+                    confirmSwitch(entries[i], getString(R.string.switch_title, entries[i].name))
+                }
+            }
+            .setNeutralButton(R.string.add_rootfs) { _, _ -> onAddRootfs() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .showPrivate()
+    }
+
+    /** Asks for a distro and a name, then creates and installs a new rootfs instance. */
+    private fun onAddRootfs() {
+        val s = service ?: return
+        val distros = Rootfs.Distro.entries
+        val labels = distros.map { it.label }
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.add_rootfs_title)
+            .setSingleChoiceItems(labels.toTypedArray(), -1) { dialog, i ->
+                dialog.dismiss()
+                val distro = distros[i]
+                val input = android.widget.EditText(requireContext()).apply {
+                    hint = getString(R.string.rootfs_name_hint)
+                    setText(distro.label)
+                    setSingleLine(true)
+                }
+                MaterialAlertDialogBuilder(requireContext())
+                    .setTitle(R.string.add_rootfs_title)
+                    .setView(input)
+                    .setPositiveButton(R.string.add_rootfs) { _, _ ->
+                        val name = input.text.toString().trim().ifBlank { distro.label }
+                        s.addRootfs(distro, name)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .showPrivate()
             }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
@@ -929,10 +970,10 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
 
     /** Removes an installed rootfs that is not the running one. */
     private fun onRemove() {
-        val active = Rootfs.active(requireContext())?.distro
-        val removable = Rootfs.stores(requireContext()).filter { it.distro != active }.map { it.distro }
+        val active = Rootfs.active(requireContext())?.dir
+        val removable = Rootfs.stores(requireContext()).filter { it.dir != active }
         if (removable.isEmpty()) return
-        val labels = removable.map { it.label }
+        val labels = removable.map { "${it.name} — ${it.distro.label}" }
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(R.string.settings_remove_rootfs)
             .setSingleChoiceItems(labels.toTypedArray(), -1) { dialog, i ->
@@ -943,31 +984,31 @@ class SettingsFragment : PreferenceFragmentCompat(), TerminalService.Listener {
             .showPrivate()
     }
 
-    private fun confirmRemove(distro: Rootfs.Distro) {
+    private fun confirmRemove(entry: Rootfs.Installed) {
         MaterialAlertDialogBuilder(requireContext())
-            .setTitle(getString(R.string.remove_title, distro.label))
-            .setMessage(getString(R.string.remove_message, distro.label))
-            .setPositiveButton(R.string.remove_confirm) { _, _ -> service?.removeRootfs(distro) }
+            .setTitle(getString(R.string.remove_title, entry.label))
+            .setMessage(getString(R.string.remove_message, entry.label))
+            .setPositiveButton(R.string.remove_confirm) { _, _ -> service?.removeRootfs(entry) }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
     }
 
     /**
-     * Confirms before switching to [distro]: an installed one keeps its files, a new one is
+     * Confirms before switching to [entry]: an installed rootfs keeps its files, a new one is
      * downloaded first.
      */
-    private fun confirmSwitch(distro: Rootfs.Distro, title: String) {
+    private fun confirmSwitch(entry: Rootfs.Installed, title: String) {
         val message = when {
-            Rootfs.isInstalled(requireContext(), distro) ->
-                getString(R.string.switch_message_installed, distro.label)
-            distro.download != null ->
-                getString(R.string.switch_message_download, distro.label, distro.download.size shr 20)
-            else -> getString(R.string.switch_message, distro.label)
+            Rootfs.isInstalled(requireContext(), entry) ->
+                getString(R.string.switch_message_installed, entry.label)
+            entry.distro.download != null ->
+                getString(R.string.switch_message_new_download, entry.label, entry.distro.download.size shr 20)
+            else -> getString(R.string.switch_message_new, entry.label)
         }
         MaterialAlertDialogBuilder(requireContext())
             .setTitle(title)
             .setMessage(message)
-            .setPositiveButton(R.string.switch_confirm) { _, _ -> service?.switchTo(distro) }
+            .setPositiveButton(R.string.switch_confirm) { _, _ -> service?.switchTo(entry) }
             .setNegativeButton(android.R.string.cancel, null)
             .showPrivate()
     }

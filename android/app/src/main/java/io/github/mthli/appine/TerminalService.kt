@@ -479,12 +479,13 @@ class TerminalService : Service() {
     data class Notice(val text: String, val toast: Boolean = false)
 
     /**
-     * A distro switch in Settings that downloads a new rootfs: the tarball of [distro] is
+     * A rootfs switch in Settings that downloads a new instance: the tarball of its distro is
      * downloading in the background while the old system keeps running.
      */
-    internal class Switch(val distro: Rootfs.Distro) {
+    internal class Switch(val entry: Rootfs.Installed) {
+        val distro: Rootfs.Distro get() = entry.distro
         @Volatile var done = 0L
-        @Volatile var total = distro.download?.size ?: 0L
+        @Volatile var total = entry.distro.download?.size ?: 0L
         @Volatile var cancelled = false
     }
 
@@ -696,7 +697,7 @@ class TerminalService : Service() {
      * A distro switch whose download finished while the kernel was restarting (a guest reboot):
      * replaced as soon as the new kernel is up or has failed.
      */
-    private var pendingReplace: Rootfs.Distro? = null
+    private var pendingReplace: Rootfs.Installed? = null
 
     /** The kernel handle, 0 before the start. */
     var machine = 0L
@@ -1113,7 +1114,8 @@ class TerminalService : Service() {
         startError = null
         lifecycle.starting = true
         updateWakeLock()
-        if (distro != null) preparing(getString(R.string.preparing, distro.label))
+        val target = distro?.let { d -> Rootfs.active(this)?.takeIf { it.distro == d } }
+        if (distro != null) preparing(getString(R.string.preparing, target?.name ?: distro.label))
         val tier = tier
         val gpu = gpu
         val gpuDmabuf = gpu && gpuDmabuf
@@ -1121,8 +1123,10 @@ class TerminalService : Service() {
         thread(name = "appine-start") {
             val result = runCatching {
                 if (distro != null) {
-                    Rootfs.prepare(this, distro, startMirrorProbes = Rootfs::probeMirrors, progress = { done, total ->
-                        val text = getString(R.string.downloading, distro.label, done shr 20, total shr 20)
+                    val store = target?.let { Rootfs.dir(this, it) } ?: Rootfs.dir(this, distro)
+                    val name = target?.name ?: distro.label
+                    Rootfs.prepare(this, distro, store = store, startMirrorProbes = Rootfs::probeMirrors, progress = { done, total ->
+                        val text = getString(R.string.downloading, name, done shr 20, total shr 20)
                         main.post { if (!lifecycle.destroyed) preparing(text) }
                     })
                 }
@@ -2034,26 +2038,26 @@ class TerminalService : Service() {
     }
 
     /**
-     * Switches to [distro] (from Settings). An installed rootfs switches at once; a new one has its
+     * Switches to [entry] (from Settings). An installed rootfs switches at once; a new one has its
      * tarball downloaded and verified in the background while the old system keeps running, which
      * can be cancelled ([cancelSwitch]). Only when the download is done (or was not needed) are all
-     * sessions ended, the kernel stopped and [distro] made the active store; the previous rootfs
+     * sessions ended, the kernel stopped and [entry] made the active store; the previous rootfs
      * stays installed. If the download fails the old system stays untouched.
      */
-    internal fun switchTo(distro: Rootfs.Distro) {
+    internal fun switchTo(entry: Rootfs.Installed) {
         if (!canSwitch) return
-        if (Rootfs.isInstalled(this, distro)) {
-            replace(distro)
+        if (Rootfs.isInstalled(this, entry)) {
+            replace(entry)
             return
         }
-        val sw = Switch(distro)
+        val sw = Switch(entry)
         switching = sw
         downloader = sw
         updateWakeLock()
         settingsChanged()
         thread(name = "appine-download") {
             val result = runCatching {
-                Rootfs.download(this, distro, progress = { done, total ->
+                Rootfs.download(this, entry.distro, progress = { done, total ->
                     sw.done = done
                     sw.total = total
                     main.post { if (switching === sw) settingsChanged() }
@@ -2070,14 +2074,14 @@ class TerminalService : Service() {
                 switching = null
                 result.onSuccess {
                     when {
-                        machine != 0L || startError != null -> replace(distro)
+                        machine != 0L || startError != null -> replace(entry)
                         // The kernel is restarting (a guest reboot): replace once it is up
-                        lifecycle.starting || lifecycle.transitioning -> pendingReplace = distro
+                        lifecycle.starting || lifecycle.transitioning -> pendingReplace = entry
                     }
                 }.onFailure {
                     if (it !is Rootfs.Cancelled) {
-                        Log.w(TAG, "cannot download ${distro.label}", it)
-                        tell(getString(R.string.download_failed, distro.label, it.message ?: it.toString()))
+                        Log.w(TAG, "cannot download ${entry.label}", it)
+                        tell(getString(R.string.download_failed, entry.label, it.message ?: it.toString()))
                     }
                     // The old system stays: after a failed start, nothing is left to keep running
                     stopIfFailed()
@@ -2086,6 +2090,22 @@ class TerminalService : Service() {
                 settingsChanged()
             }
         }
+    }
+
+    /** Switches to an installed rootfs of [distro], or creates and installs a new default one. */
+    internal fun switchTo(distro: Rootfs.Distro) {
+        if (!canSwitch) return
+        val entries = Rootfs.stores(this).filter { it.distro == distro }
+        val entry = entries.firstOrNull { Rootfs.isInstalled(this, it) }
+            ?: entries.firstOrNull()
+            ?: Rootfs.create(this, distro, distro.label)
+        switchTo(entry)
+    }
+
+    /** Creates a new rootfs of [distro] named [name] and switches to it. */
+    internal fun addRootfs(distro: Rootfs.Distro, name: String) {
+        if (!canSwitch) return
+        switchTo(Rootfs.create(this, distro, name))
     }
 
     /** No switch after all: abort the download (keeping no partial file). */
@@ -2099,13 +2119,13 @@ class TerminalService : Service() {
     }
 
     /**
-     * After [switchTo] has downloaded (or for an installed [distro]): ends all sessions, stops the
-     * kernel (there is none if the start failed) and makes [distro] the active store; with [reset],
-     * the active store's files are deleted first and [distro] re-imported. The previous rootfs stays
-     * installed unless it is the one being reset. Stopping the kernel and deleting files are done on
-     * [worker].
+     * After [switchTo] has downloaded (or for an installed [entry]): ends all sessions, stops the
+     * kernel (there is none if the start failed) and makes [entry] the active store; with [reset],
+     * the active store's files are deleted first and its distro re-imported. The previous rootfs
+     * stays installed unless it is the one being reset. Stopping the kernel and deleting files are
+     * done on [worker].
      */
-    private fun replace(distro: Rootfs.Distro, reset: Boolean = false) {
+    private fun replace(entry: Rootfs.Installed, reset: Boolean = false) {
         if (lifecycle.destroyed) return
         // The old accounts and path-based document grants belong to the store being left.
         Settings.clearLogin(this)
@@ -2114,11 +2134,11 @@ class TerminalService : Service() {
         lifecycle.transitioning = true
         val m = detach()
         startError = null
-        preparing(getString(R.string.preparing, distro.label))
+        preparing(getString(R.string.preparing, entry.label))
         worker.execute {
             if (m != 0L) Native.stop(m)
             val error = if (reset) runCatching { Rootfs.reset(this) }.exceptionOrNull() else null
-            if (error == null) Rootfs.activate(this, distro)
+            if (error == null) Rootfs.activate(this, entry)
             // Revoke again after deletion in case a grant was issued while stopping the old kernel.
             Documents.revokeAccess(this)
             Documents.rootsChanged(this)
@@ -2130,10 +2150,10 @@ class TerminalService : Service() {
                     } else if (lifecycle.exiting) {
                         finishExit(0)
                     } else {
-                        startFailed(distro, error)
+                        startFailed(entry.distro, error)
                     }
                 } else {
-                    lifecycle.completeTransition(distro, ::start, ::finishExit)
+                    lifecycle.completeTransition(entry.distro, ::start, ::finishExit)
                 }
             }
         }
@@ -2145,7 +2165,8 @@ class TerminalService : Service() {
      */
     internal fun resetRootfs() {
         if (!canSwitch) return
-        replace(Rootfs.installed(this) ?: Rootfs.Distro.ALPINE, reset = true)
+        val entry = Rootfs.active(this) ?: Rootfs.create(this, Rootfs.Distro.ALPINE, Rootfs.Distro.ALPINE.label)
+        replace(entry, reset = true)
     }
 
     /** Removing an installed rootfs is possible when no switch, download or backup is running. */
@@ -2156,18 +2177,25 @@ class TerminalService : Service() {
      * Removes an installed rootfs that is not the running one (Settings): its store directory and
      * its registry entry go; the running system is untouched.
      */
-    internal fun removeRootfs(distro: Rootfs.Distro) {
-        if (!canRemove || Rootfs.active(this)?.distro == distro) return
+    internal fun removeRootfs(entry: Rootfs.Installed) {
+        if (!canRemove || Rootfs.active(this)?.dir == entry.dir) return
         thread(name = "appine-remove") {
-            val result = runCatching { Rootfs.remove(this, distro) }
+            val result = runCatching { Rootfs.remove(this, entry) }
             main.post {
                 result.onFailure {
-                    Log.w(TAG, "cannot remove ${distro.label}", it)
-                    tell(getString(R.string.remove_failed, distro.label, it.message ?: it.toString()))
+                    Log.w(TAG, "cannot remove ${entry.label}", it)
+                    tell(getString(R.string.remove_failed, entry.label, it.message ?: it.toString()))
                 }
                 settingsChanged()
             }
         }
+    }
+
+    /** Removes a non-active rootfs of [distro] (older single-distro callers/tests). */
+    internal fun removeRootfs(distro: Rootfs.Distro) {
+        val active = Rootfs.active(this)?.dir
+        val entry = Rootfs.stores(this).firstOrNull { it.distro == distro && it.dir != active } ?: return
+        removeRootfs(entry)
     }
 
     /**

@@ -123,11 +123,16 @@
     <string name="settings">설정</string>
     <string name="settings_group_system">시스템</string>
 
-    <string name="settings_distro">배포판</string>
-    <string name="distro_installed">설치됨</string>
+    <string name="settings_rootfs">루트 파일 시스템</string>
+    <string name="add_rootfs">루트 파일 시스템 추가</string>
+    <string name="add_rootfs_title">새 루트 파일 시스템</string>
+    <string name="rootfs_name_hint">루트 파일 시스템 이름</string>
+    <string name="rootfs_active">실행 중</string>
+    <string name="rootfs_not_installed">설치되지 않음</string>
+    <string name="switch_message_new">%1$s이(가) 새 루트 파일 시스템으로 설치됩니다. 현재 루트 파일 시스템과 파일은 유지됩니다.</string>
+    <string name="switch_message_new_download">%1$s(%2$d MB)이(가) 먼저 다운로드됩니다. 현재 시스템은 계속 실행됩니다. 현재 루트 파일 시스템과 파일은 유지됩니다.</string>
     <string name="switch_title">%1$s 배포판으로 전환할까요?</string>
     <string name="switch_message">모든 세션이 종료되고 /root를 포함한 rootfs의 모든 파일이 삭제됩니다. 그런 다음 %1$s 배포판을 가져옵니다.</string>
-    <string name="switch_message_download">먼저 %1$s(%2$d MB)를 다운로드합니다. 다운로드 중에는 현재 시스템을 계속 사용할 수 있습니다. 완료되면 모든 세션이 종료되고 /root를 포함한 rootfs의 모든 파일이 삭제됩니다.</string>
     <string name="switch_confirm">계속</string>
     <string name="switch_downloading">%1$s 다운로드 중… %2$d / %3$d MB. 탭하여 취소</string>
     <string name="cancel_download_title">%1$s 다운로드를 중지할까요?</string>

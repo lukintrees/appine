@@ -46,4 +46,28 @@ class RootfsRegistryTest {
         assertEquals("", Rootfs.serializeStores(emptyList()))
         assertTrue(Rootfs.parseStores("").isEmpty())
     }
+
+    @Test
+    fun namedInstancesRoundTripAndKeepOldEntriesCompatible() {
+        val list = listOf(
+            Rootfs.Installed(Rootfs.Distro.ALPINE, "rootfs"),
+            Rootfs.Installed(Rootfs.Distro.ALPINE, "rootfs-alpine-2", "Work, dev: 1"),
+            Rootfs.Installed(Rootfs.Distro.DEBIAN, "rootfs-debian", "Debian test"),
+        )
+        val raw = Rootfs.serializeStores(list)
+        assertEquals("ALPINE:rootfs,ALPINE:rootfs-alpine-2:Work%2C+dev%3A+1,DEBIAN:rootfs-debian:Debian+test", raw)
+        assertEquals(list, Rootfs.parseStores(raw))
+    }
+
+    @Test
+    fun oldTwoFieldEntriesGetTheDistroLabelAsName() {
+        val list = Rootfs.parseStores("ALPINE:rootfs,DEBIAN:rootfs-debian")
+        assertEquals(
+            listOf(
+                Rootfs.Installed(Rootfs.Distro.ALPINE, "rootfs", Rootfs.Distro.ALPINE.label),
+                Rootfs.Installed(Rootfs.Distro.DEBIAN, "rootfs-debian", Rootfs.Distro.DEBIAN.label),
+            ),
+            list,
+        )
+    }
 }

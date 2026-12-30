@@ -21,6 +21,8 @@ import java.io.IOException
 import java.io.SyncFailedException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -195,10 +197,11 @@ internal object Rootfs {
     private const val KEY_DISTRO = "distro"
 
     /**
-     * The registry of installed rootfses: `DISTRO:DIR` pairs separated by commas, where DIR is a
-     * store's directory under filesDir. One entry per distro and per directory. The store imported
-     * before the registry existed keeps its directory [LEGACY_DIR]; new ones are named after their
-     * distro.
+     * The registry of installed rootfses: comma-separated `DISTRO:DIR` or `DISTRO:DIR:NAME` entries
+     * (NAME URL-encoded and omitted when it equals the distro label), where DIR is a store's
+     * directory under filesDir. Any number of rootfses may share a distro; the directory is the
+     * instance identity. The store imported before the registry existed keeps its directory
+     * [LEGACY_DIR].
      */
     private const val KEY_STORES = "stores"
 
@@ -209,10 +212,12 @@ internal object Rootfs {
     private const val LEGACY_DIR = "rootfs"
 
     /**
-     * One installed rootfs: [distro] is what its store holds, [dir] the store's directory under
-     * filesDir.
+     * One rootfs instance: [distro] is what its store runs, [dir] its store directory under
+     * filesDir (also its unique identity), and [name] the user-visible name.
      */
-    data class Installed(val distro: Distro, val dir: String)
+    data class Installed(val distro: Distro, val dir: String, val name: String = distro.label) {
+        val label: String get() = name.ifBlank { distro.label }
+    }
 
     /** The store's read-write lock. The kernel must be the only user of the store when it opens it;
      * only then does it do the boot cleanup (emptying `/dev/shm` and `/run`, deleting objects that
@@ -257,14 +262,25 @@ internal object Rootfs {
 
     internal fun parseStores(raw: String): List<Installed> = raw.split(',').mapNotNull { entry ->
         val parts = entry.split(':')
-        if (parts.size != 2) return@mapNotNull null
+        if (parts.size != 2 && parts.size != 3) return@mapNotNull null
         val distro = Distro.entries.firstOrNull { it.name == parts[0] } ?: return@mapNotNull null
         if (parts[1].isEmpty()) return@mapNotNull null
-        Installed(distro, parts[1])
+        val name = if (parts.size == 3) {
+            runCatching { URLDecoder.decode(parts[2], Charsets.UTF_8.name()) }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: distro.label
+        } else {
+            distro.label
+        }
+        Installed(distro, parts[1], name)
     }
 
-    internal fun serializeStores(list: List<Installed>) =
-        list.joinToString(",") { "${it.distro.name}:${it.dir}" }
+    internal fun serializeStores(list: List<Installed>) = list.joinToString(",") { entry ->
+        if (entry.name == entry.distro.label) {
+            "${entry.distro.name}:${entry.dir}"
+        } else {
+            "${entry.distro.name}:${entry.dir}:${URLEncoder.encode(entry.name, Charsets.UTF_8.name())}"
+        }
+    }
 
     private fun migrate(context: Context): List<Installed> {
         val distro = importing(context)
@@ -273,7 +289,7 @@ internal object Rootfs {
         } else {
             emptyList()
         }
-        persist(context, list, list.firstOrNull()?.distro?.name)
+        persist(context, list, list.firstOrNull()?.dir)
         return list
     }
 
@@ -287,24 +303,61 @@ internal object Rootfs {
 
     /** The store the app runs and shows, null while no registered store is ready. */
     fun active(context: Context): Installed? {
-        val name = prefs(context).getString(KEY_ACTIVE, null) ?: return null
-        return stores(context).firstOrNull { it.distro.name == name }
+        // New records store the instance directory; old records stored the distro name.
+        val key = prefs(context).getString(KEY_ACTIVE, null) ?: return null
+        val list = stores(context)
+        return list.firstOrNull { it.dir == key } ?: list.firstOrNull { it.distro.name == key }
     }
 
     /** Whether [distro] has an installed, ready store (which need not be the active one). */
     fun isInstalled(context: Context, distro: Distro): Boolean =
         stores(context).any { it.distro == distro && isReady(File(context.filesDir, it.dir)) }
 
+    /** Whether [entry]'s store is installed and ready. */
+    fun isInstalled(context: Context, entry: Installed): Boolean =
+        isReady(File(context.filesDir, entry.dir))
+
     /**
-     * The store directory of [distro]: its registry entry's, or the one a new import of it would
-     * use.
+     * The store directory of [distro]: its first registry entry's, or the one a new import of it
+     * would use. Prefer [dir] with an explicit [Installed] instance.
      */
     fun dir(context: Context, distro: Distro): File = File(
         context.filesDir,
         stores(context).firstOrNull { it.distro == distro }?.dir ?: dirName(distro),
     )
 
+    fun dir(context: Context, entry: Installed): File = File(context.filesDir, entry.dir)
+
     private fun dirName(distro: Distro) = "rootfs-" + distro.name.lowercase()
+
+    /**
+     * Registers a new, empty rootfs [name] for [distro] and returns its entry. The store directory
+     * is unique across instances; the entry is not activated until its import succeeds.
+     */
+    @Synchronized
+    fun create(context: Context, distro: Distro, name: String): Installed {
+        val list = stores(context).toMutableList()
+        val base = dirName(distro)
+        var dir = base
+        var n = 2
+        while (list.any { it.dir == dir } || File(context.filesDir, dir).exists()) {
+            dir = "$base-$n"
+            n++
+        }
+        val wanted = name.trim().ifBlank { distro.label }
+        var unique = wanted
+        var suffix = 2
+        while (list.any { it.name == unique }) {
+            unique = "$wanted $suffix"
+            suffix++
+        }
+        val entry = Installed(distro, dir, unique)
+        list.add(entry)
+        val activeKey = prefs(context).getString(KEY_ACTIVE, null)
+        val active = list.firstOrNull { it.dir == activeKey } ?: list.firstOrNull { it.distro.name == activeKey }
+        persist(context, list, active?.dir)
+        return entry
+    }
 
     /**
      * Makes [distro]'s store the app's active one, registering it under its directory if it is not
@@ -314,8 +367,23 @@ internal object Rootfs {
      */
     @Synchronized
     fun activate(context: Context, distro: Distro, dir: String? = null) {
-        val d = dir ?: stores(context).firstOrNull { it.distro == distro }?.dir ?: dirName(distro)
-        persist(context, stores(context).filter { it.dir != d } + Installed(distro, d), distro.name)
+        val list = stores(context).toMutableList()
+        val d = dir
+            ?: list.firstOrNull { it.distro == distro && isReady(File(context.filesDir, it.dir)) }?.dir
+            ?: list.firstOrNull { it.distro == distro }?.dir
+            ?: dirName(distro)
+        val index = list.indexOfFirst { it.dir == d }
+        if (index >= 0) list[index] = list[index].copy(distro = distro) else list.add(Installed(distro, d))
+        persist(context, list, d)
+    }
+
+    /** Makes [entry] the active rootfs, preserving its name and distro. */
+    @Synchronized
+    fun activate(context: Context, entry: Installed) {
+        val list = stores(context).toMutableList()
+        val index = list.indexOfFirst { it.dir == entry.dir }
+        if (index >= 0) list[index] = entry else list.add(entry)
+        persist(context, list, entry.dir)
     }
 
     /**
@@ -605,11 +673,13 @@ internal object Rootfs {
         startMirrorProbes: (Distro) -> Map<String, Future<Double?>> = { emptyMap() },
     ) {
         val dbtCache = dbtCacheFor(context, store)
+        val entry = stores(context).firstOrNull { it.dir == store.name }
         recoverSwap(store, dbtCache = dbtCache)
         if (isReady(store)) {
             // A ready store of the app re-registers itself, so a cleared registry heals on the
             // next import or switch
-            if (store == dir(context, distro)) activate(context, distro)
+            if (entry != null) activate(context, entry)
+            else if (store == dir(context, distro)) activate(context, distro, store.name)
             return
         }
         awaitCleanup()
@@ -619,9 +689,9 @@ internal object Rootfs {
             deleteTrashDirs(dbtCache)
         }
         // The next launch resumes this distro if the app is killed before the store is in place,
-        // and once the store is there, the record is its own. Only the app's own store for the
-        // distro has one (the instrumentation tests import into others)
-        if (store == dir(context, distro)) commitDistro(context, distro)
+        // and once the store is there, the record is its own. Only registered stores of the app
+        // have one (the instrumentation tests import into others).
+        if (entry != null || store == dir(context, distro)) commitDistro(context, distro)
         val tmp = File(store.parentFile, "${store.name}.tmp")
         tmp.deleteRecursively()
         val tarball = tarball(context, distro)
@@ -650,7 +720,8 @@ internal object Rootfs {
         Native.syncRootfs(tmp.path)
         if (!tmp.renameTo(store)) throw IOException("cannot move the rootfs into place")
         syncDir(store.parentFile!!)
-        if (store == dir(context, distro)) activate(context, distro)
+        if (entry != null) activate(context, entry)
+        else if (store == dir(context, distro)) activate(context, distro, store.name)
         tarball.delete()
     }
 
@@ -1975,21 +2046,29 @@ netns = "host"
     fun reset(context: Context) = retire(context, store(context), dbtCacheDir(context))
 
     /**
-     * Removes [distro]'s store and its registry entry. The kernel must not be running it: the
-     * service only offers this for rootfses that are not the active one.
+     * Removes [entry]'s store and registry record. The kernel must not be running it: the service
+     * only offers this for rootfses that are not the active one.
      */
+    @Throws(IOException::class)
+    fun remove(context: Context, entry: Installed) {
+        retire(context, File(context.filesDir, entry.dir), dbtCache = null)
+        unregister(context, entry)
+    }
+
+    /** Removes the first registered rootfs of [distro] (older single-distro callers/tests). */
     @Throws(IOException::class)
     fun remove(context: Context, distro: Distro) {
         val entry = stores(context).firstOrNull { it.distro == distro } ?: return
-        retire(context, File(context.filesDir, entry.dir), dbtCache = null)
-        unregister(context, distro)
+        remove(context, entry)
     }
 
     @Synchronized
-    private fun unregister(context: Context, distro: Distro) {
-        val list = stores(context).filter { it.distro != distro }
-        val name = prefs(context).getString(KEY_ACTIVE, null)
-        persist(context, list, if (name == distro.name) list.firstOrNull()?.distro?.name else name)
+    private fun unregister(context: Context, entry: Installed) {
+        val list = stores(context).filter { it.dir != entry.dir }
+        val active = prefs(context).getString(KEY_ACTIVE, null)
+        val next = (list.firstOrNull { it.dir == active } ?: list.firstOrNull { it.distro.name == active })?.dir
+            ?: list.firstOrNull()?.dir
+        persist(context, list, next)
     }
 
     @Throws(IOException::class)
