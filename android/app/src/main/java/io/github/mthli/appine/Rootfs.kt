@@ -114,11 +114,11 @@ internal object Rootfs {
             "Arch Linux ARM",
             Download(
                 listOf(
-                    "https://github.com/lukintrees/appine/releases/download/" +
-                        "arch-rootfs-20261126/archlinuxarm-aarch64-minimal.tar.gz",
+                    "https://github.com/lukintrees/appine-arch/releases/download/" +
+                        "arch-rootfs-20261230/archlinuxarm-aarch64-minimal.tar.gz",
                 ),
-                "28a904b668ddd05de20deff533eb181df3e02b38888e5fb868111663fdd151e9",
-                90_074_215,
+                "a9c10888c8f59109af638dca4e3d7b4e0ab07f1dd8a5a70dbce67eb4c4be993a",
+                97_364_030,
             ),
             "/etc/pacman.d/mirrorlist",
             "aarch64/core/core.db",
@@ -151,7 +151,7 @@ internal object Rootfs {
             DEBIAN -> mirror.debianHost
             ARCH -> "https://${mirror.alpineHost}/archlinuxarm"
             KALI -> if (mirror == Mirror.OFFICIAL) {
-                "http://${mirror.alpineHost}/kali"
+                "http://http.kali.org/kali"
             } else {
                 "https://${mirror.alpineHost}/kali"
             }

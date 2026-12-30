@@ -101,6 +101,14 @@ say "installing the packages"
 pacman $pacman_conf --assume-installed systemd --assume-installed libmakepkg-dropins \
     -S --noconfirm --needed $packages >&2
 
+# A host pacman newer than the guest's writes `%INSTALLED_DB%` into local database entries; the
+# guest's libalpm does not know that key and warns on every package lookup. The key is optional
+# for the guest, so drop that section from the freshly generated database.
+for f in "$root"/var/lib/pacman/local/*/desc; do
+    [ -f "$f" ] || continue
+    sed -i '/^%INSTALLED_DB%$/,/^$/d' "$f"
+done
+
 # The chroot's device nodes, made rather than bind-mounted, so nothing outside the work directory
 # is ever reachable from it. gpg (pacman-key) needs /dev/null and /dev/urandom; the console and the
 # pseudo-terminal multiplexer are what login and a shell expect. The filesystem package ships
