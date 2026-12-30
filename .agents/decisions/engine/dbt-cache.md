@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-cache"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on engine/dbt-cache made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D23–D25, D29, D31–D37, D39–D40, and the cache/disk parts of D9, D10, D12, D27, D38, and D41.
 
@@ -128,6 +128,38 @@
 - **Watch out**: Any future code populating `struct exec_span_view` outside `EXEC_SPAN_VIEW_INIT` or `dbt_exec_span_at` must keep `writable` synchronized with `host` and `APPINE_PROT_WRITE`.
 - **Source**: d1c3c68a
 
+### D16: Tier 2 Direct Arena templates and `"APPDBTC1"` v4 disk images serialize variable-width 4 B / 8 B fault streams and fast-loop fixups
+
+- **What**: `dbt_cache.c` and `dbt_disk.c` recognize all four `DbtRegs` profiles in `dbt_valid_regs` and `appine_dbt_cache_fingerprint`, bump `DISK_VERSION` to `4u` with `uint16_t nfault_words` in existing reserved/padding bytes (preserving 48 B `dbt_disk_record`, 96 B `template`, 160 B `disk_header`, and O(1) record sizing), encode compact standard faults (`±256 KiB` `rel_pc_words`, `borrow_mask == 0`) and fast-loop faults in 1 word (`EXT = 0`) and distant/borrowed faults in 2 words (`EXT = 1`) followed by `appine_arena_fast_fixup` records, share decode/staging helpers with canonical `valid_arena_meta` and `ARENA_FAULT_MAX`/`ARENA_FAST_FIXUP_MAX` enforcement, and append prewarm fault/fixup entries under `d->lock` in Phase 2 (rewinding via `bg_prewarm_rewind_arena_locked` on Phase 4 abort) to keep `host_word_off` strictly ascending.
+- **Why**: Tier 2 blocks need `arena_faults` and `arena_fast_fixups` for `SIGSEGV` recovery in templates and `.dbt` caches, and fixed 8-byte v3 fault entries accounted for 42%–47% of Tier 2's `.dbt` size premium despite ~98% of faults fitting in one 4-byte word.
+- **Tradeoffs**: Bumping `DISK_VERSION` to `4u` invalidates older `.dbt` files once on upgrade, uses the `uint16_t` reserved slot at offset 38 of `struct dbt_disk_record` (`reserved2` at offset 40 stays free), and holds `d->lock` across Phase 2 fault appending in `appine_dbt_prewarm_mapped`.
+- **Watch out**: Raising `MAX_BLOCK_WORDS > 4096` or `MAX_BLOCK_FAULTS > 32767` requires revisiting compact fault bitfield widths (`_Static_assert`-checked), and monitor Phase 2 lock hold time on monolithic binaries if `plan.faults` grows further.
+- **Source**: 3b4f86a3, 96e96267, 44172533
+
+### D17: Tier 2 `.dbt` validation gates `TO_ARENA_TLB`, reuses `TO_REFILL_{READ,WRITE}` for compact stubs, and tracks Layer 2/grouping ABI fields in `appine_dbt_cache_fingerprint`
+
+- **What**: `dbt_disk.c` gates `TO_ARENA_TLB` relocations on `regs_uses_arena(r)` in `valid_entry`, reuses `TO_REFILL_READ` (slot 1) and `TO_REFILL_WRITE` (slot 2) on `*Arena` spaces for compact `STUB_ARENA_TLB` calls without changing the `.dbt` wire format, and mixes `OFF(dbt_arena_segs)`, `APPINE_ARENA_SEG_{SHIFT,BITS,HASH_SHIFT}`, `ARENA_TLB_STUB_MAX_WORDS`, `ARENA_TLB_SP_STUB_MAX_WORDS`, and `ARENA_GROUP_SPAN` into `appine_dbt_cache_fingerprint`.
+- **Why**: Layer 2 sparse-segment probes, slim `SP`/`x29` stubs, compact `STUB_ARENA_TLB` calls, and widened Tier 2 group spans changed Tier 2 codegen ABI without needing a `DISK_VERSION` bump or exceeding the 4-bit `TO_COUNT <= 16` reloc tag limit.
+- **Tradeoffs**: Invalidates stale Tier 2 `.dbt` files on ABI changes via fingerprint mismatch and relies on Direct Arena blocks never emitting soft-MMU `STUB_REFILL` stubs so `TO_REFILL_{READ,WRITE}` remain unambiguous when `regs_uses_arena(r)` holds.
+- **Watch out**: Any future codegen emitting soft-MMU `STUB_REFILL` inside an `*Arena` block would collide with `d->refill[0/1]`, and any segment-table or stub-layout change must stay reflected in `appine_dbt_cache_fingerprint`.
+- **Source**: ac68970a, 63b0ab6c
+
+### D18: `dbt_disk.c` fingerprints 40-byte `appine_arena_fast_fixup` and validates canonical `shift_slot` nibbles
+
+- **What**: `dbt_disk.c` and `dbt_internal.h` mix `sizeof(struct appine_arena_fast_fixup)` (40 B, wire layout `_Static_assert`-checked) into `appine_dbt_cache_fingerprint` (52 ABI fields) and enforce in `valid_arena_meta` that every shifted register has `slot < ARENA_FAST_FIXUP_MAX_SLOTS` (`7`) and every unshifted register has `slot == 0`.
+- **Why**: Expanding `struct appine_arena_fast_fixup` from 24 B to 40 B with packed `shift_slot[16]` changed the wire layout of fast-loop records in `"APPDBTC1"` images and required strict nibble validation against corrupted cache files.
+- **Tradeoffs**: Invalidates existing Tier 2 `.dbt` files once on upgrade so fast-loop records regenerate with `shift_slot` metadata without bumping `DISK_VERSION`.
+- **Watch out**: Any future change to `appine_arena_fast_fixup` field layout that preserves `sizeof == 40` must also mix a layout constant or version tag into `appine_dbt_cache_fingerprint`.
+- **Source**: fabccdb4
+
+### D19: `dbt_ungroup` coalesces cascading distinct-PC strikes within `NOGROUP_SPAN` via `strike_hits`
+
+- **What**: `dbt_cache.c` and `dbt_internal.h` add `uint8_t strike_hits[STRIKES]` and `STRIKE_CASCADE_LIMIT = 8` in `dbt_ungroup` so exact `s == pc` still ungroups on strike 2 while distinct PCs within `[s, s + NOGROUP_SPAN)` increment `strike_hits` in place without consuming new `strikes[]` slots and ungroup at `base = s` once `strike_hits >= 8` (clearing `[base, base + NOGROUP_SPAN)` strikes and retiring covering non-trace blocks across `[base, pc]` plus traces for `base` and `pc`).
+- **Why**: In cold Tier 1 `fork + exec` VS Code children, a ~200-instruction unrolled `ldrb`/`ldrh` block across scattered pages generated ~170 distinct suffix-leader `R_UNGROUP` exits (`> STRIKES = 64`), evicting the first leader before strike 2 and causing `147,450` repeated `R_UNGROUP` exits.
+- **Tradeoffs**: A cold cascading unrolled block steps up to 8 instructions per `256 B` span before ungrouping (6 extra cold steps on first invocation) to preserve exact 2-strike precision on isolated single-fault pairs for `.dbt` export.
+- **Watch out**: Eight unrelated single-strike leaders inside one `256 B` window will ungroup that span, bounded by `NOGROUP_SPAN = 256`.
+- **Source**: 1ce540eb
+
 ## Superseded
 
 - ~~`template_prefault_arena` advancing `templates.prefault` via CAS before `dbt_populate_range` checked `dbt_populate_unsupported` (51707385)~~ → refined by **D4** in a60d888f (2026-12-16, implicit refinement)
@@ -137,3 +169,5 @@
 - ~~256 MiB `.dbt` image cap and 524,288-block limit in `engine/dbt` D34 (df62dd86) and 26-bit `MAPPED_SLOT_OFF_BITS` in `engine/dbt` D37 (4d14fc94)~~ → replaced by **D11** in 0aaab611 (2026-12-20, cross-module predecessor in `.agents/decisions/engine/dbt.md`)
 - ~~`.dbt` v1 128-byte header format without `GNU_RELRO` dependency tracking in **D11** (0aaab611; originally `engine/dbt` D23, b661cf60)~~ → replaced by **D12** in 37862f12 (2026-12-21)
 - ~~Unbounded `RECORD_FLAG_STARTUP` tagging in `engine/dbt` D40 (809b9d41) and Phase 1 exact `bg_prewarm_count_unresolved` counting in **D7** (3e4d903f)~~ → replaced by **D13** in 0881a88b (2026-12-21, implicit refinement)
+- ~~`dbt_uses_arena(d)` early-return gate on `.dbt` export and prewarm pending Phase 5 fault-table serialization (3b4f86a3)~~ → replaced by **D16** in 96e96267 (2026-12-27)
+- ~~Fixed 8-byte `struct dbt_disk_arena_fault` `.dbt` v3 serialization (96e96267)~~ → replaced by **D16** in 44172533 (2026-12-28)

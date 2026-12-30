@@ -3,62 +3,76 @@
 > Static understanding snapshot, not a decision history.
 > See `.agents/decisions/hal.md` for the paired decision history.
 >
-> Verified: 2026-12-16 (full mapping, 10 claims independently verified; 8 confirmed, 2 partial patched, runtime/device residuals)
->
-> Maintained: 2026-12-21 (targeted verification only since the full mapping; latest change: added `host_swap_bytes` sharing `/proc/self/status` with `memory_usage` and stack-buffered fast paths in `resident_pages` and `swapped_pages`)
+> Verified: 2026-12-29 (full source-verified refresh across core/hal/src/; 9 adversarial claims checked: 7 confirmed, 2 partial patched, 0 refuted)
 
 ## Responsibilities
 
-Provides the shared host OS abstraction (`appine-hal`, `libc`-only) beneath `kernel`, `wayland`, and `hosts/cli` (`core/hal/src/{lib.rs,net.rs,net/android_dns.rs}`), alongside direct `libc` use in `kernel` and `wayland` (e.g., `flock`, `preadv`/`pwritev`, `eventfd`). Compiles exclusively on Linux (glibc) and Android (bionic), normalizing host errno (`last_errno` -> `EIO` fallback) for memory mappings/residency, `*at` object-dir file/storage ops, host/thread stats, `ppoll`/futex/epoll waiting (`Event`, `Edges`, `Watch`, `HostEpoll`), clocks/`ClockWatch`/`HostVdso`, host sockets/interfaces/routes/DNS, and CLI terminal helpers (`RawMode`, `sigwinch_notifier`, `stop_notifier`).
+Provides the shared Linux/Android host OS abstraction (`appine-hal`, `libc`-only, compile-gated to `target_os = "linux"` or `"android"`) beneath `core/kernel`, `core/wayland`, and `hosts/cli` (`core/hal/src/{lib.rs,net.rs,net/android_dns.rs}`), alongside limited direct `libc` use elsewhere (e.g., `SYS_tgkill` in `core/kernel/src/native.rs`, `preadv`/`pwritev`, `flock`). Normalizes raw positive host errnos (`last_errno` with `EIO` fallback) and masks bionic vs. glibc / Android SELinux-seccomp differences across:
+
+- host virtual memory (`mmap`/`munmap`/`madvise`/`mincore`), `memfd` lifecycle and `SEEK_DATA`/`SEEK_HOLE` sparse scanning, `cachestat`, and `/proc/self/{pagemap,status,smaps_rollup}` residency/PSS/commit metrics;
+- object-directory `*at` file/storage ops (`open_dir` returning `OwnedFd`, `open_at`, `statvfs`), `sendfile`-based `copy_file`, `sync_file_range`, `flock`, `getrandom`, and host CPU/thread telemetry and controls;
+- futex/`eventfd` waiting (`Event`), `epoll` wrappers (`Edges`, `Watch`, `HostEpoll`), `ppoll`, clocks/`ClockWatch`/`HostVdso`/`adjtimex_query`, CLI terminal/signal pipe helpers (`RawMode`, `sigwinch_notifier`, `stop_notifier`), and non-blocking host sockets, interfaces, routes, and asynchronous DNS (`AndroidResolver` on Android vs. UDP/TCP `/etc/resolv.conf` on Linux).
+
+Outside: guest `xattr` storage (`kernel/store` / `kernel/xattr`), guest `loadavg` / `sysinfo(2)` (`kernel/time` / `kernel/process`), `SYS_tgkill` native signaling (`kernel/native`), and virtual address-space limits `va_bits` (`kernel/mm`).
 
 ## Key types
 
-- Memory/files/stats: `FileMapping` (requested `ptr`, page-aligned `base`/`len` for `unmap`), `FsStats`, `MemoryUsage`, `MemInfo` (16 `/proc/meminfo` byte fields with `sysinfo` fallback).
-- Waiting: `Event` (hybrid `SYS_futex` state word + lazy-use `eventfd` `EFD_CLOEXEC | EFD_NONBLOCK`), `Edges` (edge-triggered `EPOLLIN|EPOLLOUT|EPOLLRDHUP|EPOLLET`), `Watch` (level-triggered multi-fd epoll), `HostEpoll` (`EPOLL_CLOEXEC` + 64-slot stack buffer).
-- Time/vDSO/CLI: `ClockWatch` (`CLOCK_REALTIME` timerfd at `1 << 40` s with `TFD_TIMER_CANCEL_ON_SET` detecting wall jumps), `HostVdso` (`vdso`/`vvar`), `RawMode` (RAII `cfmakeraw` + `TCSADRAIN`).
-- Network/DNS: `TcpAoKeys`, `Received`, `Interface`, `Route`, Android `AndroidResolver` (dynamic `libandroid.so`), `Dispatcher`, and `QueryFd` (cancel-on-drop query fd).
+- Memory & storage: `FileMapping` (requested `ptr`, host-page-aligned `base` and `len` for `unmap`), `FsStats`, `MemoryUsage` (`anon`, `shmem`, `swap`), `MemInfo` (16 `/proc/meminfo` fields in bytes with `libc::sysinfo` fallback).
+- Waiting & polling: `Event` (hybrid `AtomicU32` `SYS_futex` word + lazy `eventfd(EFD_CLOEXEC | EFD_NONBLOCK)`), `Edges` (`EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET`), `Watch` (level-triggered epoll set), `HostEpoll` (`epoll_create1(EPOLL_CLOEXEC)` with 64-slot stack fast path).
+- Time, vDSO & CLI: `ClockWatch` (`CLOCK_REALTIME` `timerfd` with `TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET`), `HostVdso` (`vdso`, `vvar`, `vvar_len`), `RawMode` (RAII `cfmakeraw` restoring saved `termios` via `TCSADRAIN`).
+- Networking & DNS: `TcpAoKeys`, `Received`, `Interface`, `Route`, plus Android-only `AndroidResolver` (`dlopen("libandroid.so")`), `Dispatcher`, and `QueryFd` (`android_res_cancel` on drop).
 
 ## Public entry points
 
-- Memory: `map_anonymous`, `map_inaccessible`, `unmap`, `discard`, `remove`, `advise`, `map_file*`, `populate`, `cachestat`, `resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `private_pages`, `has_private_pages`, `pagemap_readable`, `page_size`.
-- Files/storage: `open_dir`, `open_at`, `read`/`write`/`pread`/`pwrite`/`fallocate`/`lseek`/`copy_file`, `fsync`/`sync_file_range`/`syncfs`/`fadvise`/`msync`/`flock`, `fstat`/`stat_at`/`set_times*`/`chmod_at`/`unlink_at`, `ioctl`, `dup`/`dup_owned`, `pipe_nonblock`, `eventfd_nonblock`, `memfd`, `statvfs`, `raise_fd_limit`/`fd_limit`, `fill_random`.
-- Host/threads/time/CLI: `memory_usage`, `host_swap_bytes`, `memory_info`, `ram_and_swap`, `host_{vmstat,swaps,meminfo,cpus}`, `cpu_sysfs*`, `gettid`, `set_thread_*`, `thread_{cpu_clock,system_ns*,ctxt_switches*,activity,ioprio}`, `clock_{gettime,getres}`, `ClockWatch`, `timezone`, `host_vdso`, `adjtimex_query`, `isatty`, `RawMode::enter`, `{sigwinch,stop}_notifier`, `drain`.
-- Waiting & net: `Event::*`, `Edges::*`, `Watch::*`, `HostEpoll::*`, `poll`, `socket`/`bind`/`connect`/`listen`/`accept`/`sockname`/`{set,get}sockopt`/`get_{ao_keys,filter}`/`{send,recv}msg*`/`shutdown`/`close`, `interfaces`, `tx_queue_len`, `routes`, `source_for`, `DNS_MAX_INFLIGHT` (128), `submit_dns`, `preload_android_resolver`, `dns_query`, `sockaddr`.
+- **Memory & residency**: `map_anonymous`, `map_inaccessible`, `map_memfd`, `map_file`, `map_file_read_only`, `map_file_over`, `unmap`, `discard`, `remove`, `advise`, `populate`, `memfd`, `punch_hole`, `memfd_touched_pages`, `memfd_has_data`, `zero_memfd_data_pages`, `memfd_resident_pages`, `cachestat`, `resident_pages`, `page_residency`, `touched_pages`, `swapped_pages`, `private_pages`, `has_private_pages`, `pagemap_readable`, `page_size`.
+- **Files, storage & limits**: `open_dir`, `open_at`, `read`, `write`, `pread`, `pwrite`, `fallocate`, `lseek`, `copy_file`, `fsync`, `SYNC_FILE_RANGE_WRITE`, `sync_file_range`, `syncfs`, `fadvise`, `msync`, `flock`, `fstat`, `stat_at`, `TIME_NOW`, `set_times_at`, `set_times_fd`, `chmod_at`, `unlink_at`, `ioctl`, `dup`, `dup_owned`, `pipe_nonblock`, `eventfd_nonblock`, `statvfs`, `raise_fd_limit`, `fd_limit`, `fill_random`.
+- **Stats, CPUs, threads, clocks & CLI**: `memory_usage`, `memory_usage_pss`, `host_swap_bytes`, `memory_info`, `ram_and_swap`, `host_vmstat`, `host_swaps`, `host_meminfo`, `host_cpus`, `cpu_sysfs`, `cpu_sysfs_readable`, `gettid`, `set_thread_name`, `thread_cpu_clock`, `thread_system_ns_self`, `thread_system_ns`, `thread_ctxt_switches_self`, `thread_ctxt_switches`, `thread_activity`, `set_thread_affinity`, `set_thread_nice`, `set_thread_ioprio`, `thread_ioprio`, `CLOCK_BOOTTIME`, `clock_gettime`, `clock_getres`, `ClockWatch::{new, fd, take}`, `timezone`, `host_vdso`, `TIMEX_SIZE`, `adjtimex_query`, `isatty`, `RawMode::enter`, `sigwinch_notifier`, `stop_notifier`, `drain`.
+- **Waiting & networking**: `Event::{new, signal, is_signaled, clear, wait, poll_with, fd}`, `Edges::{new, take, fd}`, `Watch::{new, add, remove, fd}`, `HostEpoll::{new, add, modify, remove, wait_now, fd}`, `poll`, `socket`, `bind`, `connect`, `listen`, `accept`, `sockname`, `setsockopt`, `getsockopt`, `TCP_AO_NKEYS`, `TCP_AO_GET_KEYS`, `get_ao_keys`, `get_filter`, `sendmsg`, `sendmsg_iov`, `recvmsg`, `recvmsg_opt`, `recvmsg_iov`, `shutdown`, `close`, `interfaces`, `tx_queue_len`, `routes`, `source_for`, `sockaddr`, `DNS_MAX_INFLIGHT` (128), `submit_dns`, `preload_android_resolver` (Android only), `dns_query` (non-Android only).
 
 ## Data flow / lifecycle
 
-### Memory, descriptors, waiting, time and threads
+### Memory mappings, `memfd`, and residency accounting
 
-- File mappings align offsets/lengths to `page_size()`; `mincore` (`resident_in_file` in 64K-page windows; `resident_pages` using a 4096-page stack buffer up to 4096 host pages and 64K-page heap chunks above; `page_residency` full-span) and cached `/proc/self/pagemap` (`OnceLock`; `swapped_pages` using a 512-page stack buffer up to 512 host pages and 64K-page heap chunks above; `page_entries` full-span) propagate residency/swapped/private state across 4 KiB guest pages inside larger host pages (e.g., 16 KiB). `memory_usage` and `host_swap_bytes` share one `OnceLock`-cached `/proc/self/status` fd (`host_swap_bytes` returns `None` if `VmSwap:` is missing or truncated).
-- `*at` ops anchor on `O_PATH|O_DIRECTORY|O_CLOEXEC` dirs (`open_at` forces `O_CLOEXEC`); blocking/transfer ops retry `EINTR`; `dup_owned`/`pipe_nonblock`/`eventfd_nonblock` return `OwnedFd`; `memfd` requests `MFD_CLOEXEC|MFD_NOEXEC_SEAL` falling back to `MFD_CLOEXEC` only on `EINVAL`.
-- `poll` runs `ppoll` (16-slot stack buffer, zeroed `revents`). `Event` coordinates `SIGNALED`/`FUTEX_WAIT`/`FD_WAIT`/`FD_PINNED`/`FD_DIRTY` via `SeqCst`: `wait` parks in `SYS_futex` without touching eventfd; `poll_with` fast-paths `EVENT_SIGNALED` or sets `FD_WAIT` + `ppoll` (9-slot stack) and drains eventfd; `fd()` pins and mirrors signals. `host_cpus` snapshots `sched_getaffinity` (capped at `min(available_parallelism, 64)`). `adjtimex_query` runs `SYS_adjtimex` on Linux and synthesizes `STA_UNSYNC`/`TIME_ERROR` on Android.
+- `map_anonymous` / `map_inaccessible` map `MAP_PRIVATE | MAP_ANONYMOUS` (`MAP_NORESERVE` when `!reserve`); `map_file` / `map_file_read_only` align offsets down to `page_size()` (`sysconf(_SC_PAGESIZE)` on every call) and adjust `ptr` by `delta`; `map_file_over` atomically replaces via `MAP_SHARED | MAP_FIXED`.
+- `memfd` requests `MFD_CLOEXEC | MFD_NOEXEC_SEAL` (`0x0008`), falling back to `MFD_CLOEXEC` only on `EINVAL` (pre-6.3 kernels); `map_memfd` runs `ftruncate` + `PROT_READ | PROT_WRITE | MAP_SHARED` `mmap`; `punch_hole` runs `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` with `EINTR` retry.
+- `memfd_touched_pages`, `memfd_has_data`, and `zero_memfd_data_pages` iterate shmem `i_pages` via `lseek(SEEK_DATA/SEEK_HOLE)` (`ENXIO` end-of-data) so zRAM-swapped shmem pages are not missed (unlike `mincore`-based `memfd_resident_pages`), falling back to conservative `None` / `true` / `write_bytes` tail zeroing on unexpected errors or non-monotonic offsets.
+- `resident_pages` (4096-page stack / 64K-page heap chunks) and `swapped_pages` (512-page stack / 64K-page heap chunks) query `mincore` and cached `/proc/self/pagemap` (`OnceLock`), broadcasting host-page flags across 4 KiB guest pages; `cachestat` scans 256 MiB file windows via `map_file` + `resident_pages`; `memory_usage` and `host_swap_bytes` share a `OnceLock` `/proc/self/status` fd (4 KiB stack read at offset 0); `memory_usage_pss` reads a `OnceLock` `/proc/self/smaps_rollup` fd for `Pss_Anon` + `Pss_Shmem` and `SwapPss` / `Swap`. `host_meminfo` parses `/proc/meminfo` with `libc::sysinfo` fallback; `memory_info` and `ram_and_swap` call `libc::sysinfo`.
 
-### Networking and DNS
+### Descriptors, host telemetry, waiting, and networking
 
-- `socket`/`accept4` force `SOCK_NONBLOCK|SOCK_CLOEXEC`; `sendmsg_iov`/`recvmsg_iov` use 64-slot stack iovecs (`MSG_NOSIGNAL` on sends; skips addr/control setup when unused). `get_ao_keys` caps dumps at 1 MiB; `get_filter` sizes by 8 B instruction count. `interfaces()` walks `getifaddrs`; `routes()` parses `/proc/net/{route,ipv6_route}`.
-- On Android, `submit_dns` lazily starts one process-wide `"dns-stub"` thread (`Mutex<Option<Dispatcher>>`, `sync_channel(128)`, `Event::poll_with` over `<= 128` `QueryFd`s with 30 s deadlines, checking `POLLIN|POLLHUP|POLLERR`, canceling via `android_res_cancel` on drop). On Linux, `submit_dns` spawns a `"dns-stub"` thread per query (`dns_query`, UDP/TCP to `<= 3` `/etc/resolv.conf` servers, 3 s deadline each).
+- `open_dir` opens `O_PATH | O_DIRECTORY | O_CLOEXEC` (`OwnedFd`); `open_at` forces `O_CLOEXEC`; transfer/blocking wrappers (`read`, `write`, `pread`, `pwrite`, `fallocate`, `copy_file` via `lseek` + `sendfile`, `flock`) retry `EINTR` (note `lseek` does not). `fill_random` uses `libc::getrandom` without consuming an fd; `statvfs` prefers non-zero `f_frsize`.
+- `host_cpus` snapshots `sched_getaffinity` capped by `available_parallelism().min(64)` in `OnceLock`; `thread_activity` inspects `/proc/self/task/<tid>/{comm,syscall,stat}`; `adjtimex_query` calls `SYS_adjtimex` on Linux and returns synthesized `(TIME_ERROR, timex)` with `status = STA_UNSYNC` on Android (`SIGSYS` workaround).
+- `Event` coordinates `SIGNALED`/`FUTEX_WAIT`/`FD_WAIT`/`FD_PINNED`/`FD_DIRTY` via `SeqCst` (with `Acquire`/`AcqRel` reads and clears): `wait` parks in `SYS_futex(FUTEX_WAIT_PRIVATE)` (single-waiter wake `FUTEX_WAKE_PRIVATE` count `1`), `poll_with` checks `EVENT_SIGNALED` fast-path or runs `ppoll` (9-slot stack fast path), and `fd()` pins permanent `eventfd` mirroring. `sigwinch_notifier` / `stop_notifier` document single-call usage and unconditionally store `WINCH_FD` / `STOP_FD` atomics (resetting to `-1` on `sigaction` failure), installing `SA_RESTART` signal handlers that save/restore `errno` via `__errno` (Android) / `__errno_location` (Linux) around a 1-byte pipe write.
+- `socket`/`accept` force `SOCK_NONBLOCK | SOCK_CLOEXEC`; `sendmsg*` add `MSG_NOSIGNAL`; `recvmsg_opt` skips sockaddr/control setup when unused. On Android, `submit_dns` uses a single lazy `"dns-stub"` thread (`sync_channel(128)`, `Event::poll_with` over `QueryFd`s with 30 s deadlines, canceling via `android_res_cancel` on drop); on Linux, it spawns a `"dns-stub"` thread per query (`dns_query`, UDP with truncated-TC fallback to TCP over `<= 3` `/etc/resolv.conf` servers, 3 s deadline each).
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `core/kernel`, `core/wayland`, `hosts/cli`.
+- `core/kernel`: primary consumer across memory/hostmem (`mm.rs`, `direct_arena.rs`, `oom.rs`), VFS/store/files (`vfs/store.rs`, `syscall/*`), process/threads/clocks/signals/net (`task.rs`, `machine.rs`, `kernel.rs`, `watchdog.rs`, `pseudo.rs`, `net.rs`, `netconf.rs`, `netdev.rs`, `forward.rs`, `pipe.rs`, `dmabuf.rs`, `gpu.rs`, `audio.rs`, `terminal.rs`, `display.rs`).
+- `core/wayland`: uses `map_*`/`unmap`, `fstat`/`pread`, `clock_gettime`, `poll`, `set_thread_name`, `gettid`, and terminal/keymap helpers.
+- `hosts/cli`: uses `isatty`, `RawMode::enter`, `sigwinch_notifier`, `stop_notifier`, `preload_android_resolver`, plus memory/file/ioprio test helpers.
 
 ### Outbound
 
-- `libc`, Android `libandroid.so` (dynamic `dlopen`/`dlsym`), host `/proc`, `/sys`, `/etc/resolv.conf`, `std::thread::available_parallelism`.
+- `libc` crate (`mmap`, `madvise`, `mincore`, `memfd_create`, `fallocate`, `sendfile`, `epoll_*`, `ppoll`, `eventfd`, `timerfd_*`, `SYS_futex`, `SYS_sync_file_range`, `getrandom`, `getifaddrs`, `dlopen`/`dlsym`, sockets).
+- Host `/proc` (`/proc/self/{status,smaps_rollup,pagemap,maps,task/*}`, `/proc/{meminfo,vmstat,swaps}`, `/proc/net/{route,ipv6_route}`), `/sys/devices/system/cpu/cpu<n>/*`, `/sys/class/net/<iface>/tx_queue_len`, `/etc/resolv.conf`, and Android `libandroid.so` (`android_res_{nsend,nresult,cancel}`).
 
 ## Invariants and gotchas
 
-- `hal` is BKL-unaware; Android `submit_dns` holds `WORKER` only to enqueue into `sync_channel(128)` and executes `android_res_*` / callbacks unlocked.
-- Calling-thread thread helpers (`gettid`, `set_thread_name`, `*_self`) must execute on the target host thread.
-- Host-page results span multiple 4 KiB guest pages; `ioctl`/`{set,get}sockopt`/`sendmsg_iov`/`recvmsg_iov`/memory-unmap ops assume caller invariants (`getsockopt` assumes byte `optlen`, hence `get_filter`/`get_ao_keys`).
-- `sigwinch_notifier` and `stop_notifier` use global `AtomicI32` pipe fds (one-shot per process) and preserve `errno`. `Event::poll_with` leaves `EVENT_SIGNALED` set (`android_dns` clears `wake` at loop top).
+- **Android vs. Linux differences**: `copy_file` uses `lseek` + `sendfile` because pre-Android 14 seccomp raises `SIGSYS` on `copy_file_range`; `sync_file_range` calls `SYS_sync_file_range` with local `SYNC_FILE_RANGE_WRITE = 2`; `memfd` defines `MFD_NOEXEC_SEAL = 0x0008` locally; `RUSAGE_THREAD = 1` is defined locally; `flock` wraps `libc::flock` (`File::lock` missing on Android); SELinux/seccomp failures on `/proc`/`/sys`/`timerfd` fall back to `None`/`false` or `sysinfo`/`stat`, and `adjtimex_query` synthesizes unsynced state on Android; `interfaces()` hardcodes MTU (`65536` loopback / `1500` others).
+- **No `OpenDir`, `xattr`, `loadavg`, `va_bits`, or `tgkill`**: `open_dir` returns `OwnedFd`; guest xattrs live in `kernel/store`/`kernel/xattr`; guest `loadavg` / `sysinfo` live in `core/kernel`; `va_bits` is only in `mm.rs` tests; `SYS_tgkill` is called directly in `core/kernel/src/native.rs`.
+- **`memfd_*` offset mutation & `map_memfd` partial failure**: `memfd_touched_pages`, `memfd_has_data`, and `zero_memfd_data_pages` mutate `fd`'s current file offset (safe only for offset-explicit `mmap`/`ftruncate`/`fallocate` `memfd`s); `map_memfd` calls `ftruncate` before `mmap`, leaving `fd` resized if `mmap` fails.
+- **4096-byte procfs cap & 16 KiB host pages**: `status_file()` / `smaps_rollup_file()` read 4096 B at offset `0` (`host_swap_bytes` returns `None` if `VmSwap:` falls past 4096 B); `resident_pages` / `swapped_pages` / `touched_pages` / `private_pages` / `memfd_resident_pages` broadcast host-page bits to all constituent 4 KiB guest pages; `host_cpus` snapshots once at first call (`<= 64`).
+- **Single-waiter futex & signal notifiers**: `Event::signal` wakes at most one `Event::wait` waiter (`FUTEX_WAKE_PRIVATE`, count `1`); `Event::fd()` permanently sets `EVENT_FD_PINNED`; `sigwinch_notifier` / `stop_notifier` document single-call usage and unconditionally store `WINCH_FD` / `STOP_FD` and overwrite process-wide `sigaction` (repeated calls leak the prior pipe).
+- **`lseek` vs. `lseek_raw`**: public `lseek` does not retry `EINTR`, whereas internal `lseek_raw` (used by `memfd_*`) does.
 
 ## Open questions
 
-- Should `host_cpus` prefer big cores when cgroup CPU quota is smaller than the process affinity set?
+- Should `host_cpus` prefer big cores when a cgroup CPU quota is smaller than the process affinity set?
+- Whether `lseek` omitting `EINTR` retry (while internal `lseek_raw` retries `EINTR`) is intentional or an oversight.
 
 ## To verify
 
-- Android runtime/SELinux/seccomp behavior for `copy_file_range`, `ioprio_set`, `adjtimex`, `/proc` & `/sys` visibility, and `timerfd_create`.
+- Android device runtime behavior for SELinux visibility of `/proc/vmstat`, `/proc/swaps`, `/proc/meminfo`, `/proc/self/{pagemap,smaps_rollup,task/<tid>/syscall}`, `/sys/devices/system/cpu/*`, and seccomp handling of `sync_file_range`, `ioprio_set`, `fallocate`, and `timerfd_create`.
+- Whether any `core/kernel` caller concurrently parks multiple threads in `Event::wait` on the same `Event` instance (given count-1 futex wake).

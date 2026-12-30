@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/signal"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D11 were seeded by hand from the retired design
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D11 were seeded by hand from the retired design
 > doc §7 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -136,6 +136,22 @@
 - **Tradeoffs**: None.
 - **Watch out**: None known.
 - **Source**: becaa503
+
+### D35: Native signal frames enforce `GUEST_VA_LIMIT` and `signal::deliver` defers across pending native actions
+
+- **What**: Validate `act.handler`, `restorer`, and frame end bounds in `signal::setup_frame` (caching `is_native` without redundant `frame >= limit`) and restored `ucontext.{pc,sp}` in `signal::restore_frame` against `< GUEST_VA_LIMIT` for native `Mm` (with `UnmapGuard` cleanup in `native_signal_frame_enforces_guest_va_limit`), and defer `signal::deliver` while `nt.has_pending_action()` so `finish_deferred_reply` delivers signals with the real syscall return value.
+- **Why**: Native signal frame setup and restore previously lacked the `< 256 GiB` guest VA ceiling, and running `signal::deliver` during an in-flight `PendingAction` (`MapFd`/`vfork_wait`) could drop signals or deliver them with placeholder `x0`.
+- **Tradeoffs**: Signals arriving during a `PendingAction`-backed syscall wait one extra helper round-trip until the action finishes.
+- **Watch out**: Any new `PendingAction` variant must ensure `finish_deferred_reply` or `kick_after_pending` runs so deferred signals are never stranded, and `frame_end = frame.checked_add(FRAME_SIZE + FRAME_RECORD)?` keeps `frame_end > limit` sufficient for bounds checking.
+- **Source**: 5fbcb237, 9702ecdc
+
+### D36: `coredump::write` brackets ELF core emission with `Shared::ovl_mutation_guard()`
+
+- **What**: Acquire `cx.shared.ovl_mutation_guard()` before `create_core_file()` in `coredump::write` (replacing an initial local `OvlCoredumpGuard` helper and refreshing `.agents/maps/kernel/signal.md`) so `OverlayStatCache` stays bypassed across `CoreWriter::put` -> `unlocked_io` windows and invalidates on drop.
+- **Why**: `coredump::write` executes from `signal::deliver` (`RPC_FAULT` or whitelisted signal syscalls) and wrote ELF core files across `unlocked_io` windows while `active_mutators == 0` without invalidating `OverlayStatCache`.
+- **Tradeoffs**: Bypasses `OverlayStatCache` for the duration of an active core dump in exchange for RAII-enforced mutation pairing at the `Shared` API boundary.
+- **Watch out**: Every future core-dump creation or write path must remain inside `Shared::ovl_mutation_guard()` so concurrent native tasks cannot observe stale overlay stat entries.
+- **Source**: 254f0694, f29e6ad7
 
 ## Superseded
 

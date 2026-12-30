@@ -1,153 +1,115 @@
 # android/native Map
 
 > Static understanding snapshot, not a decision history.
-> See `.agents/decisions/android/native.md` for the paired decision history, including pre-split decisions for `android/build` and `android/tests`.
+> See `.agents/decisions/android/native.md` for the paired decision history.
 >
-> Verified: 2026-12-16 (full mapping, 15 claims independently verified; 3 confirmed bugs, 3 hardware/device residuals)
+> Verified: 2026-12-27 (full refresh: direct source inspection across hosts/android, MainApplication.kt, Native.kt, MicrophonePermission.kt, and wayland/kernel interfaces; 16 adversarial claims independently verified — 13 confirmed, 3 partial patched)
 >
-> Maintained: 2026-12-23 (targeted verification only since the full mapping; latest change: `display.rs` answers `wp_presentation_feedback` through `set_presenting` and `frame_presented`)
+> Maintained: 2026-12-29 (targeted verification only since the full mapping; latest change: added optional dbtCacheDir parameter to Native.start forwarding to MachineOptions::dbt_cache_dir)
 
 ## Responsibilities
 
-Runtime JNI, app startup, Venus GPU bridge, in-process AAudio playback, lazy EGL/GLES 3.0 Wayland display rendering, and the guest browser client: `Native.kt`, `GpuService.kt`, `MainApplication.kt`, `hosts/android/src/{lib,gpu,audio,display}.rs`, `hosts/android/open-url.c`, and C sources/headers/patches in `hosts/android/gpu/`. GPU `CMakeLists.txt`, manifests, Gradle packaging, and generated assets belong to `android/build`; guest shell scripts to `android/setup`; terminal fonts to `android/vtrender`; instrumentation to `android/tests`; terminal shim/JNI to `android/vtcore`, `android/vtview`, `android/vtgestures`, `android/vtrender`.
+Provides the Android native host crate (`hosts/android`), its Kotlin/JNI bridge (`MainApplication`, `Native`, `MicrophonePermission`), and the static guest `xdg-open` browser helper (`hosts/android/open-url.c`). The crate implements the Android `Machine` lifecycle, SAF `Store` / document-browser bridge, rootfs tarball/backup import-export, network route configuration, consolidated `pollBatch` polling, NDK `libaaudio` playback/capture with automatic reconnect, EGL 1.4 / OpenGL ES 3.0 Wayland presentation with zero-copy `AHardwareBuffer` (`dmabuf`) import and CPU fallback, Choreographer VSync phase/ADPF pacing, and thread-priority / ADPF TID selection (`android/gpu` owns `:venus` / Vulkan / Venus rendering in `hosts/android/src/gpu.rs` and `hosts/android/gpu/`).
 
 ## Key types
 
-- `MACHINES` (`Mutex<BTreeMap<jlong, RegisteredMachine>>`) — holds `Arc<Machine>`, `has_gpu`, and `display: Option<Arc<AndroidDisplay>>`; `NEXT_HANDLE` starts at 1 (`Relaxed`), `machines()` recovers poisoned locks, `machine()`/`display_of()` clone outside the guard.
-- `CANCEL_FLAGS` (`Mutex<BTreeMap<jlong, Arc<AtomicBool>>>`) — backup cancel handles (`NEXT_CANCEL_FLAG` starts at 1; handle 0 is uncancellable, missing nonzero is canceled).
-- `STORE_SESSIONS` / `StoreSessionGuard` — thread-local `RefCell<BTreeMap<jlong, ActiveStoreSession>>` scoping synchronous `withStore` callbacks against re-entrancy (`in_use`) and cross-thread/closed use (`EBADF`).
-- `AndroidRenderer` / `Channel` / `ProbeRoute` / `AndroidContext` / `AndroidMapping` / `CpuExports` (`gpu.rs`) — Venus IPC channel (`GpuConnection`), forward/reverse `GpuRoute` probe result, refcounted Vulkan/AHB/SHM `Backing`, and reverse allocation queue.
-- `AndroidAudioBackend` / `AndroidAudioStream` / `ReconnectQueue` (`audio.rs`) — NDK `libaaudio` playback backend implementing `appine_kernel::audio::{AudioBackend, AudioStream}` with RT `SharedRing` callback and background `"audio-reconnect"` worker.
-- `AndroidDisplay` / `DisplayShared` / `AndroidDisplaySink` / `GlRenderer` / `SurfaceTex` / `PresentedScene` (`display.rs`) — `DisplayBackend` wrapping `Arc<appine_wayland::Compositor>` with a lazy `"appine-gles"` EGL 1.4 / GLES 3.0 render thread.
-- `Native.{DisplayWindow, DisplayListener, BackupProgress, PortMapping, PollBatch}` — Kotlin JNI data/callback types preserved in `proguard-rules.pro`.
+### JNI bridge, machine registry, and sessions
+
+- `io.github.mthli.appine.MainApplication` — Android `Application` subclass that returns early when `getProcessName() == "$packageName:venus"` and otherwise initializes `GpuService.app`, `MicrophonePermission`, `Privacy`, and `Diagnostics`.
+- `io.github.mthli.appine.Native` — Kotlin `internal object` loading `libappine.so`, invoking `init(BuildConfig.DEBUG)`, and declaring all 79 `@JvmStatic external` JNI methods plus `readDisplayWindows`, `readPortMappings`, `poll`, `PollBatch`, and `POWER_*` constants (`POWER_NONE = 0`, `POWER_REBOOT = 1`, `POWER_HALT = 2`, `POWER_OFF = 3`).
+- `RegisteredMachine` — `MACHINES` map entry pairing `Arc<Machine>`, `has_gpu: bool`, and `display: Option<Arc<AndroidDisplay>>`.
+- `ActiveStoreSession` / `StoreSessionGuard` — Thread-local raw `*const Store` session with an `in_use` re-entrancy guard dropped on return from `withStore`.
+- `AdpfWorkloadFns` — `OnceLock`-cached `dlsym(RTLD_DEFAULT, ...)` pointers for Android 16+ (API 36+) `APerformanceHint_borrowSessionFromJava`, `APerformanceHint_notifyWorkloadIncrease`, and `APerformanceHint_notifyWorkloadReset`.
+
+### Audio (`hosts/android/src/audio.rs`)
+
+- `AndroidAudioBackend` — `AudioBackend` holding `Option<PermissionBridge>`, `shutdown: Arc<AtomicBool>`, `ReconnectQueue`, lazily spawned `"audio-reconnect"` worker thread, and `Weak<AndroidAudioStream>` registry.
+- `AndroidAudioStream` / `StreamSlot` / `NativeStream` — `AudioStream` wrapping `Mutex<StreamSlot>` (`native: Option<NativeStream>`, `closed: bool`), `Arc<SharedRing>`, and `reconnect_pending: AtomicBool`; `NativeStream` (`Send`) stops, closes, and frees `CallbackCtx` on `Drop`.
+- `CallbackCtx` — Heap-allocated `userData` passed to AAudio callbacks (`ring`, `direction`, `use_i16`, `channels`, `owner: Weak<AndroidAudioStream>`).
+- `PermissionBridge` / `MicrophonePermission` — Cached `JavaVM` + `GlobalRef` to `io/github/mthli/appine/MicrophonePermission`, calling `@JvmStatic granted(): Boolean` (`android.Manifest.permission.RECORD_AUDIO`).
+
+### Display, EGL, dma-buf import, and ADPF (`hosts/android/src/display*.rs`)
+
+- `AndroidDisplay` / `DisplayShared` / `RenderOptions` / `RenderState` — `DisplayBackend` coordinating `Arc<Compositor>`, startup flags (`dmabuf`, `stats: dmabuf || property_is_one("debug.appine.display.stats")`), listener `GlobalRef`, lock-free VSync/input/TID atomics, `PerfTracker`, `SurfaceMetrics`, and `Condvar`-guarded `RenderState` for `"appine-gles"`.
+- `AndroidDisplaySink` — `DisplaySink` routing `request_frame`, `request_vsync`, `on_windows_changed`, `on_ime_state`, and `on_guest_clipboard` to `DisplayShared` / JNI.
+- `GlRenderer` / `SurfaceTex` / `PresentedScene` — `"appine-gles"` EGL 1.4 / ES 3.0 renderer holding EGL handles, `Option<NativeWindowHandle>` (`ANativeWindow` RAII wrapper), shader program, VAO/VBO, dual-slot `SurfaceTex` ping-pong map, 16x16 fallback cursor texture, CPU `scratch`, `last_presented` deduplication snapshot, `Option<DmabufImport>`, and `Option<FrameStats>`.
+- `EglWindowOps` / `EglWindow` (`display::surface_reattach`) — Testable EGL surface lifecycle trait for `reattach_window_surface`.
+- `vsync_phase::{VsyncPhaseTracker, VsyncPerfTracker, VsyncPerfInput, VsyncTickOutcome}` — Monotonic VSync/presentation sequencer (`IDLE_VSYNC_KEEPALIVE = 3`) and ADPF pacing filter (`INPUT_ACTIVE_WINDOW_NS = 300 ms`, `MAX_VALID_WORK_NS = 500 ms`, `MAX_REPORTED_WORK_NS = 100 ms`, `MAX_MISSED_STREAK = 5`), packing `VsyncTickOutcome` (`keep_armed`, `idle_cooldown`, `reported_work_ns`) into a `jlong`.
+- `PreVsyncWork` — Accumulates pre-VSync upload/import durations on `"appine-gles"` so VSync frame work excludes double-counting past `PendingVsync::dispatched_at`.
+- `perf_tids::{TidSample, CpuSampleTracker}` — Samples `/proc/<venus_pid>/task/<tid>/{comm,stat}` to rank `:venus` worker threads by CPU tick delta.
+- `import::{AhbPlatform, DmabufImport, EglFns, Imported, Inflight, FrameStats}` — `DmabufPlatform` validator, EGLImage + FBO copy pipeline (`copy_2d` / `copy_external`), inode-keyed `Imported` memoization (`tex == 0` caches CPU fallback until pruned), `Inflight` `EGL_SYNC_FENCE_KHR` batches retaining `Arc<DmaBuf>`, and 5-second (`STATS_WINDOW`) path-stat logger.
 
 ## Public entry points
 
-All 74 `@JvmStatic external` methods in `Native.kt` map 1:1 to `Java_io_github_mthli_appine_Native_…` in `hosts/android/src/lib.rs` (3 private, 25 `@Throws(IOException::class)`). Omitted return types mean `Unit`. `GpuService.runWorker` and `VtNative` are counted separately.
-
-### Initialization and rootfs
-
-| Signature | Contract |
-| --- | --- |
-| `private init(verbose: Boolean)` | Loads `appine`; redirects stderr once if `verbose`; sets `APPINE_LOG=1`. |
-| `importRootfs(store: String, tarball: String)` | Imports tar.gz into a new store in an empty dir. |
-| `syncRootfs(store: String)` | Syncs store host filesystem before rename. |
-| `newCancelFlag(): Long` / `cancelFlag(Long)` / `freeCancelFlag(Long)` | Allocates, signals, and frees a `CANCEL_FLAGS` handle. |
-| `exportRootfs(store, fd, cancel, onProgress?)` / `importRootfsFd(...)` | Dups `fd` (`F_DUPFD_CLOEXEC`), streams PAX `.tar.gz`, maps cancel/nospace/malformed errnos to `backup:*` `IOException`s. |
-| `validateBackupStore(store: String): String` | Returns `"alpine"` or `"debian"`, else `backup:unsupported_distro` / `wrong_architecture` / `invalid_archive`. |
-| `withStore(store: String, action: LongConsumer)` | Opens short-lived `Store` without reaper, binds thread-local handle, preserves Java exceptions. |
-| `storeWriteFile(session, path, data, mode, overwrite, uid=0, gid=0)` | Writes on active `withStore` session without WAL sync; rejects negative `uid`/`gid`; preserves owner/mode on rewrite. |
-| `storeReadFile(session, path): ByteArray?` | Reads regular file on active `withStore` session (`null` on `ENOENT`, `IOException` on `EBADF`/errors). |
-| `writeFile(store, path, data, mode, overwrite, uid=0, gid=0)` / `readFile(store, path)` | One-shot config I/O sharing `storeWriteFile`'s `u32` `uid`/`gid` validation and overwrite semantics. |
-
-### Document browsing and mutation
-
-Paths encode `%`, controls, and invalid UTF-8 as `%XX`; new names are literal UTF-8. Stat fields are tab-separated `d|f`, bytes, ms mtime, decimal `mode & 07777`.
-
-| Signature | Contract |
-| --- | --- |
-| `browseStat` / `browseGenerations` / `browseList` | Follows symlinks for stat; snapshots ordered path generations; lists encoded child name + stat. |
-| `browseOpen` / `browseOpenWrite(store, top, path, truncate, append)` | Transfers adopted regular-file fd (read-only or home-confined read/write). |
-| `browseSniff(store, paths): BooleanArray` | Checks first 1,000 paths (4 KiB UTF-8/no-NUL, allowing truncated final char); remainder false. |
-| `browseSearch(store, dir, query, limit): Array<String>` | BFS case-insensitive substring search (`SEARCH_BUDGET = 50,000`). |
-| `browseImport` / `browseCreate` / `browseRemove` / `browseRename` / `browseMove` / `browseWritten` | Home-confined mutations validating `uid`/`gid` (`u32::try_from`), collision-safe create/import, and post-close guest inotify replay. |
-
-### Machine, consoles and display
-
-| Signature | Contract |
-| --- | --- |
-| `start(store, tier, gpu, gui=false): Long` | Starts Tier 1 (`tier==1`) or interpreter with unconditional audio and optional GPU/Wayland display; throws `IOException` on failure. |
-| `hasGpu(machine)` / `hasGui(machine)` | Lock-free capability availability flags at machine registration. |
-| `displaySetListener` / `displayAttachSurface` / `displayDetachSurface` / `displayVsync` / `displaySetScale` | Registers global-ref `DisplayListener`; attaches/detaches `ANativeWindow` (`appine-gles` join); drives VSync and scale overrides (`0f` = Auto). |
-| `displayWindows` / `readDisplayWindows` / `displayActivateWindow` / `displayCloseWindow` | Snapshots toplevel metadata (`id`, `title`, `appId`, `active`) and activates/closes toplevels. |
-| `displayPointerMotion` / `Delta` / `Button` / `Axis` / `AxisStop` / `SetCursorVisible` | Translates physical pixels/deltas to logical coords, injects pointer motion/buttons, atomic X/Y `wl_pointer.frame`/`axis_stop`, and cursor visibility. |
-| `displayTouch` / `displayKey` / `displayImePreedit` / `ImeCommit` / `ImeDeleteSurrounding` / `displaySetClipboard` | Injects `wl_touch`, evdev keycodes + XKB mods, `zwp_text_input_v3` IME (with `wl_keyboard` fallback), and `wl_data_device` clipboard. |
-| `boot` / `setRoutes` / `openConsole` / `spawn` / `read` / `write` / `resize` / `closeConsole` / `waitFor` / `consoleCwd` | Boots inittab; installs host routes; manages PTY consoles (`1..65535` clamp, `0` on empty read, `-1` failure). |
-| `readPortMappings` / `trimMemory` / `shutdown` / `stop` | Decodes private `portMappings` snapshot; trims DBT/file/VFS caches; orderly `shutdown` vs immediate `stop` (`kill_all`). |
-
-### Service poll records
-
-| Signature | Result |
-| --- | --- |
-| `takeListens` / `takeKills` / `bklStall` / `takePower` / `processes` / `guestCpuTime` | Individual drains/samples for binds, bug/OOM kills (`restore_kills` rollback on JNI null), watchdog stalls, power, group count, and saturated CPU ns. |
-| `loginRuleInputs` / `setTrackChangedDirs` / `takeChangedDirs` | Samples `/etc`, `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/var/lib/appine/admins`; enables/drains changed store dirs. |
-| `poll(machine, trackChangedDirs, sampleLoginRules): PollBatch?` | Wraps private `pollBatch` under one BKL hold (`[power, processes, cpuTime]` + `[listens, kills, changedDirs, loginRuleInputs]`); rolls back kills on JNI error; `null` if stopped. |
+- **Android shell & guest binary**: `MainApplication.onCreate()`, `Native` static initializer (`init(BuildConfig.DEBUG)`), and guest `open-url.c` `main(argc, argv)` (`/usr/bin/xdg-open`).
+- **JNI bridge (`Native.kt` ↔ `hosts/android/src/lib.rs`)**: 79 `@JvmStatic external` methods (`3` private: `init`, `portMappings`, `pollBatch`; `76` internal; `25` annotated `@Throws(IOException::class)`), matched 1:1 to `Java_io_github_mthli_appine_Native_*`:
+  - Lifecycle & capabilities (7): `start(store, tier, gpu, gui = false, dmabuf = false, dbtCacheDir = null)`, `shutdown`, `stop`, `isNativeSupported`, `hasGpu`, `hasGui`, `trimMemory`.
+  - Rootfs & backup (8): `importRootfs`, `syncRootfs`, `newCancelFlag`, `cancelFlag`, `freeCancelFlag`, `exportRootfs`, `importRootfsFd`, `validateBackupStore`.
+  - Store & SAF browse (18): `withStore`, `storeWriteFile`, `storeReadFile`, `writeFile`, `readFile`, `browseStat`, `browseGenerations`, `browseList`, `browseOpen`, `browseSniff`, `browseSearch`, `browseImport`, `browseCreate`, `browseRemove`, `browseRename`, `browseMove`, `browseOpenWrite`, `browseWritten`.
+  - Display, VSync, ADPF & input (24): `displaySetListener`, `displayAttachSurface`, `displayDetachSurface`, `displayVsync`, `displayVsyncNanos`, `displayPerfThreadIds`, `displayPerfNotifyWorkload`, `displaySetScale`, `displaySetRefreshRate`, `displayWindows`, `displayActivateWindow`, `displayCloseWindow`, `displayPointerMotion`, `displayPointerDelta`, `displayPointerButton`, `displayPointerAxis`, `displayPointerAxisStop`, `displaySetCursorVisible`, `displayTouch`, `displayKey`, `displayImePreedit`, `displayImeCommit`, `displayImeDeleteSurrounding`, `displaySetClipboard`.
+  - Console, process, routes & polling (21): `boot`, `setRoutes`, `openConsole`, `spawn`, `read`, `write`, `resize`, `closeConsole`, `waitFor`, `consoleCwd`, `portMappings`, `takeListens`, `takeKills`, `bklStall`, `takePower`, `processes`, `guestCpuTime`, `loginRuleInputs`, `setTrackChangedDirs`, `takeChangedDirs`, `pollBatch`.
+  - Kotlin helpers: `readDisplayWindows`, `readPortMappings`, `poll`.
+- **Internal Rust entry points**: `AndroidAudioBackend::new` / `AudioBackend` / `AudioStream`; `AndroidDisplay::{new, set_listener, attach_surface, detach_surface, on_vsync, on_vsync_ns, perf_thread_ids, set_scale, set_refresh_rate, ...}`, `DisplayBackend::{accept, shutdown}`, `compute_output_config`, `surface_reattach::reattach_window_surface`, `vsync_phase::{target_period_ns, VsyncPhaseTracker, VsyncPerfTracker}`, `perf_tids::collect_live_perf_tids`, and `import::{AhbPlatform, DmabufImport, FrameStats}`.
 
 ## Data flow / lifecycle
 
-### Process entry and stderr
+### Process initialization, `guarded!`, and `Machine` lifecycle
 
-`MainApplication.onCreate()` returns early in `"$packageName:venus"`; otherwise sets `GpuService.app`, calls `Privacy.install` then `Diagnostics.install`. `Native.init` runs `redirect_stderr()` once (`pipe` -> `"stderr-log"` -> `dup2(write_end, 2)` -> close `write_end`; pipe/spawn error leaves fd 2 untouched; logs LF lines without NUL under `"appine"`) and sets `APPINE_LOG=1` when `verbose`.
+- `MainApplication.onCreate()` skips initialization in `:venus`; otherwise it initializes `GpuService.app`, `MicrophonePermission`, `Privacy`, and `Diagnostics`. Loading `Native` calls `Native.init(BuildConfig.DEBUG)`: `redirect_stderr` uses `Once` to pipe fd 2 to a `"stderr-log"` thread writing `__android_log_write(ANDROID_LOG_INFO, "appine", ...)`, and `verbose != 0` sets `APPINE_LOG=1`.
+- Every Rust JNI entrypoint in `hosts/android/src/lib.rs` wraps its body in `guarded!` (`catch_unwind`). Panics log to stderr and, for `throws` variants without a pending Java exception, throw `java/io/IOException` before returning a fallback value.
+- `Native.start` maps `tier` (`3` -> `Tier::Native` if `native_supported()`, `2` -> `Tier::DirectArena` if `direct_arena_supported()`, `1..=3` fallback -> `Tier::Dbt`, `_` -> `Tier::Interpreter`), forwards non-null/non-empty `dbtCacheDir` to `MachineOptions::dbt_cache_dir`, probes `gpu::renderer` when `gpu != 0` (`dmabuf_active = renderer.dmabuf()`), creates `AndroidAudioBackend` and (when `gui != 0`) `AndroidDisplay::new`, starts `Machine::start_with_devices`, and registers `RegisteredMachine` in `MACHINES`.
+- `shutdown` keeps the handle in `MACHINES` across `m.shutdown(Power::PowerOff, SHUTDOWN_TIMEOUT)`, then removes and drops it outside the lock; `stop` removes the entry first before calling `m.machine.kill_all()`. Calls on missing handles return safe defaults or throw `"the machine is stopped"` (`openConsole`, `spawn`).
 
-### Machine lifetime and locking
+### Store, backup, SAF browse, routes, polling, and `open-url.c`
 
-`start` passes `exception_trace = true`, optional `gpu::renderer`, `AndroidAudioBackend::new()`, and optional `AndroidDisplay::new` to `Machine::start_with_devices`; unavailable GPU yields `None` without failing start. `shutdown` clones `Arc<Machine>`, runs `Machine::shutdown(Power::PowerOff, SHUTDOWN_TIMEOUT)` (30 s inittab + SIGTERM + 1 s grace + `kill_all`), then removes from `MACHINES`; `stop` removes first then calls `kill_all`.
+- `withStore` registers `*const Store` in thread-local `STORE_SESSIONS` for the `LongConsumer` callback via `StoreSessionGuard`; `storeReadFile`/`storeWriteFile` reject missing, cross-thread, or re-entrant handles with `EBADF`, and `readFile`/`storeReadFile` map `ENOENT` to `null`.
+- `exportRootfs` / `importRootfsFd` `F_DUPFD_CLOEXEC`-dup the fd, treat `cancel == 0` as uncancelled and unknown non-zero cancel handles as pre-canceled (`true`), report `BackupProgress` (clearing listener exceptions), and throw typed `"backup:*"` `IOException` messages (`backup:canceled`, `backup:nospace`, `backup:invalid_archive`; `validateBackupStore` adds `backup:unsupported_distro`, `backup:wrong_architecture`).
+- `browse*` functions open read-only/mutating store views (confined to `top`/`home`), `%XX`-encode/decode paths, format `stat_fields` with decimal `st.mode & 0o7777`, cap `browseSniff` at `1000` and `browseSearch` traversal at `50_000` (clamping `limit.max(0)`), pass a raw staging fd to `browseImport`'s `IntConsumer`, and map `Errno` to `FileNotFoundException` / `FileAlreadyExistsException` / `AccessDeniedException` / `IOException`.
+- `setRoutes` parses `<dst_hex>/<prefix> <gw_hex|-> <iface>` after checking ASCII/even hex length (metrics `0` for IPv4, `1024` for default IPv6, `256` for specific IPv6; silently dropping malformed lines). `pollBatch` samples `m.poll(trackChangedDirs, LOGIN_RULE_PATHS)` once and restores drained kills via `m.restore_kills` (as `takeKills` does) if building the return `Object[4]` fails.
+- Guest `open-url.c` validates `http://`/`https://`, `<= 8192` B, and absence of control/whitespace/DEL bytes (`<= 0x20 || == 0x7f`), re-reads `/etc/appine/browser` per call (`port` + 36-char hex-dash token), talks non-blocking TCP to `127.0.0.1:port` under a 5 s `CLOCK_MONOTONIC` deadline, and accepts `"OK\n"` or prints sanitized `"ERROR <printable ASCII>\n"`.
 
-Missing handle returns: `openConsole`/`spawn` throw `"the machine is stopped"`; `read`/`write`/`guestCpuTime` return `-1`; `waitFor` `-9`; `hasGpu`/`hasGui` `false`; `takePower`/`processes` `0`; `takeListens`/`takeKills`/`takeChangedDirs` empty `String[]`; `consoleCwd`/`bklStall`/`portMappings`/`loginRuleInputs`/`displayWindows`/`pollBatch` `null`; void calls no-op.
+### Audio (`libaaudio` & reconnect)
 
-### Store transactions and error propagation
+- `capture_access()` rejects `shutdown` (`ENODEV`) and invokes `PermissionBridge` -> `MicrophonePermission.granted()`; `Some(false)` fails with `EACCES`, whereas `None` (missing bridge/JNI failure) lets AAudio enforce permissions.
+- `open_stream` lazily spawns `"audio-reconnect"` and calls `NativeStream::open`, which attempts `AAUDIO_FORMAT_PCM_FLOAT` and falls back to `AAUDIO_FORMAT_PCM_I16` on any `Err`, sets `AAUDIO_SHARING_MODE_SHARED`, playback (`MEDIA`/`MUSIC`) or capture (`VOICE_RECOGNITION`) attributes, and verifies `AAudioStream_getFormat` equals the requested format.
+- `pause(true)` calls `AAudioStream_requestPause` on playback streams and `AAudioStream_requestStop` on capture streams (since AAudio inputs lack `requestPause`). Real-time `data_callback` reads/writes `SharedRing` using written/read backlog (`0..=65_536`) or `CLOCK_MONOTONIC` timestamp delay (falling back to `getFramesPerBurst`).
+- `error_callback` and `AAUDIO_ERROR_DISCONNECTED` coalesce pushes via `reconnect_pending` onto `ReconnectQueue`. `reconnect_loop` drops the old `NativeStream` outside `slot`, retries up to 5 times over `BACKOFF_MS = [20, 40, 80, 120, 200]` (`if attempt > 0` makes attempt 0 immediate, then sleeps 40/80/120/200 ms), restarts active `RUNNING` or playback `DRAINING` streams, and calls `mark_disconnected()` if all attempts fail. `close()` / `shutdown()` drop `NativeStream`s outside `slot`.
 
-Browse opens a fresh `Store` per call (live kernels commit on open and suspend deferral until close), confines mutations by real path, and calls `browse_changing` (which calls `machine::store_changed` after closing its `Store` even on error). `browseImport` commits detached staging before calling `IntConsumer.accept(int)`, syncs, verifies home inode, and publishes by collision-safe rename; Java exceptions in the writer leave `EIO` cleanup and propagate pending. `browse_error` maps `ENOENT`/`ENOTDIR` -> `FileNotFoundException`, `EEXIST` -> `FileAlreadyExistsException`, `EACCES` -> `AccessDeniedException`, others -> `IOException`.
+### Display, EGL reattach, dma-buf import, and VSync / ADPF
 
-### Route translation
-
-`parse_route` reads `<hex dst>/<prefix> <hex gw|-> <iface>`, requiring even-length ASCII hex and matching 4/16-byte dst/gw; metrics are 0 (IPv4), 1024 (IPv6 `/0`), or 256 (other IPv6). Empty input installs empty routes; null restores host synthesis; array-conversion errors keep prior routes.
-
-### Renderer binding and capability probe (`gpu.rs`, `GpuService.kt`, `hosts/android/gpu/`)
-
-- `Service::connect` creates a `SOCK_SEQPACKET | SOCK_CLOEXEC` pair (10 s timeouts on app end), passes worker fd to `GpuService.connect` (direct executor, `BIND_AUTO_CREATE | BIND_IMPORTANT`, 3 s wait on `false`, one-way `FIRST_CALL_TRANSACTION` via `AtomicReference.getAndSet(null)` to `"appine-venus"` -> `runWorker`), and issues `GPU_OPEN`.
-- `worker.c` runs `appine_gpu_probe_forward` (`ANDROID_BLOB`), falling back to `appine_gpu_probe_reverse` (`CPU_EXPORT_BLOB` for Mali) on `probe.c`'s two-device non-dedicated AHB copy test (5 s fence wait). `gpu.rs` passes `mapper_route` (`Forward` or `Reverse`) to `appine_mapper_create` (verifying UUID and `coherent_types` pre-`vkCreateDevice`), keeps `reverse = None` in forward mode (`CpuExports` runs only in reverse mode), and reads `vkr_get_capset`.
-
-### Commands, shared memory, fences and teardown (`gpu.rs`, `hosts/android/gpu/`)
-
-- Contexts open off-BKL (`VIRTGPU_CONTEXT_INIT`) with a service thread, seqpacket stream, context mutex, `SIGPIPE` blocked, and threaded virglrenderer callbacks. `GPU_SUBMIT` accepts up to 1 MiB in 16 KiB chunks (rings 0–63). `GPU_REVERSE_ALLOCATOR` (5 s timeouts, `"venus-allocate"` thread) allocates coherent pages by Venus memory ID.
-- `mapper.c` verifies `F_SEAL_SHRINK | F_SEAL_GROW` for `SHM` and passes gralloc handles over an auxiliary Unix stream socket with a 2 s `SO_RCVTIMEO` (`appine_gpu_map`); `android-blob.patch` exports page-rounded AHB blobs (`<= UINT32_MAX - page_size`); `android_blob.c` performs single-layer height-1 AHB checks; `gpu.rs` verifies a 4096-aligned `backing.base` and `size <= backing.size`. Reverse clears host-visible/coherent/cached flags on all types and assigns the CPU type's bits to the GPU import index.
-- `"venus-retire"` polls fence pipe writers indefinitely (`EINTR` retried), sending `GPU_RELEASE` under context lock on mapping drop. Context drop shuts command IPC immediately and queues `Deferred::Disconnect`; `venus-teardown.patch` finalizes `ring_monitor` before ring teardown and preserves `dev->object_mutex`.
-
-### In-process AAudio playback (`audio.rs`)
-
-`open_playback` lazily spawns `"audio-reconnect"` and eagerly opens `NativeStream` (`SHARED`, `USAGE_MEDIA`, `CONTENT_TYPE_MUSIC`, float preferred with `i16` fallback, adaptive `NONE`/`LOW_LATENCY`); `start()` opens only if `slot.native` is `None`. RT `data_callback` estimates delay and renders from `SharedRing` lock-free; `error_callback` / `AAUDIO_ERROR_DISCONNECTED` retry 5 times (`20..200 ms`, `Condvar`-interruptible) before marking `DISCONNECTED`. `shutdown` joins `"audio-reconnect"` and stops/closes all weak-upgraded streams before freeing `CallbackCtx`.
-
-### Lazy EGL/GLES 3.0 Wayland display (`display.rs`)
-
-- `AndroidDisplay::new` wraps `Arc<appine_wayland::Compositor>`. `attach_surface` acquires `ANativeWindow`, computes output scale (Auto snaps `density.clamp(1.0, (min_edge / 540).max(1.0))` down by `0.25`; manual `1.0..=4.0`), and lazily spawns `"appine-gles"`; `detach_surface` / `shutdown` synchronously joins `"appine-gles"` so `EGLSurface`/`ANativeWindow` release before `surfaceDestroyed` returns.
-- `AndroidDisplaySink` coalesces `onFrameRequested()` (`frame_requested` `AtomicBool`); `request_frame` wakes `"appine-gles"` immediately for eager pre-VSync `prepare_snapshot` upload (`finish_frame_upload`), while `request_vsync` schedules Choreographer without `dirty` (direct `compositor.on_vsync` when idle).
-- `GlRenderer` uses `eglSwapInterval(0)`, skips redundant swaps when `last_presented == Some(scene)`, culls via `draw_plan_with`, uses `glInvalidateFramebuffer` on opaque fullscreen, ping-pongs `>= 75%`-area updates across two texture slots (`SurfaceTex.slots`), uploads `upload_damage_rects` (`>= 75%`-width tight rows zero-copy else `scratch`, with `pread` fallback; single-pixel `SurfaceBuffer`s always go through `scratch`), swizzles BGRA->RGBA, and draws a 16×16 arrow cursor when clients omit one. Input methods convert physical pixels/deltas via `px_to_logical` and forward pointer/axis/touch/key/IME/clipboard events.
-- `wp_presentation`: `attach_surface` calls `Compositor::set_presenting(true)` and `stop_renderer` (used by `detach_surface` and `shutdown`) `set_presenting(false)`. A VSync also composes a frame while `presentation_pending()`; `render_snapshot` returns whether the scene is on screen (swapped, or unchanged since `last_presented`), and `"appine-gles"` then calls `frame_presented(snapshot.commit_seq, shown.then(PresentTime::now))`, or `frame_presented(u64::MAX, None)` while it has no EGL renderer.
-
-### Guest browser client (`open-url.c`)
-
-Validates `http://` or `https://` URL `<= 8192` B (excluding `<= 0x20` and `0x7f`) before reading `/etc/appine/browser` (base-10 port `1..65535`, LF, 36-char lowercase UUID, LF, EOF), connects nonblocking IPv4 loopback under one 5 s monotonic deadline, sends `<token>\n<url>\n` (`MSG_NOSIGNAL`), half-closes writes, and reads up to 159 B (`OK\n` -> 0; `ERROR <printable>\n` -> 1; timeout cannot cancel delivered requests).
+- `attach_surface` wraps `Surface` in `NativeWindowHandle`, updates `SurfaceMetrics` (`normalize_refresh_mhz` clamps `> 0` to `1_000..=1_000_000`), applies `compute_output_config`, marks `compositor.set_presenting(true)`, boosts `appine-wayland` to nice `-8`, sets `pending_attach` + `dirty` + `pending_activity`, and lazily spawns `"appine-gles"` (which boosts itself to nice `-8` and records `gles_tid`).
+- On `pending_attach`: `GlRenderer::create` initializes EGL 1.4 / ES 3.0, `eglSwapInterval(0)`, `GL_UNPACK_ALIGNMENT = 4`, ES 3.00 BGRA-swizzle shader, 16x16 fallback cursor, and optional `DmabufImport` / `FrameStats`; on existing renderers, `GlRenderer::update_window` resets `last_presented` and `last_drawn_slot` and calls `reattach_window_surface` (releasing context and destroying the old `EGLSurface` before `eglCreateWindowSurface`, `eglMakeCurrent`, and `eglSwapInterval(0)`), keeping the old `ANativeWindow` alive until after `EGLSurface` destruction.
+- `AndroidDisplaySink::request_frame` sets `dirty + pending_activity`, wakes `"appine-gles"` immediately for pre-VSync `prepare_snapshot` uploads, and arms Choreographer; `request_vsync` sets only `pending_activity` and arms Choreographer.
+- `upload_snapshot` uploads `SurfaceBuffer::Shm` layers (ping-ponging `SurfaceTex` slots on >= 75% damage when `last_drawn_slot == Some(active)`; keeping `GL_UNPACK_ROW_LENGTH = 0` and expanding tightly strided >= 75%-width rects to zero-copy full rows vs `scratch`) and `SurfaceBuffer::DmaBuf` layers (`AhbPlatform::accepts` admits `B8G8R8A8` BGRA, `R8G8B8A8`/`R8G8B8X8` non-BGRA, or `BLOB`).
+- `upload_dmabuf_layer` enforces `FENCE_TIMEOUT` (100 ms, polling every 2 ms via `IMPORT_POLL` while signaling `imports_retrying`), acquires `begin_gpu_read()`, imports non-`BLOB` AHBs via `EGLImageKHR` + `GL_TEXTURE_2D` / `GL_TEXTURE_EXTERNAL_OES` memoized by inode in `Imported` (`tex == 0` stays on CPU fallback until `prune` observes `Arc::strong_count == 1`), copies `.bgra`-swizzled into `GL_RGBA8` via `fbo` fenced by `EGL_SYNC_FENCE_KHR` (`Inflight` retaining `Arc<DmaBuf>`), or falls back to `cpu_upload_dmabuf` (`AHardwareBuffer_lock` -> `mapping()` -> B/R swap when `!is_bgra_format`). `compositor.finish_frame_upload` releases uploaded shm/non-inflight buffers before GL draws (`glInvalidateFramebuffer` on opaque fullscreen else `glClear`, `GL_NEAREST`/`GL_LINEAR`, fallback cursor, `eglSwapBuffers`, monotonic `frame_presented`).
+- `on_vsync_ns` drives `VsyncPhaseTracker` (`IDLE_VSYNC_KEEPALIVE = 3`) and `VsyncPerfTracker` (`±300 ms` input window, `<= 500 ms` valid work clamped to `100 ms`, `imports_retrying` / stalled Wayland `missed_streak <= 5` overrun, one-shot `idle_cooldown`); legacy `on_vsync` disables keepalive and resets `vsync_perf`. `perf_thread_ids` deduplicates `gles_tid` + `wayland_tid`, scores `vkr-ring-*` / `appine-venus` workers via `CpuSampleTracker`, caps at `core_len + MAX_VENUS_TIDS` (`<= 6` of `MAX_ADPF_TIDS = 8`), and sorts the `:venus` tail ascending. `displayPerfNotifyWorkload` forwards `(native_sess, true, gpu != 0, tag)` via `AdpfWorkloadFns`. `stop_renderer` clears flags, joins `"appine-gles"` off locks, and tears down `DmabufImport` (`glFinish()` or 1 s/sync wait when `EGL_NO_SURFACE`).
 
 ## Dependencies (inbound / outbound)
 
 ### Inbound
 
-- `TerminalService` (`start`, `hasGpu`, `hasGui`, `boot`, `poll`, `bklStall`, `readPortMappings`, `takeKills`, `setRoutes`, `setTrackChangedDirs`, `consoleCwd`, `trimMemory`, `shutdown`, `stop`, `displaySetListener`, cancel flags); `Rootfs`, `Documents`, `TerminalFiles`, `ConsolePty`, `VtSession`, `DisplayActivity`/`DisplayInputView`; `android/vtcore` (`guarded!`, `machine`, `string`, `throw`); `kernel/files` & `kernel/hostmem`; `android/setup` (packages `open-url.c`); `android/tests`.
+- Android app Kotlin layer (`MainApplication`, `Native`, `MicrophonePermission`, UI/services/DocumentsProvider callers) and guest `xdg-open` callers (`open-url.c`).
 
 ### Outbound
 
-- `appine_kernel` (`Machine`, `vfs::browse`, `Store`, `audio`, `gpu`, `display`, `bug::host_call`, `SHUTDOWN_TIMEOUT`); `appine_wayland` (`Compositor`, `DisplaySink`, `OutputConfig`, `SceneSnapshot`, `ShmError`); `jni`, `libc`, NDK (`liblog`, `libandroid`, `libEGL`, `libGLESv3`, `libaaudio`, Vulkan/AHB), patched `virglrenderer`; `MainApplication` calls `android/privacy` and `android/reports`; `open-url.c` calls `BrowserBridge` (`android/service`).
+- `appine_kernel` (`Machine`, `MachineOptions`, `Tier`, `Power`, `AudioBackend`, `AudioStream`, `DisplayBackend`, `DmaBuf`, `Errno`, `vfs::{browse,store}`, rootfs/backup helpers), `appine_wayland` (`Compositor`, `DisplaySink`, `DmabufPlatform`, `OutputConfig`, `SceneSnapshot`, `FramePathStats`, AHB helpers), sibling `hosts/android/src/gpu.rs` (`gpu::renderer`, `ahb_of`), `jni`, `libc`, Android NDK (`libandroid`, `liblog`, `libaaudio`, `libEGL`, `libGLESv3`, `dlsym` `APerformanceHint_*`), and guest `/etc/appine/browser` + `127.0.0.1:<port>`.
 
 ## Invariants and gotchas
 
-### Panic boundaries and JNI refs
-
-- `bug::host_call` catches kernel panics (`APPINE_ON_BUG=kill`, or `!cfg!(debug_assertions)` — true in both APK builds); `guarded!` catches JNI panics (throwing `IOException` only on `throws env` calls without a pending exception, returning `-1`/`-9`/`0`/`false`/`null`/`Unit` otherwise). `"venus-allocate"` runs outside `guarded!`.
-- `strings`/`string_array`/`set_raw_object_slot` delete temporary local refs; `DisplayShared::with_listener` attaches under `GlobalRef` and clears exceptions; void methods like `writeFile` return silently if arg conversion fails without a pending Java exception.
+- **1:1 JNI parity & Kotlin defaults**: All 79 `@JvmStatic external` methods in `Native.kt` map 1:1 to `hosts/android/src/lib.rs`; Kotlin default parameters on `start`, `writeFile`, and `storeWriteFile` have no `@JvmOverloads`, so JNI exports only the full-arity signatures.
+- **Poison & lock safety**: `MACHINES`, `CANCEL_FLAGS`, `Audio`, and `Display` mutexes recover via `PoisonError::into_inner`; `stop_renderer`, `shutdown`, `stop`, and `AudioStream::close`/`reconnect` drop locks before joining threads or dropping `Machine`/`NativeStream`.
+- **`ANativeWindow` & single-producer EGL invariants**: `reattach_window_surface` releases the context and destroys the old `EGLSurface` before recreating it even when the `ANativeWindow*` pointer is unchanged (rotation), `ANativeWindow` always outlives `EGLSurface`, and `eglSwapInterval(0)` is re-applied after every reattach (`hosts/android/tests/surface_reattach.rs` covers this with 3 tests; `tests/vsync_phase.rs` has 4 and `tests/perf_tids.rs` has 3).
+- **Color swizzle & unpack invariants**: `COPY_2D_SRC`/`COPY_EXTERNAL_SRC` always swizzle `.bgra` into `GL_RGBA8`, and `cpu_upload_dmabuf` swaps B/R conditionally when `!is_bgra_format`, because `FRAGMENT_SHADER_SRC` expects `wl_shm` `[B, G, R, A]`; `upload_rgba_rects_mapped` keeps `GL_UNPACK_ROW_LENGTH = 0`.
+- **DmaBuf lifetime & refusal memoization**: `Inflight._dmabufs` preserves `Arc::strong_count > 1` so `prune` never frees an in-flight `EGLImage`; `Imported` caches `tex == 0` until `prune` observes `Arc::strong_count == 1`; `DmabufImport::new` probes/logs `EGL_ANDROID_native_fence_sync` as a diagnostic capability check only (native-fence import/export is not implemented).
+- **Missing-handle vs panic returns, cancel semantics & decimal modes**: Stopped handles return empty arrays/`null`/`-1`/`-9` (whereas panics return `null` on `take*`/`displayPerfThreadIds`); `takeKills` and `pollBatch` restore kills on JNI failure; `cancel == 0` is uncancellable while missing non-zero handles default to pre-canceled; `stat_fields` formats modes in decimal; `parse_route` validates ASCII/even hex and drops invalid lines individually.
+- **AAudio & ADPF quirks**: `BACKOFF_MS[0]` (20 ms) is skipped (`attempt == 0` is immediate); `NativeStream::open` falls back to `PCM_I16` on any `Err`; `MicrophonePermission.granted()` returns `false` before `install()`, while `PermissionBridge == None` delegates permission checks to AAudio; `VsyncPerfTracker` starts with `in_idle = true` and `on_vsync` disables keepalive; `select_perf_tids` caps output at `core_len + 4 <= 6`.
 
 ## Confirmed bugs / technical debt
 
-- `browseSearch` clamps nonpositive limits to 0, but `browse::search` checks the limit after pushing a match (0 yields 1 row; `Documents` passes 200).
-- Socket timeouts do not bound fence retirement or driver idle; an unsignaled fence retains mappings and delays disconnect/unbind, and probe cleanup can outlive its client.
-- Void JNI methods (e.g. `writeFile`) return silently if arg conversion fails without a pending Java exception.
+- `Native.browseSearch` passes `limit.max(0)` while `vfs::browse::search` checks `out.len() >= limit` only after pushing a match, yielding 1 row when `limit <= 0` was requested.
+- Void JNI functions and reference-argument JNI setters (`writeFile`, `storeWriteFile`, `displaySetListener`, `displayAttachSurface`, `displayImePreedit`, `displayImeCommit`, `displaySetClipboard`, `setRoutes`) return silently if JNI argument conversion/allocation fails without a pending Java exception.
+- GPU dma-buf import copies each new frame into a `GL_RGBA8` slot texture through an offscreen FBO (using `EGL_KHR_fence_sync` or `glFinish`) instead of sampling imported `EGLImage`s directly with compositor release-fence synchronization.
 
 ## Open questions
 
-None.
-
-## To verify
-
-- Both AHB routes, guest `mmap`, and teardown on physical 16 KiB-page hardware (incl. driver stalls and OEM-delayed binds).
-- Packaged browser client on Debian and 16 KiB-page Android; AAudio route-change reconnect, background playback, and Debian audio on 16 KiB-page hardware.
-- `AndroidDisplay` / `appine-gles` on Mali GPUs, physical 16 KiB-page devices, and physical-device scroll/fling feel.
+- Microphone runtime permission prompt UX and Android 14+ foreground-service `microphone` type compatibility remain open.

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/diff"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on harness/diff made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D1–D3, D5, D9, D11–D14, D17–D20, D23, D27, D29, D31, D33, D34 and D36–D41.
 
@@ -175,6 +175,14 @@
 - **Tradeoffs**: `c-programs` no longer compares `DC CVAP`/`DC CVADP` fault codes directly against native Linux on hosts that do raise Stage 1 faults.
 - **Watch out**: Adding future differential `DC CVAP`/`DC CVADP` fault comparisons against native Linux will break again on the affected Azure arm64 regions.
 - **Source**: a7eb46ac
+
+### D22: Differential cases `compat3.sh` and `ptrace.sh` stay independent of guest address-space layout
+
+- **What**: Probe `{0x10000000, 0x08000000, 0x20000000}` for an unmapped low address in `tests/diff/compat3.sh` instead of hardcoding `0x10000000`, and collapse `)   = ` padding to `) = ` in `tests/diff/ptrace.sh`'s `norm()`.
+- **Why**: Hardcoded `mmap(0x10000000, ..., MAP_FIXED_NOREPLACE)` collided with Tier 2's `ET_DYN_BASE_DIRECT = 256 MiB`, and `strace` column-40 padding shifts by four spaces between 47-bit (12-hex-digit) and 4 GiB (8-hex-digit) guest addresses.
+- **Tradeoffs**: `ptrace.sh` no longer asserts `strace`'s exact column-40 whitespace alignment.
+- **Watch out**: Future differential cases must avoid hardcoding fixed guest addresses or fixed-width address formatting that assumes a 47-bit virtual address layout.
+- **Source**: 5fea3e7d
 
 ## Superseded
 

@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/vdso.md` for the paired decision history (pre-split decisions D2, D4 and the vDSO portion of D12 stay in `.agents/decisions/kernel/signal.md`).
 >
 > Verified: 2026-12-17 (full refresh: 10 claims independently verified — 10 confirmed, 0 partial, 0 refuted)
+>
+> Maintained: 2026-12-28 (targeted verification only since the full mapping; latest change: Direct Arena loads use native host image() at VDSO_TOP_DIRECT instead of svc_image())
 
 ## Responsibilities
 
@@ -20,7 +22,7 @@ Mapping the image into guest memory and populating `AT_SYSINFO_EHDR` stay in `ke
 ## Public entry points
 
 - `image() -> &'static [u8]` — default guest vDSO bytes mapped at `execve` (`AT_SYSINFO_EHDR`).
-- `svc_image() -> &'static [u8]` — vDSO bytes with clock entries patched to `svc` stubs (used after `MADV_DONTNEED` once a time namespace with offsets is active).
+- `svc_image() -> &'static [u8]` — vDSO bytes with clock entries patched to `svc` stubs (mapped at `execve` when `!host()` and restored after `MADV_DONTNEED` whenever `vdso_svc` is active).
 - `host() -> bool` — whether the cached image came from the host kernel (`vvar.is_some()`).
 - `sigreturn_offset() -> u64` — offset of `__kernel_rt_sigreturn` within the image.
 - `vvar() -> Option<Vvar>`, `clocks() -> [(u64, u32); 3]`, `svc_bytes(nr: u32) -> [u8; 12]` (`pub(crate)`) — vvar layout, clock entry offsets/numbers, and `movz x8, #nr; svc #0; ret` stub encoding for `kernel/exec` and `kernel/mm`.
@@ -52,7 +54,7 @@ When a process enters a time namespace with non-zero offsets, `Mm::vdso_syscalls
 
 ### Inbound
 
-- `kernel/exec`: calls `image()`, `vvar()`, and `host()` during ELF loading to map `[vvar]`/`[vdso]` and set `AT_SYSINFO_EHDR`.
+- `kernel/exec`: calls `image()`, `svc_image()`, `vvar()`, and `host()` during ELF loading to map `[vvar]`/`[vdso]` and set `AT_SYSINFO_EHDR`.
 - `kernel/mm`: calls `image()`, `svc_image()`, `clocks()`, and `svc_bytes()` to restore `MADV_DONTNEED`-discarded vDSO pages and patch clock entries (`Mm::vdso_syscalls`).
 - `kernel/signal`: calls `sigreturn_offset()` to build signal return frames (and `syscall/misc` tests read `image()`).
 - `kernel/process`: calls `clock_stub()` in `syscall::dispatch` and `clock_stub_at()` in `Fast::seccomp_allows`.

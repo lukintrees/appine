@@ -54,7 +54,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         /** `@`: select files to import. */
         fun importFiles()
 
-        /** `□`: open the Wayland graphical display when at least one GUI window is mapped. */
+        /** `W`: open the Wayland graphical display when at least one GUI window is mapped. */
         fun openDisplay() {}
 
         /** `⋮`: its menu, at [anchor]. */
@@ -175,7 +175,7 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         tooltipText = contentDescription
     }
 
-    private val displayButton = button("□") { target.openDisplay() }.apply {
+    private val displayButton = button("W") { target.openDisplay() }.apply {
         contentDescription = context.getString(R.string.open_display)
         tooltipText = contentDescription
         visibility = View.GONE
@@ -493,8 +493,17 @@ internal class TabBarView(context: Context, private val target: Target) : FrameL
         return if (session.isRunning) text else context.getString(R.string.tab_ended, text)
     }
 
-    /** A button: a square as tall as the bar ([item]) with its label centred. */
-    private fun button(label: String, onClick: (View) -> Unit) = TextView(context).apply {
+    /**
+     * A button: a square as tall as the bar ([item]) with its glyph centred optically on the tab
+     * numbers' midline, so symbols with descenders (such as `@`) or fallback-font metrics do not
+     * sit lower than the rest of the bar.
+     */
+    @SuppressLint("AppCompatCustomView") // The activity is a framework one, like the views it builds
+    private fun button(label: String, onClick: (View) -> Unit): TextView = object : TextView(context) {
+        override fun onDraw(canvas: Canvas) {
+            ExtraKeysView.drawCenteredGlyph(canvas, this)
+        }
+    }.apply {
         text = label
         setTextColor(mutedColor)
         setTextSize(TypedValue.COMPLEX_UNIT_DIP, BAR_LABEL_DP)

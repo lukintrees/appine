@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/process"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202). D1–D13 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D13 were seeded by hand from the retired design
 > doc §6 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -112,6 +112,33 @@
 - **D89** — `kernel::bkl_holder()` compiles unconditionally across release and debug profiles for crate-internal ownership checks like `FastPipe`, requiring `Pipe::new` to run under the owning kernel's BKL (16281f69)
 - **D90** — `Machine::set_routes` calls `netdev::invalidate_host_interfaces()` (acquiring only the leaf `HOST_INTERFACES` mutex before locking the BKL) alongside updating `host_routes` so Android network changes refresh immediately (b0e174f1)
 
+> Full text of D91–D101: `git show e70850fcbe70e380541152d6ca6f6abebe823347:.agents/decisions/kernel/process.md`
+
+- **D91** — `Fast::paths` runs for all initial-user-namespace credentials (`cred.in_init_user_ns()`), passing `eaccess_cred` into `Cached::{stat,readlink}` while keeping `Paths::faccessat` gated on `searches_all()`, so every `in_init_user_ns()`/`fsuid`/capability mutation must call `fast_changed` (52f254c5)
+- **D92** — `Shared` stores `consoles_out`, `console_meta_epoch`, and `shutting_down` for lock-free `Machine::read_console*` draining, while `Fast` caches `ttys` and `pgid` under `FastPipeGate` + `FdTable::pipe_epoch` for BKL-free foreground slave `write`/`writev` (<= 8 iovecs / 4096 B stack-staged); process-group, session, exec, comm, and termios mutations must bump `console_meta_changed()`/`fast_changed()` (3fb3c170)
+- **D93** — Lock-free `Machine::read_console*` methods wrap in `Machine::on_console_unlocked` (catching panics off-BKL and locking only on unwind to hang up the console), and debug/`test-hooks`-only `Kernel::wake_all_consoles` clones `consoles_out` values before waking (9e8077b7)
+- **D94** — `.agents/maps/kernel/process.md` stays unsplit (keeping `syscall/fast.rs` and `syscall/{sched,misc}.rs` in place, continuing D60), to be re-evaluated only if growth pushes it past 75% of one read (5980ca1d, f4140be4)
+- **D95** — `fast.rs` uses `MaybeUninit<u8>` buffers (256 B `readlinkat` path), `#[inline(always)] Fast::dispatch` with `#[inline(never)]` `tty_write`/`tty_writev`/`futex` (keep large stack buffers out of `Fast::dispatch` to avoid 4 KiB stack probes), inline `Wanted::{Any, Inline([Object; 2], u8), Many}` waits, and batched `Machine::poll` returning `HostPoll` (0dbe5b03)
+- **D96** — `Kernel::audio` holds optional `Arc<AudioCard>` alongside `Kernel::gpu`, and `core/kernel/src/syscall/mod.rs` declares `mod audio` (becaa503)
+- **D97** — `Fast` caches `inets` and `nofile_soft` (bumping `fast_epoch` on `RLIMIT_NOFILE` mutations) for `#[inline(never)]` BKL-free non-blocking `ppoll` (<= 64 inet/anon-pipe fds), `recvfrom` (`EAGAIN`), and `getpeername` (`ENOTCONN`), which must stay aligned with BKL validation order (a956e6b7)
+- **D98** — Thread-local `tl_sweep::EPHEMERAL_CLOSED` gates deferred ephemeral memfd reclamation in `run_post_syscall_sweeps`, while `task::exit` and `exec` pass `&mut k` to `collect_unused`/`evict_unlinked_tmpfs`; off-syscall ephemeral drops must call `collect_unused` or note `EPHEMERAL_CLOSED` (3a3fe189)
+- **D99** — `Machine::trim_memory()` snapshots live DBT spaces under BKL and drops BKL to run `DbtDiskCache::persist_live_spaces_for_trim` before `trim_dbt_pool()` (keeping Android's `trimWhenHidden` off the UI thread), `Kernel` owns `dbt_quiescent: QuiescentTracker`, and BKL-held `oom::reclaim_dbt_memory()` stays non-blocking (21881b15)
+- **D100** — Thread-local `tl_sweep::ReleasedInos` (up to 16 unique inodes inline, gated on atomic `EVICTABLE_INODES != 0`) edge-triggers unlinked tmpfs eviction in `run_post_syscall_sweeps`, so every new store-inode release path must call `note_inode_released` (363206a6)
+- **D101** — `Task::last_ro_regular_fd: Cell<Option<(i32, u64)>>` holds a non-owning per-thread hint for glibc canonical library reservations that `syscall::mem::mmap` must `.take()` and re-verify (`ino`, regular, readable, non-tmpfs, non-noexec) from `cx.fds()` (06556564)
+
+> Full text of D102–D111: `git show 988c6c0c92fe344f1fe9938d526e735b2bb1b5e5:.agents/decisions/kernel/process.md`
+
+- **D102** — Direct Arena is opt-in via `Tier::DirectArena` (`Tier::{uses_dbt,uses_direct_arena}`), allocating Direct Arena slots in `task.rs` only for Tier 2 while every `match tier` must cover `Tier::DirectArena` alongside `Tier::Dbt` (2ef5f4ed)
+- **D103** — `Tier::Native` (`uses_native()`, `uses_dbt()`, `!uses_direct_arena()`) stores per-machine `native_guest` on `Kernel`/`RunOptions`, skips initial DBT `CodeSpace` allocation for native tasks, and falls back uniformly to Tier 1 DBT (d6b72c7a)
+- **D104** — BKL-protected `ThreadGroup::native_proc` (must be updated/cleared across spawn, fork, exec, and `finish_group`), packed `TaskSync::native_host_ids`, eager `host_tid` refresh, `do_clone` `MAX_PROCS`/`killed` checks, `SYS_setregid`/multi-thread cred ID-cache sync, and off-BKL `NativeProc` drop coordinate Tier 3 lifecycle (5fbcb237)
+- **D105** — `Task::attach_native_main` and `Mm::fork_native` centralize native main-thread attach and clone setup, while `task::run` relies on `space == (None, None)` for native tasks (9702ecdc)
+- **D106** — `task::exit` scopes its BKL-held body in an inner block with `let mut k = shared.lock()` before all `Rc` locals and moves `task.native` into an outer `Send` `exiting_native` binding so every `Rc` drops under BKL while `NativeProc::drop` runs unlocked (eb21c3fe)
+- **D107** — `Machine::trim_memory` calls `native::clear_exec_cache()` right after `trim_dbt_pool()` to reclaim unused cached `ExecMemfdCache` shmem handles without affecting already-mapped running helpers (d5d4ff0a)
+- **D108** — `OverlayStatCache` invalidation checks `OpenFile::node()` for `fchmod`/`fchown` (so Store FIFOs and device nodes invalidate) and `OvlWritableMapHold::for_regular` propagates persistent-store `HostWriterState` across peer `Machine`s (keep `OvlWritableMapHold::new` `#[cfg(test)]`-only) (254f0694)
+- **D109** — `OvlMutationGuard`/`Shared::ovl_mutation_guard`, `should_skip_ovl_invalidate`, extracted `fast.rs` native-stat helpers, and shared `NATIVE_INLINE_{PATH,OUT}_MAX` unify overlay invalidation and BKL-free native stat dispatch while preserving atomic orderings and guard scopes (f29e6ad7)
+- **D110** — `Cx::write_user` short-circuits `data.is_empty()` without flushing staged inline outputs (preserving sticky `flush_fault` and VA checks; never rely on 0-byte writes as flush barriers) and `syscall::dispatch` traces syscalls after flush-fault overrides (ba3a47b7)
+- **D111** — `Cx::{try_inline_read,try_inline_write}` skips empty flushes, isolates the 4096 B copy buffer into `#[inline(never)] fn flush_staged_out_slices`, guards `Cx::unlocked` on `native_inline_active.get()`, and extracts `finalize_native_inline_io`/`is_restart_errno` in `syscall/mod.rs` (62e1521c)
+
 ## Active (full detail)
 
 ### D6: A few hot syscalls run without the BKL
@@ -136,11 +163,11 @@
 - **Source**: round 162 (`162-time-namespaces`); 16364c0
 
 ### D14: kernel/process owns task execution, dispatch, the BKL, waits and accounting
-- **What**: kernel/process owns tasks, processes, the BKL, syscall dispatch, the fast path, waits, scheduling and accounting, while bug containment, kill reports, test hooks and the BKL watchdog belong to `kernel/bug`, time and periodic checks to `kernel/time`, machine lifecycle and PID 1 to `kernel/boot`, and the existing exec, namespace, futex and credential boundaries remain.
-- **Why**: Even after five splits, `kernel/process.md` remained 42,070 B (91.3% of one read) while still carrying standalone bug-containment and BKL-watchdog files.
+- **What**: kernel/process owns tasks, processes, the BKL, syscall dispatch, the fast path, waits, scheduling and accounting (full source-verified map refresh in `a1dc6e27` covering Direct Arena dispatch, Tier 3 handoff, `OverlayStatCache`, and `Cx` inline I/O), while bug containment, kill reports, test hooks and the BKL watchdog belong to `kernel/bug`, time and periodic checks to `kernel/time`, machine lifecycle and PID 1 to `kernel/boot`, and the existing exec, namespace, futex and credential boundaries remain.
+- **Why**: Even after five splits, `kernel/process.md` remained 42,070 B (91.3% of one read) while still carrying standalone bug-containment and BKL-watchdog files, and subsequent Direct Arena, Tier 3, and fast-path additions required a full source-verified refresh (`a1dc6e27`).
 - **Tradeoffs**: Shared files (`kernel.rs`, `machine.rs`, `syscall/mod.rs`) carry explicit exceptions in `.agents/MODULES.md`, cross-boundary changes consult several maps, pre-split decisions stay here, and vDSO construction belongs to `kernel/vdso`.
-- **Watch out**: BKL acquisition and task entry/exit paths must keep updating `Hold` and calling `kernel::doing`/`done` and `bug::catch` as `kernel/bug` requires, alongside preserving `fast_sleep` handover, BKL charging and vfork freezer accounting.
-- **Source**: dd6c288, d2b1dc3, b320f8e (bug list since updated by 1459292, 4e64e74, ce8a9ce and d9e1f0c, and shortened by D29, D30, D32, D43, D44, D52, D53, D54, D61 and D63); cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5
+- **Watch out**: BKL acquisition and task entry/exit paths must keep updating `Hold` and calling `kernel::doing`/`done` and `bug::catch` as `kernel/bug` requires, alongside preserving `fast_sleep` handover, BKL charging and vfork freezer accounting, and high cross-module coupling in `task.rs` and `syscall/fast.rs` requires targeted map refreshes on future edits.
+- **Source**: dd6c288, d2b1dc3, b320f8e (bug list since updated by 1459292, 4e64e74, ce8a9ce and d9e1f0c, and shortened by D29, D30, D32, D43, D44, D52, D53, D54, D61 and D63); cf029f9a, 8a17e4a9; d053be24; 60790c14; 39e55b4b; e4d7bbe5; a1dc6e27
 
 ### D38: A watchdog thread reports long BKL holds without waiting for the BKL
 - **What**: Every BKL acquisition records its holder (count, host tid, guest tid, tgid, comm, `Doing` and pc) in the cache-line `Hold`; a `bkl-watchdog` thread samples it every fifth of the threshold (10 s by default, `APPINE_BKL_WATCHDOG` in seconds, 0 off), reports a hold unchanged that long on stderr and in `Shared::stall` (which `Machine::stall` reads without the BKL), and queues end-of-hold lines in `Mutex<PendingLog>` for at most one on-demand `bkl-watchdog-log` drainer thread that acquires the BKL, writes all queued KERN_ERR records to `klog::printk` in FIFO order under `bug::catch`, and exits when empty; nothing is killed.
@@ -149,93 +176,29 @@
 - **Watch out**: Anything added to `Hold` must stay on its cache line as a plain store, a drainer blocked on an unreleased BKL holds `Arc<Shared>` until freed, a stall storm queues lines in memory while the BKL is contended, and an unending hold still blocks `Machine`'s drop.
 - **Source**: 64a6107, d20fd3c (the blocking `ended` recorded in d9e1f0c), 1e6c63a9
 
-### D91: `Fast::paths` runs for all initial-user-namespace credentials while `faccessat` stays gated on `searches_all`
+### D112: `Kernel::direct_arenas` wraps `ArenaOwners` in `Rc<RefCell<_>>`, `task::run` reloads dynamic arena windows via `SpaceAttachment`, and `trim_memory` trims idle superblocks
 
-- **What**: Gate `Fast::new`'s `Paths` snapshot on `cred.in_init_user_ns()` (added on `Cred`), pass `self.eaccess_cred` into `Cached::{stat,readlink}`, and keep `Paths::faccessat` falling back to the BKL whenever the chosen `CachedCred` lacks `searches_all()`.
-- **Why**: Gating `Fast::paths` on `cred.searches_all()` forced every non-root `newfstatat`, `statx`, and `readlinkat` onto the BKL, slowing cold traversals under non-root accounts by ~30%.
-- **Tradeoffs**: Processes in child user namespaces and non-root `faccessat`/`faccessat2` calls still fall back to the BKL.
-- **Watch out**: Every future credential or user-namespace mutation affecting `in_init_user_ns()`, `fsuid`, or capabilities must call `fast_changed` so `Fast::refresh` rebuilds `Paths`.
-- **Source**: 52f254c5
+- **What**: `Kernel::direct_arenas` becomes `Rc<RefCell<ArenaOwners>>`, `task::run` encapsulates attachment in `SpaceAttachment` with an in-place `now.3 != seen.3` `Dbt::set_arena` reload path for live arena growth, and `Machine::trim_memory` calls `direct_arena::trim_idle_superblocks()` off-BKL.
+- **Why**: Live buddy arena expansion inside `Mm` needs access to `ArenaOwners` without threading it through every VMA syscall, `task::run` must pick up grown `(base, size)` windows cleanly, and memory trimming must return idle secondary superblocks to the host OS.
+- **Tradeoffs**: Adds an `Rc` clone per attached Direct Arena `Mm` and a `SpaceAttachment` handoff struct in `task::run`, while keeping one primary superblock warm across `trim_idle_superblocks()` so the next `execve` avoids an immediate host `mmap`.
+- **Watch out**: Any `Mm` drop or demotion path running off-BKL would violate `Rc<RefCell<ArenaOwners>>`'s BKL-only invariant already required for all `Mm` `Rc` fields.
+- **Source**: 8351a7f3
 
-### D92: Lock-free console reads and BKL-free foreground TTY writes coordinate through `Shared` and `FastPipeGate`
+### D113: `task::run` stamps `arena_activity` lock-free, checks Tier 2 promotion on `Flow::Continue`, and `trim_memory` reclaims sleeping arenas first
 
-- **What**: Store `consoles_out` (`RwLock<BTreeMap<u32, Arc<TtyOutput>>>`), `console_meta_epoch`, and `shutting_down` on `Shared` so `Machine::read_console*` drains via `TtyOutput::read_blocking` (taking the BKL only on epoch mismatch or `guest_waiting`), and extend `Fast` with `ttys` and cached `pgid` under `FastPipeGate` + `FdTable::pipe_epoch` for BKL-free foreground slave `write`/`writev` (staging up to 8 iovecs / 4096 B on stack) while bumping `console_meta_changed()`/`fast_changed()` on lifecycle and termios mutations.
-- **Why**: Host console reads previously acquired the BKL on every drain via `Machine::wait_deadline`, and ordinary foreground guest TTY writes always serialized on the BKL.
-- **Tradeoffs**: `Fast::tty_writev` stages up to 4096 B on stack before entering `FastPipeGate` so user faults never happen inside the gate, and larger or special writes fall back to the BKL.
-- **Watch out**: Missing a `console_meta_changed()` or `fast_changed()` call on a future process-group, session, exec, or comm mutation will serve stale `ConsoleRead` metadata or stale cached `pgid` until the next invalidation.
-- **Source**: 3fb3c170
+- **What**: `task::run` stamps `generations.arena_activity` lock-free on `FastOutcome::LeftGuest` and `FastOutcome::Fallback` (zero work on `FastOutcome::InGuest`), calls `mm.maybe_promote_direct_arena` under BKL on `Flow::Continue` when `tier.uses_direct_arena() && mm.needs_arena_promotion_check()`, and `Machine::trim_memory` reclaims all sleeping Direct Arena owners under BKL before `trim_dbt_pool()` and `trim_idle_superblocks()`.
+- **Why**: Reversible arena scheduling and Tier 1-to-Tier 2 re-promotion need live execution signals without slowing the BKL-free fast path, and `trim_memory` must release sleeping arena leases before trimming DBT pools and secondary superblocks.
+- **Tradeoffs**: Adds one `Option::is_some` check on `LeftGuest`/`Fallback` (with a vDSO monotonic clock read only when `arena_activity` is present) and one inline bool/option check on `Flow::Continue` under `Tier::DirectArena`.
+- **Watch out**: Preserve `Rc` drop ordering before `Bkl::drop` in `Machine::trim_memory`'s Direct Arena reclaim path.
+- **Source**: 69b27513
 
-### D93: Lock-free console reads isolate panics via `Machine::on_console_unlocked` and test hooks wake parked consoles
+### D114: `task::run` gates lazy Tier 2 promotion on `!task.vfork` and passes a lazy `cpu_ns()` closure
 
-- **What**: Wrap `Machine::read_console` and `Machine::read_console_run_state` in `Machine::on_console_unlocked` (catching panics without the BKL and acquiring it only on unwind to close the console, removing the duplicate inner `on_console` from `refresh_console_meta`), and add debug/`test-hooks`-only `Kernel::wake_all_consoles` cloning `consoles_out` values before waking them.
-- **Why**: Moving `Machine::read_console*` off the BKL dropped `bug::host_call` containment and console hangup-on-panic isolation, and `Kernel` had no non-closing way to wake parked console readers for test hooks.
-- **Tradeoffs**: Introduces a second console containment helper (`on_console_unlocked`) alongside the BKL-held `on_console`.
-- **Watch out**: Any future lock-free `Machine` console method must wrap itself in `on_console_unlocked` to preserve console hangup-on-panic isolation.
-- **Source**: 9e8077b7
-
-### D94: `.agents/maps/kernel/process.md` stays unsplit through in-place full refresh
-
-- **What**: Keep `syscall/fast.rs` and `syscall/{sched,misc}.rs` inside `.agents/maps/kernel/process.md` by refreshing and tightening it in place to 22,240 B (48.3% of one read) rather than splitting out scheduling or fast-path child maps (continuing D60).
-- **Why**: Both `syscall/fast.rs` and `syscall/{sched,misc}.rs` co-change heavily with core task and dispatch paths, and full-refreshing under the current source restored over half the single-read budget after earlier in-place condensation edged back past 80%.
-- **Tradeoffs**: Retains fast-path dispatch and scheduling/rlimit documentation in one map, avoiding split-read overhead on coupled edits while leaving two confirmed bugs documented for follow-up.
-- **Watch out**: Re-evaluate splitting only if future growth pushes `.agents/maps/kernel/process.md` back past 75% of one read.
-- **Source**: 5980ca1d, f4140be4
-
-### D95: Fast-path stack layout, inline `Wanted` waits, and batched `Machine::poll` reduce per-call overhead
-
-- **What**: Use `MaybeUninit<u8>` buffers with a 256 B `readlinkat` stack path in `fast.rs`, keep `Fast::dispatch` `#[inline(always)]` and `tty_write`/`tty_writev`/`futex` `#[inline(never)]` reading `cpu.state().x` on demand, replace `Waiter`'s boxed slice with `Wanted::{Any, Inline([Object; 2], u8), Many}`, and batch periodic host polling into `Machine::poll` returning `HostPoll` alongside `Machine::{set_track_changed_dirs, restore_kills}`.
-- **Why**: Fast-path calls previously zeroed 4–8 KiB stack buffers and suffered a 4 KiB stack probe from inlined helpers, `block_for` heap-allocated per wait, and Android's 2 s poll acquired the BKL seven to eight times per tick.
-- **Tradeoffs**: Introduces localized `unsafe` buffer initialization and explicit inline attributes coupled to `Fast::syscall` codegen.
-- **Watch out**: Keep future large stack buffers out of `Fast::dispatch` so `Fast::syscall` does not reintroduce a 4 KiB stack probe.
-- **Source**: 0dbe5b03
-
-### D96: `Kernel::audio` holds optional shared `AudioCard` state and `syscall` exposes `mod audio`
-
-- **What**: Store `pub audio: Option<Arc<AudioCard>>` on `Kernel` alongside `Kernel::gpu` and declare `mod audio;` in `core/kernel/src/syscall/mod.rs`.
-- **Why**: Virtual ALSA file descriptors, procfs, and sysfs need shared card state on `Kernel`, and the syscall dispatcher needs the `audio` submodule wired in.
-- **Tradeoffs**: Adds one optional `Arc` field on `Kernel` mirroring `Kernel::gpu`.
-- **Watch out**: None known.
-- **Source**: becaa503
-
-### D97: BKL-free fast paths serve non-blocking `ppoll`, `recvfrom` (`EAGAIN`), and `getpeername` (`ENOTCONN`)
-
-- **What**: Cache `Fast::inets` and `Fast::nofile_soft` (bumping `fast_epoch` on `prlimit(RLIMIT_NOFILE)`) and add `#[inline(never)]` BKL-free handlers for `ppoll` (up to 64 plain inet or anonymous-pipe fds, checking finite-timeout writability before writing `fds`), `recvfrom` (zero-timeout host `POLLIN` probe returning `EAGAIN`), and `getpeername` (host `sockname` returning `ENOTCONN`).
-- **Why**: High-rate non-blocking socket polling loops such as Firefox's `Socket Thread` (~200k calls/s) previously serialized every guest thread on the global BKL.
-- **Tradeoffs**: Maintains a per-thread `Vec<Option<FastInetFd>>` snapshot on `fd_epoch` changes and falls back to the BKL for blocking waits, signal masks, more than 64 fds, or non-fast descriptors such as `eventfd` and `AF_UNIX`.
-- **Watch out**: Every future mutator of `RLIMIT_NOFILE` must call `Shared::fast_changed()`, and any validation-order change in BKL `ppoll`, `recvfrom`, or `getpeername` must stay aligned with `Fast`.
-- **Source**: a956e6b7
-
-### D98: `tl_sweep::EPHEMERAL_CLOSED` gates deferred ephemeral memfd reclamation in sweeps
-
-- **What**: Set thread-local `tl_sweep::EPHEMERAL_CLOSED = 1 << 3` to trigger `mount::collect_released(cx.k(), &vfs, check_ephemeral)` in `run_post_syscall_sweeps`, and pass `&mut k` from `task::exit` to `collect_unused` and from `exec` to `evict_unlinked_tmpfs`.
-- **Why**: Deferred reclamation of host-backed ephemeral memfds must run when an ephemeral descriptor closes or mapping drops without adding hot-path polling overhead to unrelated syscalls.
-- **Tradeoffs**: `run_post_syscall_sweeps` clones `Rc<Vfs>` only when a VFS or ephemeral sweep actually fires.
-- **Watch out**: Any path dropping an ephemeral fd or VMA outside a normal syscall must call `collect_unused` or note `EPHEMERAL_CLOSED` on a thread that reaches `post_syscall_sweeps`.
-- **Source**: 3a3fe189
-
-### D99: `Machine::trim_memory` persists live DBT spaces off-BKL before trimming and `Kernel` owns `QuiescentTracker`
-
-- **What**: Snapshot live DBT spaces under the BKL in `Machine::trim_memory()`, drop the BKL to run `DbtDiskCache::persist_live_spaces_for_trim` before `trim_dbt_pool()`, store machine-scoped `Kernel::dbt_quiescent` (`QuiescentTracker`) on `Kernel`, and keep BKL-held `oom::reclaim_dbt_memory()` non-blocking.
-- **Why**: Calling `trim_dbt_pool()` directly in `Machine::trim_memory()` discarded `templates.arena` entries that live processes still needed for `.dbt` persistence, and quiescent live export needed machine-scoped state on `Kernel`.
-- **Tradeoffs**: Adds synchronous disk-write latency to `Machine::trim_memory()` when cold translations remain unpersisted on background hide, and does not rescue templates if BKL-held OOM reclaim fires first.
-- **Watch out**: Keep Android's `trimWhenHidden` off the UI thread so pre-trim `.dbt` persistence cannot stall lifecycle callbacks.
-- **Source**: 21881b15
-
-### D100: Thread-local `ReleasedInos` gated on `EVICTABLE_INODES` edge-triggers unlinked tmpfs sweeps
-
-- **What**: Record up to 16 unique dropped inodes inline in thread-local `tl_sweep::ReleasedInos` (overflowing to `ReleasedInos::Any`) only when atomic `EVICTABLE_INODES != 0`, and gate `mount::collect_released` inode eviction in `run_post_syscall_sweeps` on `check_ephemeral || !released_inos.is_empty() || vfs.has_inode_sweep()`.
-- **Why**: Level-triggered `Vfs::has_sweep_work()` forced every BKL syscall into `run_post_syscall_sweeps` while unlinked `/dev/shm` files stayed open, and scanning on every unrelated `close` or `munmap` wasted BKL cycles.
-- **Tradeoffs**: Adds one relaxed atomic load of `EVICTABLE_INODES` on descriptor and VMA drops plus a thread-local check when evictable inodes exist.
-- **Watch out**: Any future path releasing a store inode reference outside `OpenFile::drop`, `Opened::drop`, `Mm::munmap`, `Mm::drop`, or `unsharing.remove` must call `note_inode_released` so unlinked tmpfs eviction is not delayed until another release or `statfs`/remount.
-- **Source**: 363206a6
-
-### D101: `Task::last_ro_regular_fd` stores a per-thread `(fd, ino)` hint for glibc canonical library reservations
-
-- **What**: Add `Task::last_ro_regular_fd: Cell<Option<(i32, u64)>>` directly on `Task` (initialized to `None` in `Task::new`) so `syscall::mem::mmap` can `.take()` the thread's most recent read-only regular open hint without modifying `TaskState` construction sites.
-- **Why**: Matching glibc's anonymous `fd = -1` library reservation to the just-opened shared object requires O(1) per-thread state isolated from concurrent threads' file opens.
-- **Tradeoffs**: Storing a single `(fd, ino)` slot per thread avoids heap allocation and refcount overhead at the cost of not covering hypothetical nested library opens.
-- **Watch out**: Because the hint holds no strong `FileRef`, `syscall/mem.rs` must re-fetch `fd` from `cx.fds()` and re-verify `ino` plus regular, readable, non-tmpfs, and non-noexec invariants before reading ELF metadata.
-- **Source**: 06556564
+- **What**: `task::run`'s `Flow::Continue` promotion check is gated on `!cx.task.vfork.get()` and passes a lazy `|| cx.task.cpu_ns()` closure into `Mm::maybe_promote_direct_arena` so `pthread_getcpuclockid` sampling runs only after `FORK_PROMOTE_CPU_MS` elapses with fewer than `FORK_PROMOTE_EXITS` exits.
+- **Why**: Lazy fork-child promotion must trigger on syscall activity or CPU usage without promoting active `vfork` children or charging `clock_gettime` overhead to short-lived `fork + exec` children.
+- **Tradeoffs**: A pure-CPU forked child issuing no BKL syscalls waits up to `FORK_PROMOTE_TIMER_INTERVAL` (50 ms) for `direct_arena::check_maintenance` on the timer thread to promote it.
+- **Watch out**: Keep `Task::vfork` accurate across `clone(CLONE_VFORK)` and `release_mm` so `vfork` children never trigger premature promotion.
+- **Source**: 8e723fcd
 
 ## Superseded
 

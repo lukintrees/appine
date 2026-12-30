@@ -86,6 +86,7 @@ _Static_assert((VENEER_MAX_WORDS / VENEER_WORDS) * 3 < VENEER_MAP_SIZE * 2,
 #define INSN_MAX_WORDS 64
 #define INSN_MAX_STUBS 2
 #define INSN_MAX_FIXUPS 4
+#define INSN_MAX_FAULTS 4u
 /* The translation table starts at 2^12 entries, doubles when three quarters full, and has at most
  * 2^20 entries (TABLE_LIMIT = 786,432): the table is spread by hash, so if a short-lived process's
  * few hundred blocks were put in the largest table, every block would touch a new page of memory.
@@ -116,8 +117,11 @@ _Static_assert((VENEER_MAX_WORDS / VENEER_WORDS) * 3 < VENEER_MAP_SIZE * 2,
  * (register allocation starts from the low numbers). So Go programs steal X21–X25 instead (the
  * engine map).
  */
+#define ARENA_REG_NONE 0xffu
+
 struct regs {
     unsigned ctx, t0, t1, t2, sp;
+    uint8_t arena_base, arena_mask; /* ARENA_REG_NONE when soft-MMU (Tier 1) */
     uint32_t stolen_mask; /* bit r set iff guest Xr is stolen (never sets bit 31) */
 };
 
@@ -126,7 +130,20 @@ struct regs {
 #define T1 (x->d->r->t1)
 #define T2 (x->d->r->t2)
 #define SP_HOST (x->d->r->sp)
+#define ARENA_BASE (x->d->r->arena_base)
+#define ARENA_MASK (x->d->r->arena_mask)
 #define REG_SP 32 /* pseudo register number: guest SP */
+
+static inline bool regs_uses_arena(const struct regs *r)
+{
+    return r->arena_base != ARENA_REG_NONE;
+}
+
+static inline bool dbt_valid_regs(enum appine_dbt_regs regs)
+{
+    return regs == APPINE_DBT_REGS_DEFAULT || regs == APPINE_DBT_REGS_GO ||
+           regs == APPINE_DBT_REGS_DEFAULT_ARENA || regs == APPINE_DBT_REGS_GO_ARENA;
+}
 
 /* Exit reasons (returning from translated code to the dispatcher). R_CHAIN_FWD is a forward
  * direct branch, which when linked skips the kick check at the target block's entry: block start
@@ -142,7 +159,56 @@ enum { R_CODE, R_CHAIN, R_CHAIN_FWD, R_LOOKUP, R_INTERP, R_SVC, R_KICK, R_UNGROU
 #define STUB_LOAD_FP (STUB_REFILL + 1)
 #define STUB_RET_MISS (STUB_LOAD_FP + 1)
 #define STUB_BR_MISS (STUB_RET_MISS + 1)
+#define STUB_ARENA_TLB (STUB_BR_MISS + 1)
 #define TRACE_MAX_STUB_WORDS 9
+/* Worst-case words emitted by emit_arena_tlb_stub():
+ * - GPR base: 8 inline sparse seg probe + 2 got_addend + 2 adr/b to TO_ARENA_TLB + up to 4
+ *   extended metadata words = 16 words (14 words in compact blocks, or 14-15 words for >4 KiB
+ *   wide Direct Arena groups that exit R_UNGROUP on Layer 2 miss).
+ * - SP_HOST / FP (x29) base: skips inline sparse seg probe (stack frames are < 4 GiB in compact
+ *   layout; rare high-VA stacks go straight to center-island Layer 1): 4-6 words (T2) or 8-10
+ *   words (dst_t1). */
+#define ARENA_TLB_STUB_MAX_WORDS 16
+#define ARENA_TLB_SP_STUB_MAX_WORDS 10
+
+/* Compact / extended metadata layout for STUB_ARENA_TLB (read by emit_arena_tlb_slow):
+ * - meta0 (both compact TO_REFILL_READ/WRITE and extended TO_ARENA_TLB):
+ *     [11:0]  bytes - 1 (1..4096)
+ *     [12]    fail_is_ungroup (0 = R_INTERP, 1 = R_UNGROUP)
+ *     [17:13] base_reg (host GPR 0..30)
+ *     [29:18] resume_back (1..4095 words back from &meta0 to s->resume; 0 = right after meta)
+ * - Compact (TO_REFILL_READ / TO_REFILL_WRITE on Direct Arena, 2 metadata words):
+ *     meta0[31:30] = signed 12-bit offset[11:10]
+ *     meta1[9:0]   = signed 12-bit offset[9:0] (range [-2048, +2047])
+ *     meta1[19:10] = rel_pc_words = (s->pc - block_pc) / 4 (0..1023)
+ *     meta1[31:20] = pc_pool_back = (&meta0 - pc_pool) / 4 (1..4095)
+ * - Extended (TO_ARENA_TLB, 3 words when offset == 0 or 4 words when offset != 0):
+ *     meta0[30]    = write (0 = read, 1 = write)
+ *     meta0[31]    = has_offset (1 => 4th word holds signed 32-bit offset)
+ *     [+4..+11]    = 64-bit guest pc
+ *     [+12..+15]   = int32_t offset (only when has_offset == 1) */
+#define ARENA_TLB_BYTES_BITS 12
+#define ARENA_TLB_FAIL_BIT 12
+#define ARENA_TLB_BASE_SHIFT 13
+#define ARENA_TLB_BASE_BITS 5
+#define ARENA_TLB_RESUME_SHIFT 18
+#define ARENA_TLB_RESUME_BITS 12
+#define ARENA_TLB_OFF_HI_SHIFT 30
+#define ARENA_TLB_OFF_LO_BITS 10
+#define ARENA_TLB_COMPACT_OFF_BITS 12
+#define ARENA_TLB_RELPC_SHIFT 10
+#define ARENA_TLB_RELPC_BITS 10
+#define ARENA_TLB_PCPOOL_SHIFT 20
+#define ARENA_TLB_PCPOOL_BITS 12
+#define ARENA_TLB_EXT_WRITE_BIT 30
+#define ARENA_TLB_EXT_HAS_OFF_BIT 31
+#define ARENA_TLB_COMPACT_OFF_MIN (-(1 << (ARENA_TLB_COMPACT_OFF_BITS - 1)))
+#define ARENA_TLB_COMPACT_OFF_MAX ((1 << (ARENA_TLB_COMPACT_OFF_BITS - 1)) - 1)
+_Static_assert(MAX_BLOCK_WORDS <= (1u << ARENA_TLB_RESUME_BITS) &&
+                   MAX_BLOCK_WORDS <= (1u << ARENA_TLB_PCPOOL_BITS),
+               "STUB_ARENA_TLB backward deltas must cover MAX_BLOCK_WORDS");
+_Static_assert(MAX_BLOCK_INSNS <= (1u << ARENA_TLB_RELPC_BITS),
+               "STUB_ARENA_TLB compact rel_pc_words must cover MAX_BLOCK_INSNS");
 
 /* The most words one stub takes: a link stub takes 5 words (6 when the pc does not fit in 48
  * bits), an exit stub 4 (5), a refill stub 5 */
@@ -215,12 +281,15 @@ static inline uint32_t enc_stlxp_x(unsigned rs, unsigned rt, unsigned rt2, unsig
 #define TLB_OFF offsetof(struct appine_cpu, tlb)
 #define STLB_BITS 10
 #define STLB_OFF offsetof(struct appine_cpu, stlb)
+#define ARENA_SEGS_OFF offsetof(struct appine_cpu, dbt_arena_segs)
 _Static_assert(APPINE_TLB_ENTRIES == 1u << TLB_BITS, "the TLB index is fixed at 12 bits in generated code");
 _Static_assert(APPINE_STLB_ENTRIES == 1u << STLB_BITS, "the STLB index is fixed at 10 bits in generated code");
 _Static_assert(sizeof(struct appine_tlb_entry) == 32, "generated code addresses TLB entries as 32 bytes each");
 _Static_assert(TLB_OFF % 16 == 0 && TLB_OFF + 16 <= 504, "the TLB must be addressable by ldp's 7-bit scaled immediate");
 _Static_assert((STLB_OFF & 0xfff) == 0 && (STLB_OFF >> 12) <= 0xfff,
                "STLB must be 4 KB-aligned within one shifted add immediate");
+_Static_assert(ARENA_SEGS_OFF < TLB_OFF && (ARENA_SEGS_OFF & 7) == 0,
+               "dbt_arena_segs must be readable directly with one ldr off CTX");
 _Static_assert(offsetof(struct appine_cpu, dbt_rs) < TLB_OFF, "dbt_rs is also read and written directly with ldr/str");
 _Static_assert(offsetof(struct appine_cpu, dbt_fp_loaded) < TLB_OFF,
                "dbt_fp_loaded is read and written directly with ldr/str");
@@ -435,6 +504,8 @@ struct trace_buf {
     unsigned npages;
     unsigned total_words;
     uint64_t tail_pc;
+    /* Direct Arena: bit r (0..30 = GPR, 31 = SP) set iff reg < arena_size at trace_record entry. */
+    uint32_t da_entry_win0_mask;
     struct trace_step steps[TRACE_MAX_INSNS];
     struct trace_seg segs[TRACE_MAX_SEGS];
     uint64_t pages[TRACE_MAX_PAGES];
@@ -485,6 +556,7 @@ static inline uint64_t block_key(const struct block *b)
  * before overwriting FIFO so alternating leaders never collide). */
 #define NOGROUP_MAX 64
 #define NOGROUP_SPAN 256 /* bytes after a failed leader where grouping stays disabled */
+#define STRIKE_CASCADE_LIMIT 8 /* cascading hits in NOGROUP_SPAN before ungrouping earliest leader */
 #define STRIKES 64
 
 /* Capacity of d->words (guest words kept for recheck/invalidation); kept fixed at 96 MiB so
@@ -541,6 +613,29 @@ _Static_assert(2 * FLUSHED_BLOOM_SHIFT <= 64, "two disjoint bloom hashes fit in 
  * Fields are grouped by access pattern on 64-byte cache-line boundaries so hot lock-free dispatcher
  * and lookup reads never false-share with lock acquisitions, bump allocations, or table counters.
  */
+/* Direct Arena fault-table capacities: 2M entries = 32 MiB virtual (0 B until touched, only
+ * allocated for Direct Arena register profiles); at most 1024 faulting insns per block. */
+#define ARENA_FAULT_MAX (UINT32_C(1) << 22)
+#define ARENA_FAULT_BYTES ((size_t)ARENA_FAULT_MAX * sizeof(struct appine_arena_fault_entry))
+#define MAX_BLOCK_FAULTS 1024u
+/* Direct Arena fast-loop fixup table: 64K entries = 1.5 MiB virtual (0 B until touched). */
+#define ARENA_FAST_FIXUP_MAX (UINT32_C(1) << 16)
+_Static_assert(ARENA_FAST_FIXUP_MAX <= (UINT32_C(1) << 16),
+               "ARENA_FAST_FIXUP_MAX must fit in appine_arena_fault_entry::borrow_mask (uint16_t)");
+#define ARENA_FAST_FIXUP_BYTES                                                                     \
+    ((size_t)ARENA_FAST_FIXUP_MAX * sizeof(struct appine_arena_fast_fixup))
+#define MAX_BLOCK_FAST_FIXUPS 64u
+_Static_assert(MAX_BLOCK_FAST_FIXUPS <= 255u,
+               "MAX_BLOCK_FAST_FIXUPS must fit in uint8_t da_fixup_idx");
+
+struct xlate_fault {
+    uint16_t word_off;
+    uint16_t borrow_mask;
+    uint8_t flags;
+    uint8_t pad[3];
+    uint64_t guest_pc;
+};
+
 struct veneer_slot {
     const uint32_t *target;
     uint32_t *veneer;
@@ -580,6 +675,15 @@ struct appine_dbt {
     /* Verified immutable read-only (non-writable, never-written private file) mappings eligible
      * for compile-time .rodata constant folding (appine_dbt_set_ro_sources). */
     struct immutable_sources *ro_immutable;
+    /* Lazily mapped sorted fault-recovery table (ARENA_FAULT_MAX entries) for Direct Arena mode. */
+    struct appine_arena_fault_entry *arena_faults;
+    _Atomic size_t arena_fault_count;
+    size_t arena_fault_high; /* high-water mark for page reclaim on !keep */
+    struct appine_arena_fast_fixup *arena_fast_fixups;
+    _Atomic size_t arena_fast_fixup_count;
+    size_t arena_fast_fixup_high;
+    /* Prebuilt space-shared guard.c Direct Arena context (window base/size live per-thread). */
+    struct appine_arena_guard_ctx arena_ctx;
     uint32_t *cache;    /* address for execution; every code pointer points here */
     intptr_t rw_delta;  /* writable alias minus execution address; 0 when mapped directly as RWX */
     struct written *written; /* pages written in the writable alias (note_written); NULL for RWX */
@@ -591,6 +695,7 @@ struct appine_dbt {
     uint32_t *exit_full; /* same, for pcs that do not fit in 48 bits */
     uint32_t *exit_cold; /* entry for separated cold R_CHAIN stubs (TO_EXIT_COLD) */
     uint32_t *refill[2]; /* TLB refill routines: read, write */
+    uint32_t *arena_tlb; /* shared Layer 1 Soft-TLB + refill slow path for STUB_ARENA_TLB */
     uint32_t *lookup;    /* routine that looks up the table on a jump-cache miss (emit_lookup) */
     uint32_t *rs_miss;   /* landing pad of empty shadow return stack entries: looks up guest x30 */
     uint32_t *ret_miss;  /* shared RET X30 jump-cache probe on shadow-stack miss */
@@ -657,6 +762,7 @@ struct appine_dbt {
     _Atomic unsigned nogroup_count; /* bounded so lock-free scans never run past the FIFO */
     unsigned nogroup_next;
     uint64_t strikes[STRIKES];
+    uint8_t strike_hits[STRIKES];
     unsigned strikes_next;
     /* The mappings the translations are in, recorded before returning to the pool
      * (appine_dbt_set_sources) */
@@ -680,6 +786,7 @@ struct appine_dbt {
     bool has_ro_folded;                         /* at least one live/parked block folded .rodata */
     bool has_ro_cross_file;                     /* a folded block read outside same-file .rodata */
     bool ro_pool_stale;                         /* pooled with ro_folded; must verify ro_sources */
+    bool memop_pool_stale;                      /* pooled with d->memops; must verify set_memops */
     uint16_t prewarm_next_slot; /* unhinted prewarm slot allocator (0..TRACE_PREWARM_UNHINTED_SLOTS) */
     uint16_t prewarm_hint_slot; /* hinted prewarm slot allocator (0..TRACE_PREWARM_HINT_SLOTS) */
     uint64_t trace_reject[TRACE_REJECT_CAP];
@@ -726,6 +833,11 @@ _Static_assert(offsetof(struct appine_dbt, flush_flags) / 64 !=
                    offsetof(struct appine_dbt, flush_flags) / 64 !=
                        offsetof(struct appine_dbt, table_count) / 64,
                "d->flush_flags must not share a 64-byte cache line with write-heavy fields");
+
+static inline bool dbt_uses_arena(const struct appine_dbt *d)
+{
+    return regs_uses_arena(d->r);
+}
 
 /* Flush coordination helpers over d->flush_flags (preserving Dekker SEQ_CST with t->cpu). */
 static inline bool dbt_flush_pending(const struct appine_dbt *d)
@@ -1267,6 +1379,10 @@ struct appine_dbt_thread {
     struct appine_dbt *d;
     unsigned tag; /* the group tag of the thread's address space, 0 if not in a group (TAG_SHIFT) */
     bool private_only; /* skip shared tag-0 blocks and ro_immutable (e.g. pending GNU_RELRO) */
+    uint64_t arena_base; /* per-thread Direct Arena host VA base (0 = unbound) */
+    uint64_t arena_size; /* per-thread Direct Arena power-of-two size >= 4 GiB (0 = unbound) */
+    /* Optional Layer 2 sparse high-VA segment table (NULL when unused; never dereferenced null) */
+    const struct appine_arena_seg_table *arena_segs;
     struct appine_dbt_thread *next; /* d->threads list, read and written holding d->lock */
     struct appine_cpu *cpu; /* cpu running in dbt_run or NULL (atomic): a full flush kicks it */
     bool sole_tag;          /* sole attachment for this nonzero tag (atomic, written under d->lock) */
@@ -1304,12 +1420,16 @@ struct stub {
     unsigned reason; /* R_* or STUB_REFILL; for R_LOOKUP, pc names the raw target register */
     uint64_t pc;
     uint32_t *addr;
-    /* Refill stubs: where execution continues after a successful refill (the access after the TLB
-     * check), the byte count and direction of the access, the exit reason on failure, and the host
-     * register holding the guest address (T0 unless elided to a non-stolen base register) */
+    /* Refill / Hybrid Direct Arena TLB stubs: where execution continues after a successful
+     * refill/lookup, the signed byte offset from base_reg (STUB_ARENA_TLB), the byte count and
+     * direction of the access, the exit reason on failure, and the host register holding the guest
+     * base address (T0 unless elided to a non-stolen base register) */
     uint32_t *resume;
+    int32_t offset;
     unsigned bytes;
     bool write;
+    bool is_sp;  /* STUB_ARENA_TLB on SP/FP (x29): skip Layer 2 sparse-segment probe */
+    bool dst_t1; /* STUB_ARENA_TLB on SP_HOST: deliver host(SP) in T1 and preserve live T2 */
     unsigned fail;
     uint8_t base_reg;
     /* The number of branches jumping to this stub and the position of one of them (filled in when
@@ -1362,6 +1482,7 @@ enum {
     TO_MEMOP_STRCMP,
     TO_MEMOP_STRNCMP,
     TO_EXIT_COLD,
+    TO_ARENA_TLB,
     TO_COUNT,
 };
 _Static_assert(TO_COUNT <= 16, "TO_* routine relocation tags must fit in 4 bits");
@@ -1412,6 +1533,32 @@ _Static_assert(LEAF_INLINE_MAX_CALLER + LEAF_INLINE_MAX_CALLEE <= MAX_BLOCK_INSN
 #define LEAF_REJECT_BITS 10u
 #define LEAF_REJECT_SLOTS (1u << LEAF_REJECT_BITS)
 
+/* Direct Arena intra-block base-register caching:
+ * - arena_ok_mask: bit r (0..30 = X0..X30, 31 = SP) set iff guest reg r is proven in
+ *   [0, arena_size) at this point in the block.
+ * - t2_base_reg:
+ *     ARENA_T2_NONE  (-1): T2 does not hold a cached Direct Arena host base
+ *     0..30              : T2 == ARENA_BASE + V_orig for Xr (0 <= V_orig < arena_size), and
+ *                          current Xr == (V_orig + t2_base_off) mod 2^64, |t2_base_off| <= 16 KiB
+ *     ARENA_T2_SP    (31): same for guest SP
+ *     ARENA_T2_CONST (32): T2 == ARENA_BASE + t2_const_gva (compile-time M_LITERAL < 4 GiB)
+ */
+#define ARENA_T2_NONE (-1)
+#define ARENA_T2_SP 31
+#define ARENA_T2_CONST 32
+#define ARENA_T2_DRIFT_MAX 16384
+#define ARENA_INLINE_IMM_MAX 32768
+/* Direct Arena hardware MMU is contiguous across Window 0 and 128 MiB sparse segments with
+ * ±64 KiB guard bands: groups may span up to ARENA_INLINE_IMM_MAX - 16 so 16-byte-aligned
+ * anchoring at g->lo & ~15 keeps every member strictly within [0, 32 KiB). */
+#define ARENA_GROUP_SPAN (ARENA_INLINE_IMM_MAX - 16)
+_Static_assert(ARENA_INLINE_IMM_MAX + 64 < APPINE_DIRECT_ARENA_GUARD,
+               "Direct Arena inline offset + max access size must stay inside guard bands");
+_Static_assert(ARENA_GROUP_SPAN + 16 <= ARENA_INLINE_IMM_MAX,
+               "Direct Arena anchored group span must stay within ARENA_INLINE_IMM_MAX");
+_Static_assert(ARENA_T2_DRIFT_MAX < ARENA_INLINE_IMM_MAX,
+               "Direct Arena T2 drift cap must stay inside inline offset limit");
+
 struct xlate {
     struct appine_dbt *d;
     uint32_t *buf;
@@ -1424,6 +1571,7 @@ struct xlate {
     size_t n;
     struct stub stubs[MAX_STUBS];
     unsigned nstubs;
+    size_t stub_words; /* worst-case words reserved by stubs[0..nstubs) */
     struct fixup fixups[MAX_FIXUPS];
     unsigned nfixups;
     uint32_t relocs[MAX_RELOCS]; /* index << 4 | TO_* */
@@ -1454,6 +1602,22 @@ struct xlate {
     /* SP's alignment was already checked in this block, and SP has since changed only by
      * multiples of 16 */
     bool sp_aligned;
+    /* Direct Arena intra-block base-register cache (see ARENA_T2_* above). When T2 was populated
+     * through a runtime Hybrid Soft-TLB check (STUB_ARENA_TLB), t2_tlb_[lo, hi) and t2_tlb_write
+     * bound which offsets off V_orig are covered by that Soft-TLB range check; compile-time
+     * proven in-arena bases set [INT32_MIN, INT32_MAX) and t2_tlb_write = true. */
+    uint32_t arena_ok_mask;
+    int8_t t2_base_reg;
+    int32_t t2_base_off;
+    uint64_t t2_const_gva;
+    int32_t t2_tlb_lo;
+    int32_t t2_tlb_hi;
+    bool t2_tlb_write;
+    /* Direct Arena faulting-instruction records for this block (copied to prep -> d->arena_faults). */
+    struct xlate_fault faults[MAX_BLOCK_FAULTS];
+    unsigned nfaults;
+    struct appine_arena_fast_fixup fast_fixups[MAX_BLOCK_FAST_FIXUPS];
+    unsigned nfast_fixups;
     /* General registers in this block whose values are known at translation time (set by
      * ADR/ADRP, plus immediates added to them); bit r stands for Xr, and the values are in kval
      * (konst_update) */
@@ -1491,6 +1655,13 @@ struct xlate {
     uint16_t fwd_pending;
     uint64_t join_seen[FWD_JOIN_WORDS];
     uint64_t join_sp_aligned[FWD_JOIN_WORDS];
+    uint32_t join_arena_ok[MAX_FWD_JOINS];
+    int8_t join_t2_reg[MAX_FWD_JOINS];
+    int32_t join_t2_off[MAX_FWD_JOINS];
+    uint64_t join_t2_const[MAX_FWD_JOINS];
+    int32_t join_t2_tlb_lo[MAX_FWD_JOINS];
+    int32_t join_t2_tlb_hi[MAX_FWD_JOINS];
+    bool join_t2_tlb_write[MAX_FWD_JOINS];
     int8_t join_grp_reg[MAX_FWD_JOINS][3];
     uint32_t join_konst[MAX_FWD_JOINS];
     uint64_t join_kval[MAX_FWD_JOINS][31];
@@ -1579,6 +1750,53 @@ static inline void dbt_fwd_reset(struct xlate *x)
     x->fwd_pending = 0;
     memset(x->join_seen, 0, sizeof(x->join_seen));
     memset(x->join_sp_aligned, 0, sizeof(x->join_sp_aligned));
+}
+
+/* Record a faulting native memory instruction at `x->n` for Direct Arena SIGSEGV recovery. */
+static inline void dbt_record_arena_fault(struct xlate *x, uint64_t guest_pc, bool is_write,
+                                          uint16_t borrow_mask)
+{
+    if (!dbt_uses_arena(x->d))
+        return;
+    if (x->nfaults >= MAX_BLOCK_FAULTS)
+        appine_guard_fail();
+    x->faults[x->nfaults++] = (struct xlate_fault){
+        .word_off = (uint16_t)x->n,
+        .borrow_mask = borrow_mask,
+        .flags = (uint8_t)(is_write ? ARENA_FAULT_WRITE : 0u),
+        .guest_pc = guest_pc,
+    };
+}
+
+/* Deduplicate and append a fast-loop register-unshifting fixup descriptor for this block. */
+static inline int dbt_add_arena_fast_fixup(struct xlate *x,
+                                           const struct appine_arena_fast_fixup *fx)
+{
+    for (unsigned i = 0; i < x->nfast_fixups; i++) {
+        if (memcmp(&x->fast_fixups[i], fx, sizeof(*fx)) == 0)
+            return (int)i;
+    }
+    if (x->nfast_fixups >= MAX_BLOCK_FAST_FIXUPS)
+        return -1;
+    unsigned idx = x->nfast_fixups++;
+    x->fast_fixups[idx] = *fx;
+    return (int)idx;
+}
+
+/* Record a faulting native memory instruction inside a Direct Arena fast_loop body. */
+static inline void dbt_record_arena_fault_fast(struct xlate *x, uint64_t guest_pc, bool is_write,
+                                               uint16_t local_fixup_idx)
+{
+    if (!dbt_uses_arena(x->d))
+        return;
+    if (x->nfaults >= MAX_BLOCK_FAULTS)
+        appine_guard_fail();
+    x->faults[x->nfaults++] = (struct xlate_fault){
+        .word_off = (uint16_t)x->n,
+        .borrow_mask = local_fixup_idx,
+        .flags = (uint8_t)((is_write ? ARENA_FAULT_WRITE : 0u) | ARENA_FAULT_FAST_LOOP),
+        .guest_pc = guest_pc,
+    };
 }
 
 /* Copy sparse block-local konst and affine state between translator state and a forward-join slot. */
@@ -2098,6 +2316,122 @@ static inline void emit_to_routine(struct xlate *x, unsigned to)
     emit(x, enc_b((intptr_t)routine(x->d, to) - (intptr_t)here(x)));
 }
 
+/* Direct Arena intra-block base-register cache helpers. Every T2 clobber routes through
+ * dbt_grp_reset / dbt_grp_kill_reg / dbt_tmp_kill, which all call dbt_arena_t2_kill. */
+static inline void dbt_arena_t2_kill(struct xlate *x)
+{
+    x->t2_base_reg = ARENA_T2_NONE;
+    x->t2_base_off = 0;
+    x->t2_const_gva = 0;
+    x->t2_tlb_lo = 0;
+    x->t2_tlb_hi = 0;
+    x->t2_tlb_write = false;
+}
+
+static inline void dbt_arena_t2_set_reg(struct xlate *x, unsigned r)
+{
+    x->t2_base_reg = (int8_t)r;
+    x->t2_base_off = 0;
+    x->t2_const_gva = 0;
+    x->t2_tlb_lo = INT32_MIN;
+    x->t2_tlb_hi = INT32_MAX;
+    x->t2_tlb_write = true;
+}
+
+static inline void dbt_arena_t2_set_reg_tlb(struct xlate *x, unsigned r, int32_t lo, int32_t hi,
+                                            bool write)
+{
+    x->t2_base_reg = (int8_t)r;
+    x->t2_base_off = 0;
+    x->t2_const_gva = 0;
+    x->t2_tlb_lo = lo;
+    x->t2_tlb_hi = hi;
+    x->t2_tlb_write = write;
+}
+
+static inline void dbt_arena_t2_set_const(struct xlate *x, uint64_t gva)
+{
+    x->t2_base_reg = ARENA_T2_CONST;
+    x->t2_base_off = 0;
+    x->t2_const_gva = gva;
+    x->t2_tlb_lo = INT32_MIN;
+    x->t2_tlb_hi = INT32_MAX;
+    x->t2_tlb_write = true;
+}
+
+static inline bool dbt_arena_t2_equal(int8_t reg_a, int32_t off_a, uint64_t const_a, int8_t reg_b,
+                                      int32_t off_b, uint64_t const_b)
+{
+    if (reg_a != reg_b)
+        return false;
+    if (reg_a == ARENA_T2_NONE)
+        return true;
+    return reg_a == ARENA_T2_CONST ? const_a == const_b : off_a == off_b;
+}
+
+/* Intersect two T2 base/TLB envelopes across a forward-branch join edge. Returns false if the
+ * base differs or the validated TLB offset intersection is empty (caller should kill T2). */
+static inline bool dbt_arena_t2_meet(int8_t reg_a, int32_t off_a, uint64_t const_a, int32_t lo_a,
+                                     int32_t hi_a, bool write_a, int8_t reg_b, int32_t off_b,
+                                     uint64_t const_b, int32_t lo_b, int32_t hi_b, bool write_b,
+                                     int32_t *out_lo, int32_t *out_hi, bool *out_write)
+{
+    if (!dbt_arena_t2_equal(reg_a, off_a, const_a, reg_b, off_b, const_b))
+        return false;
+    int32_t lo = lo_a > lo_b ? lo_a : lo_b;
+    int32_t hi = hi_a < hi_b ? hi_a : hi_b;
+    if (lo >= hi)
+        return false;
+    *out_lo = lo;
+    *out_hi = hi;
+    *out_write = write_a && write_b;
+    return true;
+}
+
+static inline void dbt_arena_reset(struct xlate *x)
+{
+    x->arena_ok_mask = 0;
+    dbt_arena_t2_kill(x);
+}
+
+static inline void dbt_arena_kill_reg(struct xlate *x, unsigned r)
+{
+    if (r < 32) {
+        x->arena_ok_mask &= ~(UINT32_C(1) << r);
+        if (x->t2_base_reg == (int8_t)r)
+            dbt_arena_t2_kill(x);
+    }
+}
+
+/* Update cache after `reg = reg + delta` (64-bit add/sub imm or pre/post writeback). Clears
+ * arena_ok_mask[r] (since reg could wrap below 0 or cross arena_size), while preserving T2 via
+ * t2_base_off as long as cumulative drift stays inside ±ARENA_T2_DRIFT_MAX. */
+static inline void dbt_arena_add_inplace(struct xlate *x, unsigned r, int64_t delta)
+{
+    if (r >= 32 || delta == 0)
+        return;
+    x->arena_ok_mask &= ~(UINT32_C(1) << r);
+    if (x->t2_base_reg == (int8_t)r) {
+        int64_t next_off = (int64_t)x->t2_base_off + delta;
+        if (next_off >= -ARENA_T2_DRIFT_MAX && next_off <= ARENA_T2_DRIFT_MAX)
+            x->t2_base_off = (int32_t)next_off;
+        else
+            dbt_arena_t2_kill(x);
+    }
+}
+
+static inline void dbt_arena_copy_reg(struct xlate *x, unsigned rd, unsigned rn)
+{
+    if (rd >= 32 || rd == rn)
+        return;
+    if (x->t2_base_reg == (int8_t)rd)
+        dbt_arena_t2_kill(x);
+    if (rn < 32 && ((x->arena_ok_mask >> rn) & 1u))
+        x->arena_ok_mask |= UINT32_C(1) << rd;
+    else
+        x->arena_ok_mask &= ~(UINT32_C(1) << rd);
+}
+
 /* Multi-register group-base cache across {T2, T1, T0} (indices 0, 1, 2). Entries for T0 and T1
  * are mutually exclusive with tmp_guest[0..1]. */
 static inline unsigned dbt_grp_host_reg(const struct xlate *x, unsigned idx)
@@ -2114,16 +2448,19 @@ static inline void dbt_grp_reset(struct xlate *x)
     x->grp_used[1] = 0;
     x->grp_used[2] = 0;
     x->grp_tick = 0;
+    dbt_arena_t2_kill(x);
 }
 
 static inline void dbt_grp_kill_reg(struct xlate *x, unsigned host_reg)
 {
-    if (host_reg == T2)
+    if (host_reg == T2) {
         x->grp_reg[0] = -1;
-    else if (host_reg == T1)
+        dbt_arena_t2_kill(x);
+    } else if (host_reg == T1) {
         x->grp_reg[1] = -1;
-    else if (host_reg == T0)
+    } else if (host_reg == T0) {
         x->grp_reg[2] = -1;
+    }
 }
 
 static inline void dbt_grp_kill_slot(struct xlate *x, int slot)
@@ -2148,7 +2485,9 @@ static inline void dbt_grp_set(struct xlate *x, unsigned idx, int slot)
     dbt_grp_kill_slot(x, slot);
     x->grp_reg[idx] = (int8_t)slot;
     x->grp_used[idx] = ++x->grp_tick;
-    if (idx == 1)
+    if (idx == 0)
+        dbt_arena_t2_kill(x);
+    else if (idx == 1)
         x->tmp_guest[1] = -1;
     else if (idx == 2)
         x->tmp_guest[0] = -1;
@@ -2174,6 +2513,7 @@ static inline void dbt_tmp_kill(struct xlate *x, unsigned host_reg)
         x->grp_reg[1] = -1;
     } else if (host_reg == T2) {
         x->grp_reg[0] = -1;
+        dbt_arena_t2_kill(x);
     }
 }
 
@@ -2511,6 +2851,15 @@ static inline void emit_exit_stub_call_pad(struct xlate *x, uint64_t pc)
     emit_link_stub_flags(x, R_CHAIN_FWD, pc, NULL, false, false);
 }
 
+static inline size_t dbt_stub_max_words(unsigned reason)
+{
+    if (reason == STUB_ARENA_TLB)
+        return ARENA_TLB_STUB_MAX_WORDS;
+    if (reason == STUB_BR_MISS)
+        return TRACE_MAX_STUB_WORDS;
+    return MAX_STUB_WORDS;
+}
+
 /* Attach an already-emitted branch site to an exit stub (deduplicated by reason and pc) */
 static inline void dbt_add_stub_fixup(struct xlate *x, uint32_t *site, enum fixup_kind kind,
                                       unsigned reason, uint64_t pc)
@@ -2524,6 +2873,7 @@ static inline void dbt_add_stub_fixup(struct xlate *x, uint32_t *site, enum fixu
         if (x->nstubs < MAX_STUBS)
             x->stubs[i] = (struct stub){.reason = reason, .pc = pc};
         x->nstubs++; /* overflow is checked by prepare() */
+        x->stub_words += dbt_stub_max_words(reason);
     }
     if (x->nfixups < MAX_FIXUPS)
         x->fixups[x->nfixups++] = (struct fixup){site, kind, i};
@@ -2540,6 +2890,25 @@ static inline void emit_to_stub(struct xlate *x, uint32_t insn, enum fixup_kind 
     }
     dbt_add_stub_fixup(x, here(x), kind, reason, pc);
     emit(x, insn);
+}
+
+/* Probe cpu->dbt_arena_segs (256 x 128 MiB XOR-hashed direct-mapped table) for `addr_reg` (must
+ * not alias `tmp1` or `tmp2`). On hit, falls through with `tmp2 = seg.delta` (host_base -
+ * guest_base); on miss (empty slot tag == 0, mismatch, TBI0-tagged, or >= 2^48 VA), branches via
+ * the returned unpatched `CBNZ X(tmp1)` site. Preserves `addr_reg` and NZCV; emits 8 words. */
+static inline uint32_t *dbt_emit_arena_seg_probe(struct xlate *x, unsigned addr_reg,
+                                                 unsigned tmp1, unsigned tmp2)
+{
+    emit(x, enc_ubfx(tmp2, addr_reg, APPINE_ARENA_SEG_SHIFT, 64 - APPINE_ARENA_SEG_SHIFT));
+    emit(x, enc_eor_lsr(tmp2, tmp2, tmp2, APPINE_ARENA_SEG_HASH_SHIFT));
+    emit(x, enc_and_low(tmp2, tmp2, APPINE_ARENA_SEG_BITS));
+    emit(x, enc_ldr_x(tmp1, CTX, ARENA_SEGS_OFF));
+    emit(x, enc_add_lsl(tmp1, tmp1, tmp2, 4));
+    emit(x, enc_ldp_x(tmp1, tmp2, tmp1, 0));
+    emit(x, enc_eor_lsr(tmp1, tmp1, addr_reg, APPINE_ARENA_SEG_SHIFT));
+    uint32_t *miss = here(x);
+    emit(x, enc_cbnz_x(tmp1));
+    return miss;
 }
 
 /* Patch the offset of a b/cbz/cbnz/tbz/tbnz */
@@ -2634,6 +3003,13 @@ _Static_assert(sizeof(struct memop) <= 32, "compact struct memop");
 static inline unsigned memop_bytes(const struct memop *m)
 {
     return m->structure ? m->bytes : (m->pair ? 2u : 1u) << m->size;
+}
+
+/* Stack/frame-pointer bases (SP / x29, non-M_REG) live < 4 GiB in compact layout and skip the
+ * 10-word inline Layer 2 sparse-segment probe in STUB_ARENA_TLB. */
+static inline bool dbt_arena_base_is_slim(const struct memop *m)
+{
+    return m->mode != M_REG && (m->rn == 31 || m->rn == 29);
 }
 
 /* Whether instruction j is already claimed by an active or hoisted group */
@@ -2889,6 +3265,10 @@ struct prep {
     bool ro_folded;
     bool ro_cross_file;
     uint64_t ro_used_mask[IMMUTABLE_VALID_WORDS];
+    struct xlate_fault faults[MAX_BLOCK_FAULTS];
+    unsigned nfaults;
+    struct appine_arena_fast_fixup fast_fixups[MAX_BLOCK_FAST_FIXUPS];
+    unsigned nfast_fixups;
 };
 
 static inline void dbt_prep_ro_reset(struct prep *p)
@@ -2896,6 +3276,54 @@ static inline void dbt_prep_ro_reset(struct prep *p)
     p->ro_folded = false;
     p->ro_cross_file = false;
     memset(p->ro_used_mask, 0, sizeof(p->ro_used_mask));
+}
+
+static inline void dbt_prep_copy_faults(struct prep *p, const struct xlate *x)
+{
+    if (x->nfaults)
+        memcpy(p->faults, x->faults, x->nfaults * sizeof(x->faults[0]));
+    p->nfaults = x->nfaults;
+    if (x->nfast_fixups)
+        memcpy(p->fast_fixups, x->fast_fixups, x->nfast_fixups * sizeof(x->fast_fixups[0]));
+    p->nfast_fixups = x->nfast_fixups;
+}
+
+/* Append Direct Arena fault-recovery entries for `p` placed at `code` under `d->lock`.
+ * Monotonic cache allocation guarantees strict ascending order of `host_word_off`. */
+static inline void dbt_append_arena_faults_locked(struct appine_dbt *d, const uint32_t *code,
+                                                  const struct prep *p)
+{
+    if (!dbt_uses_arena(d) || !p->nfaults)
+        return;
+    size_t fx_base = 0;
+    if (p->nfast_fixups) {
+        fx_base = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+        if (fx_base + p->nfast_fixups > ARENA_FAST_FIXUP_MAX)
+            appine_guard_fail();
+        memcpy(&d->arena_fast_fixups[fx_base], p->fast_fixups,
+               p->nfast_fixups * sizeof(p->fast_fixups[0]));
+        atomic_store_explicit(&d->arena_fast_fixup_count, fx_base + p->nfast_fixups,
+                              memory_order_release);
+    }
+    size_t out = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+    if (out + p->nfaults > ARENA_FAULT_MAX)
+        appine_guard_fail();
+    uint32_t base_off = (uint32_t)(code - d->cache);
+    if (out > 0 && base_off + p->faults[0].word_off <= d->arena_faults[out - 1].host_word_off)
+        appine_guard_fail();
+    for (unsigned j = 0; j < p->nfaults; j++) {
+        uint16_t bm = p->faults[j].borrow_mask;
+        if (p->faults[j].flags & ARENA_FAULT_FAST_LOOP)
+            bm = (uint16_t)(fx_base + bm);
+        d->arena_faults[out++] = (struct appine_arena_fault_entry){
+            .host_word_off = base_off + p->faults[j].word_off,
+            .borrow_mask = bm,
+            .flags = p->faults[j].flags,
+            .pad = 0,
+            .guest_pc = p->faults[j].guest_pc,
+        };
+    }
+    atomic_store_explicit(&d->arena_fault_count, out, memory_order_release);
 }
 
 struct fresh {
@@ -3399,6 +3827,9 @@ void dbt_emit_tlb_check_known(struct xlate *x, uint64_t pc, uint64_t addr, unsig
                               unsigned fail);
 void dbt_emit_tlb_check_known_reg(struct xlate *x, uint64_t pc, unsigned addr_reg, uint64_t addr,
                                   unsigned bytes, bool write, unsigned fail);
+void dbt_emit_arena_addr_tlb(struct xlate *x, unsigned addr_reg, uint64_t pc, bool skip_check,
+                             int32_t tlb_off, unsigned tlb_bytes, bool write, bool is_sp_base,
+                             bool dst_t1, uint8_t fail);
 bool dbt_known_address(const struct xlate *x, unsigned rn, int64_t imm, unsigned bytes, uint64_t *addr);
 bool dbt_emit_address_imm_reg(struct xlate *x, unsigned base, int64_t imm, unsigned bytes,
                               bool in_granule, unsigned *addr_reg);
@@ -3477,7 +3908,8 @@ bool dbt_member_fits(const struct xlate *x, const struct memop *m, int64_t off);
 int dbt_plan_group(struct xlate *x, const struct memop *lead);
 unsigned dbt_grp_acquire(struct xlate *x, int slot, const struct memop *m, int64_t off,
                          bool can_reload);
-void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg);
+void dbt_emit_member(struct xlate *x, const struct memop *m, int64_t off, unsigned base_reg,
+                     uint64_t pc);
 void dbt_emit_group(struct xlate *x, const struct memop *lead, uint64_t pc, int slot);
 
 /* dbt_loop.c: returns the matched loop length in guest words, or zero */
@@ -3558,12 +3990,17 @@ struct template {
     uint32_t ro_flags; /* HEADER_FLAG_RO_* dependencies, 0 when not .rodata-folded */
     uint16_t nguest, nhost, nrelocs, nlinks;
     uint16_t copied, remapped, memory, fallback, grouped; /* statistics, added up when copied */
+    uint16_t nfaults;
+    uint8_t nfast_fixups;
     uint8_t fast_loops;
     bool shared; /* a shared block (its link stubs carry LINK_SHARED) */
     bool from_disk; /* true when imported from a persisted `.dbt` image */
+    uint16_t nfault_words; /* encoded u32 word count of Direct Arena faults (nfaults..2*nfaults) */
     struct relro_dep relro; /* content-hashed GNU_RELRO dependency, len == 0 when absent */
     /* Guest instruction words, host instruction words, relocations, links (4 words each, see
-     * struct link) */
+     * struct link), and for Direct Arena profiles: compact/extended Direct Arena fault stream
+     * (nfault_words u32 words: 1 word compact, 2 words extended) followed by
+     * appine_arena_fast_fixup[nfast_fixups] (10 words each). */
     uint32_t words[];
 };
 _Static_assert(sizeof(struct template) == 96, "compact struct template header");
@@ -3594,12 +4031,281 @@ void *appine_tlb_fill_from_pte(struct appine_cpu *cpu, uint64_t va, uint32_t acc
     (RECORD_FLAG_FAST_LOOP | RECORD_FLAG_TRACE_HEAD | RECORD_FLAG_RO_FOLDED |               \
      RECORD_FLAG_STARTUP | RECORD_FLAG_RELRO_FOLDED)
 
+#define ARENA_DISK_FAULT_OFF_BITS 12u
+#define ARENA_DISK_FAULT_OFF_MASK ((1u << ARENA_DISK_FAULT_OFF_BITS) - 1u)
+#define ARENA_DISK_FAULT_FLAGS_SHIFT ARENA_DISK_FAULT_OFF_BITS /* bits [13:12] */
+#define ARENA_DISK_FAULT_EXT_BIT (1u << 14)                    /* bit 14: 0=4 B compact, 1=8 B ext */
+#define ARENA_DISK_FAULT_EXT_RSVD_BIT (1u << 15)               /* bit 15: reserved 0 when EXT=1 */
+#define ARENA_DISK_FAULT_COMPACT_SHIFT 15u
+#define ARENA_DISK_FAULT_COMPACT_REL_BITS 17u /* bits [31:15]: signed 17-bit rel_pc_words (±256 KiB) */
+#define ARENA_DISK_FAULT_COMPACT_REL_MIN (-(INT32_C(1) << (ARENA_DISK_FAULT_COMPACT_REL_BITS - 1)))
+#define ARENA_DISK_FAULT_COMPACT_REL_MAX ((INT32_C(1) << (ARENA_DISK_FAULT_COMPACT_REL_BITS - 1)) - 1)
+#define ARENA_DISK_FAULT_FAST_REL_BITS 10u    /* bits [24:15]: unsigned 10-bit rel_pc_words */
+#define ARENA_DISK_FAULT_FAST_REL_MASK ((1u << ARENA_DISK_FAULT_FAST_REL_BITS) - 1u)
+#define ARENA_DISK_FAULT_FAST_FX_SHIFT 25u    /* bits [30:25]: unsigned 6-bit fast_fixups index */
+#define ARENA_DISK_FAULT_FAST_FX_BITS 6u
+#define ARENA_DISK_FAULT_FAST_FX_MASK ((1u << ARENA_DISK_FAULT_FAST_FX_BITS) - 1u)
+#define ARENA_DISK_FAULT_FAST_RSVD_BIT (UINT32_C(1) << 31) /* bit 31: reserved 0 on compact fast */
+#define ARENA_DISK_FAULT_MAX_WORDS 2u
+#define ARENA_FAULT_FLAGS_MASK (ARENA_FAULT_WRITE | ARENA_FAULT_FAST_LOOP)
+
+/* Variable-width (4-byte compact / 8-byte extended) Direct Arena fault-recovery stream serialized
+ * in templates and `.dbt` records (`nfault_words` u32 words for `nfaults` entries):
+ * - Compact standard (1 word, EXT=0, FAST_LOOP=0):
+ *     [11:0]  word_off (< MAX_BLOCK_WORDS = 4096)
+ *     [13:12] flags (ARENA_FAULT_WRITE, FAST_LOOP=0)
+ *     [14]    0 (compact)
+ *     [31:15] signed 17-bit rel_pc_words in [-65536, +65535] (borrow_mask == 0)
+ * - Compact fast-loop (1 word, EXT=0, FAST_LOOP=1):
+ *     [11:0]  word_off (< MAX_BLOCK_WORDS = 4096)
+ *     [13:12] flags (ARENA_FAULT_WRITE | ARENA_FAULT_FAST_LOOP)
+ *     [14]    0 (compact)
+ *     [24:15] unsigned 10-bit rel_pc_words in [0, 1023]
+ *     [30:25] unsigned 6-bit local fast_fixups index in [0, 63]
+ *     [31]    reserved 0
+ * - Extended (2 words, EXT=1 — canonical only when compact encoding does not fit):
+ *     w0[11:0]  word_off (< MAX_BLOCK_WORDS = 4096)
+ *     w0[13:12] flags (ARENA_FAULT_WRITE | ARENA_FAULT_FAST_LOOP)
+ *     w0[14]    1 (extended)
+ *     w0[15]    reserved 0
+ *     w0[31:16] full 16-bit borrow_mask / local fast_fixups index
+ *     w1[31:0]  full signed 32-bit rel_pc_words (`(guest_pc - block_pc) / 4`) */
+_Static_assert(MAX_BLOCK_WORDS <= (1u << ARENA_DISK_FAULT_OFF_BITS),
+               "block host word offset fits in arena disk fault");
+_Static_assert(MAX_BLOCK_INSNS <= (1u << ARENA_DISK_FAULT_FAST_REL_BITS),
+               "block guest insn offset fits in compact fast-loop arena fault");
+_Static_assert(MAX_BLOCK_FAST_FIXUPS <= (1u << ARENA_DISK_FAULT_FAST_FX_BITS),
+               "MAX_BLOCK_FAST_FIXUPS fits in compact fast-loop arena fault");
+_Static_assert(MAX_BLOCK_FAULTS * ARENA_DISK_FAULT_MAX_WORDS <= UINT16_MAX,
+               "nfault_words fits in uint16_t");
+_Static_assert(ARENA_DISK_FAULT_COMPACT_SHIFT + ARENA_DISK_FAULT_COMPACT_REL_BITS == 32u &&
+                   ARENA_DISK_FAULT_COMPACT_SHIFT + ARENA_DISK_FAULT_FAST_REL_BITS ==
+                       ARENA_DISK_FAULT_FAST_FX_SHIFT &&
+                   ARENA_DISK_FAULT_FAST_FX_SHIFT + ARENA_DISK_FAULT_FAST_FX_BITS == 31u,
+               "compact arena fault bitfield layout");
+_Static_assert(sizeof(struct appine_arena_fast_fixup) == 40 &&
+                   offsetof(struct appine_arena_fast_fixup, shift_slot) == 24,
+               "appine_arena_fast_fixup wire layout");
+
+static inline bool dbt_arena_fault_is_compact(uint8_t flags, uint16_t borrow_mask,
+                                              int32_t rel_pc_words)
+{
+    if (flags & ARENA_FAULT_FAST_LOOP) {
+        return borrow_mask <= ARENA_DISK_FAULT_FAST_FX_MASK && rel_pc_words >= 0 &&
+               (uint32_t)rel_pc_words <= ARENA_DISK_FAULT_FAST_REL_MASK;
+    }
+    return borrow_mask == 0 && rel_pc_words >= ARENA_DISK_FAULT_COMPACT_REL_MIN &&
+           rel_pc_words <= ARENA_DISK_FAULT_COMPACT_REL_MAX;
+}
+
+static inline unsigned dbt_arena_fault_encoded_words(uint8_t flags, uint16_t borrow_mask,
+                                                     int32_t rel_pc_words)
+{
+    return dbt_arena_fault_is_compact(flags, borrow_mask, rel_pc_words) ? 1u : 2u;
+}
+
+static inline size_t dbt_encode_arena_fault(uint8_t *dst, uint16_t word_off, uint8_t flags,
+                                            uint16_t borrow_mask, int32_t rel_pc_words)
+{
+    uint32_t base = (word_off & ARENA_DISK_FAULT_OFF_MASK) |
+                    (((uint32_t)flags & ARENA_FAULT_FLAGS_MASK) << ARENA_DISK_FAULT_FLAGS_SHIFT);
+    if (dbt_arena_fault_is_compact(flags, borrow_mask, rel_pc_words)) {
+        uint32_t w0;
+        if (flags & ARENA_FAULT_FAST_LOOP) {
+            w0 = base | ((uint32_t)rel_pc_words << ARENA_DISK_FAULT_COMPACT_SHIFT) |
+                 ((uint32_t)borrow_mask << ARENA_DISK_FAULT_FAST_FX_SHIFT);
+        } else {
+            w0 = base | ((uint32_t)rel_pc_words << ARENA_DISK_FAULT_COMPACT_SHIFT);
+        }
+        memcpy(dst, &w0, sizeof(w0));
+        return sizeof(w0);
+    }
+    uint32_t w0 = base | ARENA_DISK_FAULT_EXT_BIT | ((uint32_t)borrow_mask << 16);
+    uint32_t w1 = (uint32_t)rel_pc_words;
+    memcpy(dst, &w0, sizeof(w0));
+    memcpy(dst + 4, &w1, sizeof(w1));
+    return 8u;
+}
+
+struct dbt_arena_fault_decoded {
+    uint16_t word_off;
+    uint16_t borrow_mask;
+    uint8_t flags;
+    int32_t rel_pc_words;
+};
+
+static inline struct dbt_arena_fault_decoded dbt_decode_arena_fault_compact(uint32_t w0)
+{
+    uint8_t fl = (uint8_t)((w0 >> ARENA_DISK_FAULT_FLAGS_SHIFT) & ARENA_FAULT_FLAGS_MASK);
+    struct dbt_arena_fault_decoded d = {
+        .word_off = (uint16_t)(w0 & ARENA_DISK_FAULT_OFF_MASK),
+        .flags = fl,
+    };
+    if (UNLIKELY(fl & ARENA_FAULT_FAST_LOOP)) {
+        d.rel_pc_words =
+            (int32_t)((w0 >> ARENA_DISK_FAULT_COMPACT_SHIFT) & ARENA_DISK_FAULT_FAST_REL_MASK);
+        d.borrow_mask =
+            (uint16_t)((w0 >> ARENA_DISK_FAULT_FAST_FX_SHIFT) & ARENA_DISK_FAULT_FAST_FX_MASK);
+    } else {
+        d.rel_pc_words = (int32_t)sext(w0 >> ARENA_DISK_FAULT_COMPACT_SHIFT,
+                                       ARENA_DISK_FAULT_COMPACT_REL_BITS);
+    }
+    return d;
+}
+
+static inline struct dbt_arena_fault_decoded dbt_decode_arena_fault_ext(uint32_t w0, uint32_t w1)
+{
+    return (struct dbt_arena_fault_decoded){
+        .word_off = (uint16_t)(w0 & ARENA_DISK_FAULT_OFF_MASK),
+        .borrow_mask = (uint16_t)(w0 >> 16),
+        .flags = (uint8_t)((w0 >> ARENA_DISK_FAULT_FLAGS_SHIFT) & ARENA_FAULT_FLAGS_MASK),
+        .rel_pc_words = (int32_t)w1,
+    };
+}
+
+static inline struct dbt_arena_fault_decoded dbt_decode_arena_fault_next(const uint8_t **fp,
+                                                                         bool all_compact)
+{
+    const uint8_t *p = *fp;
+    uint32_t w0;
+    memcpy(&w0, p, sizeof(w0));
+    if (LIKELY(all_compact || !(w0 & ARENA_DISK_FAULT_EXT_BIT))) {
+        *fp = p + 4;
+        return dbt_decode_arena_fault_compact(w0);
+    }
+    uint32_t w1;
+    memcpy(&w1, p + 4, sizeof(w1));
+    *fp = p + 8;
+    return dbt_decode_arena_fault_ext(w0, w1);
+}
+
 struct dbt_disk_record {
     uint64_t pc;
     uint32_t nguest, nhost, nrelocs, nlinks;
-    uint32_t copied, remapped, memory, fallback, grouped, flags;
+    uint16_t copied, remapped, memory, fallback;
+    uint16_t grouped, nfaults, nfast_fixups, nfault_words;
+    uint32_t reserved2, flags;
 };
-_Static_assert(sizeof(struct dbt_disk_record) == 48, "disk record layout");
+_Static_assert(sizeof(struct dbt_disk_record) == 48 &&
+                   offsetof(struct dbt_disk_record, nfault_words) == 38 &&
+                   offsetof(struct dbt_disk_record, flags) == 44,
+               "disk record layout");
+
+static inline size_t dbt_record_words_bytes(const struct dbt_disk_record *e)
+{
+    return 4u * ((size_t)e->nguest + e->nhost + e->nrelocs + 4u * e->nlinks + e->nfault_words) +
+           sizeof(struct appine_arena_fast_fixup) * e->nfast_fixups;
+}
+
+static inline const uint8_t *dbt_record_host_words(const struct dbt_disk_record *e,
+                                                   const uint8_t *words)
+{
+    return words + 4 * (size_t)e->nguest;
+}
+
+static inline const uint8_t *dbt_record_relocs(const struct dbt_disk_record *e,
+                                               const uint8_t *words)
+{
+    return dbt_record_host_words(e, words) + 4 * (size_t)e->nhost;
+}
+
+static inline const uint8_t *dbt_record_links(const struct dbt_disk_record *e,
+                                              const uint8_t *words)
+{
+    return dbt_record_relocs(e, words) + 4 * (size_t)e->nrelocs;
+}
+
+static inline const uint8_t *dbt_record_arena_faults(const struct dbt_disk_record *e,
+                                                     const uint8_t *words)
+{
+    return dbt_record_links(e, words) + 16 * (size_t)e->nlinks;
+}
+
+static inline const uint8_t *dbt_record_arena_fast_fixups(const struct dbt_disk_record *e,
+                                                          const uint8_t *words)
+{
+    return dbt_record_arena_faults(e, words) + 4u * (size_t)e->nfault_words;
+}
+
+static inline void dbt_decode_arena_faults(uint64_t block_pc, const struct dbt_disk_record *e,
+                                           const uint8_t *words, struct xlate_fault *out_faults,
+                                           struct appine_arena_fast_fixup *out_fixups)
+{
+    const uint8_t *fp = dbt_record_arena_faults(e, words);
+    const bool all_compact = e->nfault_words == e->nfaults;
+    for (unsigned i = 0; i < e->nfaults; i++) {
+        struct dbt_arena_fault_decoded f = dbt_decode_arena_fault_next(&fp, all_compact);
+        out_faults[i] = (struct xlate_fault){
+            .word_off = f.word_off,
+            .borrow_mask = f.borrow_mask,
+            .flags = f.flags,
+            .guest_pc = (uint64_t)((int64_t)block_pc + (int64_t)f.rel_pc_words * 4),
+        };
+    }
+    if (e->nfast_fixups) {
+        memcpy(out_fixups, dbt_record_arena_fast_fixups(e, words),
+               sizeof(struct appine_arena_fast_fixup) * e->nfast_fixups);
+    }
+}
+
+/* Stage one validated template / `.dbt` record's Direct Arena fault and fast-fixup entries into
+ * `d` at `base_off`, advancing `*fault_out` and `*fx_out` without publishing atomic counts yet. */
+static inline void dbt_stage_arena_faults_raw(struct appine_dbt *d, uint32_t base_off,
+                                              const struct dbt_disk_record *e,
+                                              const uint8_t *words, size_t *fault_out,
+                                              size_t *fx_out)
+{
+    if (!e->nfaults)
+        return;
+    size_t fx_base = *fx_out;
+    if (e->nfast_fixups) {
+        if (fx_base + e->nfast_fixups > ARENA_FAST_FIXUP_MAX)
+            appine_guard_fail();
+        memcpy(&d->arena_fast_fixups[fx_base], dbt_record_arena_fast_fixups(e, words),
+               sizeof(struct appine_arena_fast_fixup) * e->nfast_fixups);
+        *fx_out = fx_base + e->nfast_fixups;
+    }
+    size_t out = *fault_out;
+    if (out + e->nfaults > ARENA_FAULT_MAX)
+        appine_guard_fail();
+    const uint8_t *fp = dbt_record_arena_faults(e, words);
+    const bool all_compact = e->nfault_words == e->nfaults;
+    for (unsigned j = 0; j < e->nfaults; j++) {
+        struct dbt_arena_fault_decoded f = dbt_decode_arena_fault_next(&fp, all_compact);
+        uint32_t host_off = base_off + f.word_off;
+        if (j == 0 && out > 0 && host_off <= d->arena_faults[out - 1].host_word_off)
+            appine_guard_fail();
+        uint16_t bm = f.borrow_mask;
+        if (UNLIKELY(f.flags & ARENA_FAULT_FAST_LOOP))
+            bm = (uint16_t)(fx_base + bm);
+        d->arena_faults[out++] = (struct appine_arena_fault_entry){
+            .host_word_off = host_off,
+            .borrow_mask = bm,
+            .flags = f.flags,
+            .pad = 0,
+            .guest_pc = (uint64_t)((int64_t)e->pc + (int64_t)f.rel_pc_words * 4),
+        };
+    }
+    *fault_out = out;
+}
+
+/* Append Direct Arena fault-recovery entries directly from a validated template / `.dbt` record
+ * placed at `code` under `d->lock`. Monotonic allocation guarantees strictly ascending
+ * `host_word_off`. */
+static inline void dbt_append_arena_faults_raw_locked(struct appine_dbt *d, const uint32_t *code,
+                                                      const struct dbt_disk_record *e,
+                                                      const uint8_t *words)
+{
+    if (!dbt_uses_arena(d) || !e->nfaults)
+        return;
+    size_t fault_out = atomic_load_explicit(&d->arena_fault_count, memory_order_relaxed);
+    size_t fx_base = atomic_load_explicit(&d->arena_fast_fixup_count, memory_order_relaxed);
+    size_t fx_out = fx_base;
+    dbt_stage_arena_faults_raw(d, (uint32_t)(code - d->cache), e, words, &fault_out, &fx_out);
+    if (fx_out > fx_base)
+        atomic_store_explicit(&d->arena_fast_fixup_count, fx_out, memory_order_release);
+    atomic_store_explicit(&d->arena_fault_count, fault_out, memory_order_release);
+}
 
 /* Output of one dbt_mapped_stage_direct() call (in-place staging from a verified mapped `.dbt`
  * image straight into d->cache). */

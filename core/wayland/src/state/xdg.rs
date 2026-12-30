@@ -268,6 +268,9 @@ pub(super) struct ToplevelState {
     pub(super) decoration_id: Option<u32>,
     pub(super) fullscreen: bool,
     pub(super) mapped: bool,
+    /// Last `STATE_ACTIVATED` value sent in `xdg_toplevel.configure` (`None` before initial
+    /// configure or after unmap).
+    pub(super) configured_active: Option<bool>,
 }
 
 pub(super) struct PopupState {
@@ -537,6 +540,7 @@ impl CompositorState {
                             decoration_id: None,
                             fullscreen: false,
                             mapped: false,
+                            configured_active: None,
                         },
                     );
                 }
@@ -1051,26 +1055,44 @@ impl CompositorState {
         }
     }
 
+    fn is_top_window(&self, client_id: u64, toplevel_id: u32) -> bool {
+        self.window_stack
+            .last()
+            .is_none_or(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
+    }
+
+    /// Sends `xdg_toplevel.configure` only when the toplevel's `STATE_ACTIVATED` value differs
+    /// from the last configure sent to it.
+    pub(super) fn reconfigure_toplevel_if_active_changed(
+        &mut self,
+        client_id: u64,
+        toplevel_id: u32,
+    ) {
+        let is_top = self.is_top_window(client_id, toplevel_id);
+        let needs_configure = self
+            .clients
+            .get(&client_id)
+            .and_then(|c| c.toplevels.get(&toplevel_id))
+            .is_some_and(|tl| tl.configured_active != Some(is_top || !tl.mapped));
+        if needs_configure {
+            self.send_toplevel_configure(client_id, toplevel_id);
+        }
+    }
+
     pub(super) fn send_toplevel_configure(&mut self, client_id: u64, toplevel_id: u32) {
         let out_w = self.output.logical_width();
         let out_h = self.output.logical_height();
-        let is_active = self
-            .window_stack
-            .last()
-            .is_none_or(|w| w.client_id == client_id && w.toplevel_id == toplevel_id)
-            || self
-                .clients
-                .get(&client_id)
-                .and_then(|c| c.toplevels.get(&toplevel_id))
-                .is_some_and(|tl| !tl.mapped);
+        let is_top = self.is_top_window(client_id, toplevel_id);
 
         let serial = self.alloc_serial();
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
-        let Some(tl) = client.toplevels.get(&toplevel_id) else {
+        let Some(tl) = client.toplevels.get_mut(&toplevel_id) else {
             return;
         };
+        let is_active = is_top || !tl.mapped;
+        tl.configured_active = Some(is_active);
         let (xdg_id, version, is_dialog, fullscreen, decoration_id) = (
             tl.xdg_surface_id,
             tl.version,

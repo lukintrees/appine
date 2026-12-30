@@ -326,6 +326,12 @@ static inline uint32_t enc_sub_reg(unsigned rd, unsigned rn, unsigned rm)
     return 0xcb000000u | rm << 16 | rn << 5 | rd;
 }
 
+/* SUB Xd, Xn, Xm, LSL #amount */
+static inline uint32_t enc_sub_lsl(unsigned rd, unsigned rn, unsigned rm, unsigned amount)
+{
+    return 0xcb000000u | amount << 10 | rm << 16 | rn << 5 | rd;
+}
+
 static inline uint32_t enc_orr_reg(unsigned rd, unsigned rn, unsigned rm)
 {
     return 0xaa000000u | rm << 16 | rn << 5 | rd;
@@ -335,6 +341,12 @@ static inline uint32_t enc_orr_reg(unsigned rd, unsigned rn, unsigned rm)
 static inline uint32_t enc_orr_lsl(unsigned rd, unsigned rn, unsigned rm, unsigned amount)
 {
     return 0xaa000000u | rm << 16 | amount << 10 | rn << 5 | rd;
+}
+
+/* LSR Xd, Xn, #shift (UBFM Xd, Xn, #shift, #63): 1 <= shift <= 63, NZCV-free */
+static inline uint32_t enc_lsr_imm(unsigned rd, unsigned rn, unsigned shift)
+{
+    return 0xd340fc00u | (shift & 63u) << 16 | rn << 5 | rd;
 }
 
 /* LSR Xd, Xn, Xm (LSRV) */

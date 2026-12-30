@@ -130,7 +130,12 @@ pub(super) fn mmap(
     let implies_exec = prot & prot::READ != 0
         && read_implies_exec(cx)
         && !(prot & prot::WRITE != 0 && cx.mm().mdwe_refuse_exec_gain());
-    if !offset.is_multiple_of(PAGE_SIZE) {
+    let page_size = if cx.task.native_exec.get() {
+        crate::native::host_page_size()
+    } else {
+        PAGE_SIZE
+    };
+    if !offset.is_multiple_of(page_size) {
         return Err(Errno::EINVAL);
     }
     let kind = match flags & flags::MAP_TYPE {
@@ -163,7 +168,9 @@ pub(super) fn mmap(
     let mut fuse_fill = None;
     let mut mapping_object = None;
     let mut accessed = None;
+    let mut ovl_map_hold_kind: Option<OvlMapHoldKind> = None;
     let mut file_source = None;
+    let mut allow_exec_cache = false;
     let file = if flags & flags::MAP_ANONYMOUS != 0 {
         if low && len != 0 {
             return Err(Errno::EPERM);
@@ -231,11 +238,8 @@ pub(super) fn mmap(
                     return Err(Errno::EACCES);
                 }
                 // A memfd sealed against writes cannot have a writable shared mapping, now or later
-                let sealed = cx
-                    .kr()
-                    .seals
-                    .get(ino)
-                    .is_some_and(|s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0);
+                let seals = cx.kr().seals.get(ino).copied().unwrap_or(0);
+                let sealed = seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0;
                 if shared_write && (sealed || inode_flags & inode_flags::IMMUTABLE != 0) {
                     return Err(Errno::EPERM);
                 }
@@ -245,7 +249,31 @@ pub(super) fn mmap(
                 let vfs = cx.vfs()?;
                 let ino = *ino;
                 let tmpfs_dev = f.node().and_then(|n| vfs.mapped_tmpfs_dev(&n, ino));
-                if !f.pseudo {
+                if shared && may_write && !f.pseudo {
+                    ovl_map_hold_kind = Some(match tmpfs_dev {
+                        Some(dev) => OvlMapHoldKind::Tmpfs(dev),
+                        None => OvlMapHoldKind::Persistent,
+                    });
+                }
+                let clean_store_ro = !f.pseudo
+                    && !f.writable()
+                    && tmpfs_dev.is_none()
+                    && vfs.store().can_reuse_readonly_mapping_fd(ino);
+                allow_exec_cache = clean_store_ro;
+                // Reuse the open read-only fd directly for clean private PROT_EXEC store segments
+                // that copy into a sealed ExecMemfdCache (or fall back to anonymous pread_all in
+                // the helper and close the fd immediately); direct store-backed VMAs still go
+                // through `mapping_object` (which reconciles and pins the backing).
+                let reuse_native_ro = cx.task.native_exec.get()
+                    && !shared
+                    && clean_store_ro
+                    && (prot & prot::EXEC) != 0
+                    && len
+                        .checked_next_multiple_of(page_size)
+                        .is_some_and(|a| a > 0 && a <= crate::native::EXEC_CACHE_MAX_SEG_BYTES)
+                    && !crate::native::memfd_exec_blocked()
+                    && !crate::native::should_scan_fast_svc_lib(f.path.as_deref());
+                if !f.pseudo && !reuse_native_ro {
                     drop(f);
                     let writable = shared && may_write;
                     mapping_object = loop {
@@ -267,6 +295,8 @@ pub(super) fn mmap(
                         };
                         fd = object.as_raw_fd();
                     }
+                } else {
+                    drop(f);
                 }
                 if let Some(dev) = tmpfs_dev {
                     let mapping = crate::vfs::TmpfsMapping::new(vfs, dev, ino, fd)?;
@@ -287,6 +317,7 @@ pub(super) fn mmap(
                 }
                 label = Some((f.path.clone(), crate::vfs::fuse::key(s.id)));
                 file_mnt = Some(f.mnt);
+                allow_exec_cache = true;
                 Some((s.file.as_raw_fd(), offset, false))
             }
             FileKind::HostOwned(owned) => {
@@ -300,33 +331,37 @@ pub(super) fn mmap(
                     return Err(Errno::EACCES);
                 }
                 label = Some((f.path.clone(), st.st_ino));
+                allow_exec_cache = false;
                 Some((raw, offset, f.writable()))
             }
-            FileKind::Render { ino, file } => {
+            FileKind::Render { .. } | FileKind::DmaBuf(_) | FileKind::AlsaPcm { .. } => {
                 if !f.readable() || (shared_write && !f.writable()) {
                     return Err(Errno::EACCES);
                 }
                 if !shared || prot & prot::EXEC != 0 || growsdown {
                     return Err(Errno::EINVAL);
                 }
-                gpu_mapping = Some(file.mapping(offset, len)?);
-                label = Some((f.path.clone(), *ino));
-                if !f.pseudo {
-                    file_mnt = Some(f.mnt);
-                }
-                deny_write = !f.writable();
-                None
-            }
-            FileKind::AlsaPcm { ino, file } => {
-                if !f.readable() || (shared_write && !f.writable()) {
-                    return Err(Errno::EACCES);
-                }
-                if !shared || prot & prot::EXEC != 0 || growsdown {
-                    return Err(Errno::EINVAL);
-                }
-                gpu_mapping = Some(file.mapping(offset, len)?);
-                label = Some((f.path.clone(), *ino));
-                if !f.pseudo {
+                let (mapping, map_label, set_mnt) = match &f.kind {
+                    FileKind::Render { ino, file } => (
+                        file.mapping(offset, len)?,
+                        (f.path.clone(), *ino),
+                        !f.pseudo,
+                    ),
+                    FileKind::DmaBuf(dmabuf) => (
+                        dmabuf.mapping(offset, len)?,
+                        (Some(dmabuf.path().into()), dmabuf.ino()),
+                        false,
+                    ),
+                    FileKind::AlsaPcm { ino, file } => (
+                        file.mapping(offset, len)?,
+                        (f.path.clone(), *ino),
+                        !f.pseudo,
+                    ),
+                    _ => unreachable!(),
+                };
+                gpu_mapping = Some(mapping);
+                label = Some(map_label);
+                if set_mnt {
                     file_mnt = Some(f.mnt);
                 }
                 deny_write = !f.writable();
@@ -371,7 +406,7 @@ pub(super) fn mmap(
             _ => return Err(Errno::ENODEV),
         }
     };
-    if let Some(aligned) = len.checked_next_multiple_of(PAGE_SIZE).filter(|&l| l != 0) {
+    if let Some(aligned) = len.checked_next_multiple_of(page_size).filter(|&l| l != 0) {
         cx.mm().check_mmap_prot(prot)?;
         let map_locked = flags & flags::MAP_LOCKED != 0;
         if map_locked && cx.memlock_limit() == 0 {
@@ -380,6 +415,110 @@ pub(super) fn mmap(
         }
         if map_locked || cx.mm().lock_future && kind != flags::MAP_DROPPABLE {
             check_memlock_future(cx, aligned)?;
+        }
+    }
+    if cx.task.native_exec.get() {
+        // Unpopulated FUSE fill FDs rely on soft-MMU demand paging and must not be handed raw
+        // to the native helper.
+        if fuse_fill.is_some() {
+            return Err(Errno::ENODEV);
+        }
+        let fixed_overlaps_pinned = (flags & flags::MAP_FIXED) != 0
+            && (flags & flags::MAP_FIXED_NOREPLACE) == 0
+            && len
+                .checked_next_multiple_of(page_size)
+                .is_some_and(|aligned| cx.mm().native_has_pinned_overlap(addr, aligned));
+        let mut nb = cx.task.native.borrow_mut();
+        if let Some(nt) = nb.as_mut() {
+            let shared_map = kind == flags::MAP_SHARED;
+            let label_owned = label.map(|(name, ino)| (name.map(|n| n.to_vec()), ino));
+            if let Some(mapping) = gpu_mapping {
+                let (host_fd, off) = mapping.backing_fd().ok_or(Errno::ENODEV)?;
+                let readonly_only = shared_map && deny_write;
+                nt.stage_map_fd(crate::native::MapFdArgs {
+                    host_fd,
+                    readonly_only,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    offset: off,
+                    label: label_owned,
+                    pinned: Some(mapping),
+                    ovl_hold_id: 0,
+                    scan_fast_svc: false,
+                    fixed_overlaps_pinned: true,
+                    allow_exec_cache: false,
+                })?;
+            } else if let Some((host_fd, off, may_write)) = file {
+                let readonly_only = shared_map && (!may_write || deny_write);
+                let ovl_hold_id = (!deny_write)
+                    .then_some(ovl_map_hold_kind)
+                    .flatten()
+                    .map(|kind| {
+                        cx.mm_mut()
+                            .native_alloc_ovl_hold(make_ovl_map_hold(cx, kind))
+                    })
+                    .unwrap_or(0);
+                let scan_fast_svc = (prot & prot::EXEC) != 0
+                    && !shared_map
+                    && crate::native::should_scan_fast_svc_lib(
+                        label_owned.as_ref().and_then(|(n, _)| n.as_deref()),
+                    );
+                if let Err(err) = nt.stage_map_fd(crate::native::MapFdArgs {
+                    host_fd,
+                    readonly_only,
+                    addr,
+                    len,
+                    prot,
+                    flags,
+                    offset: off,
+                    label: label_owned,
+                    pinned: None,
+                    ovl_hold_id,
+                    scan_fast_svc,
+                    fixed_overlaps_pinned,
+                    allow_exec_cache,
+                }) {
+                    if ovl_hold_id != 0 {
+                        cx.mm_mut().native_release_ovl_hold(ovl_hold_id);
+                    }
+                    return Err(err);
+                }
+            } else if shared_map && deny_write {
+                // Read-only MAP_SHARED of /dev/zero: back with a sparse read-only memfd so
+                // helper-local mprotect(PROT_WRITE) cannot escalate VM_MAYWRITE.
+                let aligned = len
+                    .checked_next_multiple_of(page_size)
+                    .ok_or(Errno::ENOMEM)?;
+                let mfd = appine_hal::memfd(c"appine-native-ro-zero").map_err(Errno)?;
+                libc::off_t::try_from(aligned).map_err(|_| Errno::ENOMEM)?;
+                mfd.set_len(aligned)
+                    .map_err(|e| Errno(e.raw_os_error().unwrap_or(libc::ENOMEM)))?;
+                nt.stage_map_fd(crate::native::MapFdArgs {
+                    host_fd: mfd.as_raw_fd(),
+                    readonly_only: true,
+                    addr,
+                    len,
+                    prot,
+                    flags: flags & !flags::MAP_ANONYMOUS,
+                    offset: 0,
+                    label: label_owned,
+                    pinned: None,
+                    ovl_hold_id: 0,
+                    scan_fast_svc: false,
+                    fixed_overlaps_pinned,
+                    allow_exec_cache: false,
+                })?;
+            } else {
+                nt.stage_map_anon(addr, len, prot, flags);
+            }
+            drop(nb);
+            drop(mapping_object);
+            if let Some(file) = accessed {
+                super::fs::file_accessed(cx, &file.borrow());
+            }
+            return Ok(0);
         }
     }
     let start = if let Some(mapping) = gpu_mapping {
@@ -392,6 +531,12 @@ pub(super) fn mmap(
             .is_none()
             .then(|| canonical_reserve_key(cx, addr, len, prot, flags, kind))
             .flatten();
+        let allow_private_memfd = !(kind == flags::MAP_PRIVATE
+            && prot & prot::WRITE != 0
+            && (file.is_some_and(|(_, _, may_write)| may_write)
+                || label
+                    .as_ref()
+                    .is_some_and(|(_, ino)| *ino != 0 && super::fs::open_for_write(cx, *ino))));
         cx.mm_mut().map_with_canonical_key(
             addr,
             len,
@@ -400,6 +545,7 @@ pub(super) fn mmap(
             file,
             file_source,
             reserve_key,
+            allow_private_memfd,
         )?
     };
     drop(mapping_object);
@@ -418,6 +564,9 @@ pub(super) fn mmap(
     }
     if deny_write {
         cx.mm_mut().deny_write(start, len);
+    } else if let Some(kind) = ovl_map_hold_kind {
+        let hold = make_ovl_map_hold(cx, kind);
+        cx.mm_mut().set_ovl_writable(start, len, hold);
     }
     if deny_exec {
         cx.mm_mut().deny_exec(start, len);
@@ -438,6 +587,30 @@ pub(super) fn mmap(
     Ok(start)
 }
 
+#[derive(Clone, Copy)]
+enum OvlMapHoldKind {
+    Persistent,
+    Tmpfs(u64),
+}
+
+fn make_ovl_map_hold(
+    cx: &Cx<'_>,
+    kind: OvlMapHoldKind,
+) -> std::sync::Arc<crate::syscall::fast::OvlWritableMapHold> {
+    let (host_writers, tmpfs_dev) = match kind {
+        OvlMapHoldKind::Persistent => (
+            cx.vfs().ok().map(|v| v.store().host_writer_state().clone()),
+            None,
+        ),
+        OvlMapHoldKind::Tmpfs(dev) => (None, Some(dev)),
+    };
+    std::sync::Arc::new(crate::syscall::fast::OvlWritableMapHold::for_regular(
+        cx.shared.ovl_stat_arc(),
+        host_writers,
+        tmpfs_dev,
+    ))
+}
+
 pub(super) fn mremap(
     cx: &mut Cx<'_>,
     old: u64,
@@ -445,12 +618,26 @@ pub(super) fn mremap(
     new_len: u64,
     flags: u32,
     new_addr: u64,
+    native_seq: u64,
 ) -> SysResult {
     // `Mm::insert_vma`, `Mm::move_range` and `Mm::munmap` keep `shared_maps` updated before any
     // moved or newly installed writable shared PTEs become visible to the no-BKL futex path.
     const MREMAP_MAYMOVE: u32 = 1;
     const MREMAP_FIXED: u32 = 2;
     const MREMAP_DONTUNMAP: u32 = 4;
+    if cx.task.native_exec.get() {
+        let host_page = crate::native::host_page_size();
+        let old_aligned = old_len
+            .checked_next_multiple_of(host_page)
+            .ok_or(Errno::EINVAL)?;
+        let new_aligned = new_len
+            .checked_next_multiple_of(host_page)
+            .filter(|&l| l != 0)
+            .ok_or(Errno::EINVAL)?;
+        cx.mm_mut()
+            .native_mremap(old, old_aligned, new_aligned, flags, new_addr, native_seq);
+        return Ok(new_addr);
+    }
     if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0
         || flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0
         || flags & MREMAP_DONTUNMAP != 0 && (flags & MREMAP_MAYMOVE == 0 || old_len != new_len)
@@ -467,6 +654,8 @@ pub(super) fn mremap(
         crate::ipc::reap_shm(cx.k());
         // Refill from the moved mapping's retained description, even after unlink.
         for mut r in refill {
+            let allow_private_memfd =
+                !(r.flags.no_memfd_promote || r.ino != 0 && super::fs::open_for_write(cx, r.ino));
             let mut mm = cx.mm_mut();
             match &r.file {
                 Some(f) => {
@@ -477,7 +666,16 @@ pub(super) fn mremap(
                         .take()
                         .map(FileSource::Tmpfs)
                         .or(r.ephemeral.then_some(FileSource::Ephemeral));
-                    mm.map(r.start, r.len, r.prot, flags, src, file_source)?;
+                    mm.map_with_canonical_key(
+                        r.start,
+                        r.len,
+                        r.prot,
+                        flags,
+                        src,
+                        file_source,
+                        None,
+                        allow_private_memfd,
+                    )?;
                     mm.label(r.start, r.len, r.name.take(), r.ino);
                     if let Some(mnt) = r.mnt {
                         mm.set_mnt(r.start, r.len, mnt);
@@ -548,13 +746,17 @@ fn reread(cx: &mut Cx<'_>, rereads: Vec<crate::mm::Reread>) -> Result<(), Errno>
     let vfs = cx.vfs()?;
     for r in rereads {
         let mut buf = vec![0u8; r.len as usize];
-        if let Some(f) = (r.ino != 0)
+        let opened = (r.ino != 0)
             .then(|| vfs.store().open_object(r.ino, false).ok())
-            .flatten()
-        {
+            .flatten();
+        let fd = opened
+            .as_ref()
+            .map(AsRawFd::as_raw_fd)
+            .or_else(|| r.file.as_ref().map(AsRawFd::as_raw_fd));
+        if let Some(fd) = fd {
             let mut at = 0;
             while at < buf.len() {
-                match appine_hal::pread(f.as_raw_fd(), &mut buf[at..], r.offset + at as u64) {
+                match appine_hal::pread(fd, &mut buf[at..], r.offset + at as u64) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => at += n,
                 }
@@ -611,10 +813,15 @@ pub(super) fn read_implies_exec(cx: &Cx<'_>) -> bool {
     cx.t.group.borrow().personality & crate::process::READ_IMPLIES_EXEC != 0
 }
 
-/// The open file is on a noexec mount (Linux's `path_noexec`): it can never be mapped
-/// executable.
+/// The open file is on a noexec mount (Linux's `path_noexec`) or is a non-executable device/buffer
+/// file (dma-buf, render node, ALSA PCM): it can never be mapped executable, so
+/// `READ_IMPLIES_EXEC` must not inject `PROT_EXEC`.
 fn on_noexec(cx: &Cx<'_>, f: &OpenFile) -> bool {
-    f.node()
+    matches!(
+        f.kind,
+        FileKind::DmaBuf(_) | FileKind::Render { .. } | FileKind::AlsaPcm { .. }
+    ) || f
+        .node()
         .and_then(|n| cx.vfs().ok()?.mount_flags(&n))
         .is_some_and(|m| m & ms::NOEXEC != 0)
 }
@@ -993,7 +1200,18 @@ pub(super) fn mseal(cx: &mut Cx<'_>, addr: u64, len: u64, flags: u32) -> SysResu
     cx.mm_mut().mseal(addr, len).map(|()| 0)
 }
 
+pub(super) fn munmap_native(cx: &mut Cx<'_>, addr: u64, len: u64, native_seq: u64) -> SysResult {
+    let aligned = len
+        .checked_next_multiple_of(crate::native::host_page_size())
+        .ok_or(Errno::EINVAL)?;
+    cx.mm_mut().native_unmap_up_to(addr, aligned, native_seq);
+    Ok(0)
+}
+
 pub(super) fn munmap(cx: &mut Cx<'_>, addr: u64, len: u64) -> SysResult {
+    if cx.task.native_exec.get() {
+        return munmap_native(cx, addr, len, 0);
+    }
     cx.mm_mut().munmap(addr, len)?;
     // A segment marked for removal goes with its last attachment, whatever detaches it
     crate::ipc::reap_shm(cx.k());

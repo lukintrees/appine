@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/boot"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions made before kernel/boot was split from kernel/process retain their `kernel/process` tags in `.agents/decisions/kernel/process.md`: D9, D35, D53, the host-stop part of D30 and the host-spawn part of D43; D16 retains the process-reaping contract.
 
@@ -55,3 +55,39 @@
 - **Tradeoffs**: Machine teardown waits for any active `.dbt` validation pass before flushing pending writes.
 - **Watch out**: Background workers must never hold `Arc<DbtDiskCache>` or acquire the BKL so `wait_background_loads()` in `Drop for Machine` can never deadlock.
 - **Source**: 709bd83d
+
+### D7: `Machine::start_kernel` rejects unsupported `Tier::DirectArena` and enables `dbt_cache` for all DBT tiers
+
+- **What**: Reject `Tier::DirectArena` in `Machine::start_kernel` with `RunError::TierUnavailable` when `!direct_arena::is_supported()`, enable `dbt_cache` whenever `options.tier.uses_dbt()`, and forward `k.tier.uses_direct_arena()` when loading host-spawned processes.
+- **Why**: Machine startup needs consistent Tier 2 capability gating while keeping persistent `.dbt` caching active for demoted or overflow processes.
+- **Tradeoffs**: CLI callers requesting `--tier 2` on 16 KiB or non-aarch64 hosts fail fast instead of silently benchmarking Tier 1.
+- **Watch out**: Non-Android hosts embedding `appine_kernel` must check `direct_arena_supported()` if they want automatic fallback.
+- **Source**: 2ef5f4ed
+
+### D8: `Machine::start_kernel` validates `Tier::Native` up front and `Machine::spawn_process` spawns native helpers off-BKL with single DBT fallback
+
+- **What**: Resolve `MachineOptions::native_guest` into `Arc<HelperLaunch>` in `Machine::start_kernel` (failing with `RunError::TierUnavailable` if missing), run `native::spawn_and_load` outside the BKL in `Machine::spawn_process` (re-locking only to attach via `Mm::from_native_spawn` and `Task::attach_native_main`, and dropping failed `NativeProc` unlocked), and fall back on failure through a single Tier 1 DBT path matching `exec`.
+- **Why**: Host-launched processes needed up-front Tier 3 validation and native initial launch without blocking other guest tasks across helper spawn/`waitpid` or duplicating DBT fallback code.
+- **Tradeoffs**: Adds explicit lock scoping around `spawn_and_load`, and a helper startup failure during host spawn falls back to Tier 1 DBT rather than failing `spawn`.
+- **Watch out**: Ensure state checked before dropping the BKL for `spawn_and_load` does not rely on invariants that can change before re-acquisition during initial spawn.
+- **Source**: d6b72c7a, 5fbcb237, 9702ecdc
+
+### D9: `Machine::spawn_process` scopes its BKL body in an inner closure with a `Relock` unwind guard
+
+- **What**: Execute the BKL-held body of `Machine::spawn_process` inside an immediately invoked closure with `keep_native: Option<Arc<NativeProc>>` declared outside and a `Relock` drop guard around off-BKL `spawn_and_load` so normal returns, early errors (`image.doomed`, `terminal::attach`), and panics all drop BKL-owned `Rc` locals under the BKL while dropping any final `Arc<NativeProc>` unlocked.
+- **Why**: Error paths calling explicit `drop(k)` before returning `Err` and panics during off-BKL `spawn_and_load` previously dropped `vfs`, `exe`, `mm`, and `spawned.auxv` `Rc`s outside the BKL.
+- **Tradeoffs**: Adds one level of closure nesting inside `spawn_process` to eliminate fragile manual `drop(k)` error paths.
+- **Watch out**: Populate `keep_native` immediately after `spawn_and_load` succeeds so `NativeProc` stays alive until after the inner closure releases the BKL.
+- **Source**: eb21c3fe
+
+### D10: `MachineOptions::dbt_cache_dir` lets hosts override the persistent `.dbt` cache directory
+
+- **What**: `MachineOptions` adds `dbt_cache_dir: Option<PathBuf>`, and `Machine::start_kernel` resolves `options.dbt_cache_dir.clone().unwrap_or_else(|| vfs.store().dbt_cache_dir())` when initializing `Kernel::dbt_cache`.
+- **Why**: Android needs persistent `.dbt` templates stored under `context.cacheDir` while CLI runs and isolated store tests continue defaulting to `<store_dir>/dbt-cache`.
+- **Tradeoffs**: Adds one field to `MachineOptions`, requiring struct-literal callers and tests to specify `dbt_cache_dir: None`.
+- **Watch out**: Hosts overriding `dbt_cache_dir` are responsible for clearing or isolating that directory when swapping or resetting the backing rootfs store.
+- **Source**: 768ab333
+
+## Superseded
+
+- ~~Holding the BKL across native `spawn_and_load` and failed `NativeProc` drops in `Machine::spawn_process` (d6b72c7a)~~ → replaced by **D8** in 5fbcb237 (2026-12-26, no SUPERSEDES declared)

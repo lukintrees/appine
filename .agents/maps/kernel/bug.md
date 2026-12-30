@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/bug.md` for the paired decision history (decisions from before the split are D29, D38, D56, and the bug-containment, watchdog and test-hook parts of D14, D18 and D53 in `.agents/decisions/kernel/process.md`).
 >
 > Verified: 2026-12-17 (full refresh: 12 claims independently verified — 11 confirmed, 1 partial patched, 0 refuted)
+>
+> Maintained: 2026-12-29 (targeted verification only since the full mapping; latest change: Mm::break_page in kernel/mm demotes any active Direct Arena so test hook 2 routes through soft-MMU)
 
 ## Responsibilities
 
@@ -93,7 +95,9 @@ lock-free console panic checks (`kernel/tty`); host polling, in-tab messages, an
 - `Machine::take_kills` and `Machine::poll` drain `k.kills`; `Machine::restore_kills` prepends
   drained reports back to `k.kills` if JNI marshalling fails.
 - Test hooks (`debug` or `test-hooks` feature; `ENOSYS` unless `APPINE_TEST_HOOKS=1`): `what` 1–14
-  injects immediate panic (1), inaccessible page mapping (`mm.break_page` + `tlb_flush`, 2),
+  injects immediate panic (1), inaccessible page mapping (`mm.break_page`, which demotes any
+  active Direct Arena in `kernel/mm` so accesses go through soft-MMU rather than the mirrored
+  window, + `tlb_flush`, 2),
   one-shot `Trap::{Exit, Start, Timers, HostCall, Finish(addr != 0), Fast, FutexWait, ThreadStart}`
   (3–7, 9–10, 13; case 6 also calls `request_wake()` and `wake_all_consoles()` so lock-free
   `TtyOutput::read_blocking` callers observe `host_call_armed()`), panic inside `Cx::unlocked`
@@ -139,6 +143,7 @@ lock-free console panic checks (`kernel/tty`); host polling, in-tab messages, an
 - `kernel/process`: `Shared::{lock, hold, stall, wake_all_consoles}`, `Kernel`, `ThreadGroup`,
   `Task`, `bkl_held`, `request_wake`.
 - `kernel/signal`: `klog::printk`, `stub::top`, `signal::group_exit`.
+- `kernel/mm`: `Mm::break_page` (test hook 2, demoting any active Direct Arena before `tlb_flush`).
 - `kernel/time`: `itimer::clock_jumped` (test hook 11); `kernel/procfs`: `pseudo::comm_str`.
 - `hal` / `std`: `appine_hal::{gettid, thread_activity}`, `std::panic`, `std::thread`.
 

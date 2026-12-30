@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/mmu"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Soft-MMU decisions made before kernel/mmu was split from kernel/mm keep their `kernel/mm` tags and live in `.agents/decisions/kernel/mm.md`: D1, D13, D16, D39 and the page-table half of D4.
 
@@ -138,6 +138,118 @@
 - **Watch out**: Off-BKL callers in `kernel/dbt-cache` that still use `block_count()` for threshold checks continue scanning `flushed_items` whenever `flushed_live > 0`.
 - **Source**: a29abb26
 
+### D35: `ensure_arena_mirrored_for` promotes eligible written non-memfd `PrivateFile` VMAs on demand
+
+- **What**: Extend `ensure_arena_mirrored` to `ensure_arena_mirrored_for(&mut self, addr, need, current)` to promote eligible written non-memfd `PrivateFile` VMAs (no `io_write_pins`, quiescing siblings via `quiesce_except(current)` when writable and multi-threaded) via `unshare(s)`, then run `sync_except` and `cpu.tlb_flush()` in `task.rs` when `needs_sync()`.
+- **Why**: Writable ELF `PT_LOAD` segments whose initial `mmap` exceeded `WRITABLE_FILE_MEMFD_MAX` due to a large `.bss` tail (e.g. `libscudo.so`'s `512 MiB` `.bss`) skipped eager `memfd` materialization and stayed unmirrorable after `MAP_FIXED` shrinking, causing ~`450k` `SIGSEGV`s/s.
+- **Tradeoffs**: Adds one `unshare`, `quiesce_except`, and TLB flush on the first Direct Arena fault to an eligible written non-memfd `PrivateFile` VMA (also mirroring `write_force`-patched RO file pages coherently).
+- **Watch out**: Written non-memfd `PrivateFile` VMAs whose shrunk slice still exceeds `WRITABLE_FILE_MEMFD_MAX` (`64 MiB`) stay unmirrorable and fall back to Tier 0 single-stepping.
+- **Source**: b3dfd8dd
+
+### D36: `Generations::arena` reloads `(ARENA_BASE, ARENA_MASK)` in place on elastic Direct Arena growth
+
+- **What**: Add `Mm::arena_generation`/`Generations::arena`, create Tier 2 spaces via `DbtSpace::new(exe, self.dbt_regs.with_arena())` while keeping `direct_arenas: Option<Rc<RefCell<ArenaOwners>>>` on `Mm`, publish `arena_generation` (`SeqCst`) before `quiesce_except(None)` in `ensure_arena_covers`, preserve admitted `FilePages` write rights in `arena_mirror_all_vmas()`, and reload `Dbt::set_arena(base, size)` in place in `task.rs`.
+- **Why**: Elastic buddy-pool growth needed to relocate `(ARENA_BASE, ARENA_MASK)` across live threads without dropping `CodeSpace` or invalidating Tier 2 JIT translations.
+- **Tradeoffs**: Adds one relaxed load (`generations.arena`) to the `!in_guest` header and a brief BKL read on rare (`<= 3` per process) growth transitions, leaving `DbtSpace::new_with_arena` only for engine tests.
+- **Watch out**: Every `task::run` attach path (`startup`, `NativeExit::ToDbt`, `now.2 != seen.2`, `Flow::Exec`) must capture `seen.3` (`arena`) inside the same BKL hold as `space_of(&k)` to avoid stale window bounds.
+- **Source**: 8351a7f3
+
+### D37: `CodeGroup` partitions by `(exe_inode, regs)` to share Tier 2 code spaces via unified attach/detach
+
+- **What**: Add `regs: DbtRegs` to `CodeGroup`, filter `join_group`/`found_group` by `(key, regs)`, route Tier 1 and Tier 2 through unified `Mm::attach_code_space(groups, self.effective_dbt_regs())` and `Mm::detach_code_space()` (keeping shared tag-0 translations for surviving peers while retiring `private_only` tags), and add `Generations::arena_activity`.
+- **Why**: Tier 2 previously bypassed `CodeGroup`, duplicating JIT CPU and W^X memory across multi-process workloads and missing shared `memops` and `GNU_RELRO` folding.
+- **Tradeoffs**: Re-attaching after eviction or promotion re-runs `sync_memops`/`sync_ro_sources` once, and `CodeGroup::MAX_GROUPS_PER_KEY` (`4`) applies independently per `(exe_inode, regs)`.
+- **Watch out**: Any `Mm` path swapping `direct_arena` or `code_space` without calling `detach_code_space` would leak `CodeGroup::members` or `claims`.
+- **Source**: 69b27513
+
+### D38: Lazy fork-child Tier 2 promotion unifies with `try_promote_direct_arena` and preserves RO borrowed mirrors
+
+- **What**: Extend `needs_arena_promotion_check` and `is_ready_for_arena_promotion` for `arena_promotable` spaces (`exits >= FORK_PROMOTE_EXITS` or age `>= 20 ms` with `cpu_ns >= FORK_PROMOTE_CPU_NS`), flip `direct_arena_eligible = true`/`arena_promotable = false` in `try_promote_direct_arena` after `quiesce_except` and `detach_code_space`, clear `arena_promotable` in `release_direct_arena(true)`, and preserve RO borrowed mirrors across `arena_mirror_vma_range`/`arena_protect_vma`.
+- **Why**: Promoting a forked child from Tier 1 to Tier 2 must detach its Tier 1 `CodeSpace` and join the parent's Tier 2 `CodeGroup` without racing guest execution or stale TLBs.
+- **Tradeoffs**: Each thread of a promoted child takes one `space_generation` reload to switch from Tier 1 `Dbt` to the shared Tier 2 `CodeGroup`.
+- **Watch out**: Keep initial Tier 2 lease acquisition in `Mm::code_space_with_arenas` gated on `direct_arena_eligible` (not `arena_promotable`) so short-lived fork children stay on Tier 1.
+- **Source**: 8e723fcd
+
+### D39: Tier 2 `DbtSpace` hooks participate in `.dbt` disk caching using `cs.space.regs()`
+
+- **What**: Lift `!regs.uses_arena()` / `!cs.space.uses_arena()` early returns across `Mm::{attach_code_space, persist_after_unlock, live_disk_persist_snapshot, record_disk_sources, found_group, sync_ro_sources}` and pass `cs.space.regs()` uniformly in `detach_code_space`, `live_disk_persist_snapshot`, `take_disk_loads`, and `sync_ro_sources` (`prewarm_relro_sources`).
+- **Why**: Temporary Phase 3 guards kept Tier 2 out of persistent `.dbt` templates, and several hooks passed `self.dbt_regs` instead of the attached `CodeSpace`'s actual register profile.
+- **Tradeoffs**: Mixed Tier 1/Tier 2 workloads persist distinct `.dbt` files per `DbtRegs` profile in the shared disk-cache budget (suppressed for promotion-pending fork children in D45).
+- **Watch out**: Keep Tier 2 canonical `.so` placement stable so monolithic libraries (`libxul.so`, Mesa) do not split `CodeGroup`s or churn `relro.hash` keys.
+- **Source**: 96e96267
+
+### D40: `ArenaMirrorStatus::OutOfMemory` cleanly demotes VMA-starved Direct Arena tasks to Tier 1
+
+- **What**: Return `ArenaMirrorStatus::{Mirrored, Skipped, OutOfMemory}` from `arena_mirror_{vma,present,borrowed}_range`, thread `current: Option<&Arc<TaskSync>>` through `release_direct_arena`/`demote_direct_arena_on_enomem`/`install_direct_arena`/`arena_mirror_all_vmas`, centralize `ensure_arena_mirrored_for` teardown in `finish_arena_mirror` (demoting and returning `ArenaMirrorOutcome::NotArena` on `OutOfMemory`), and return `false` from `try_promote_direct_arena` if initial mirroring demotes.
+- **Why**: Mirroring, demand fault recovery, and lazy promotion needed to separate persistent host `ENOMEM` from unmirrorable backing so VMA-starved tasks switch cleanly to Tier 1 without trap storms or leaked leases.
+- **Tradeoffs**: `&self` `fault_range` callers still perform best-effort relief without `&mut self` demotion, deferring final demotion to `ensure_arena_mirrored_for` or the next guest access.
+- **Watch out**: Non-`ENOMEM` host errors on `mirror_fd` still map to `ArenaMirrorStatus::Skipped` (`Unmirrorable`, Tier 0 single-stepping) and should be monitored on Android OEM kernels.
+- **Source**: 1c1a8948
+
+### D41: `prefill_ro_sources` walks coalesced sub-VMAs and `move_range` flags `ro_changed` on deferred RELRO moves
+
+- **What**: Walk `self.vmas.range(first..s_end)` in `Mm::prefill_ro_sources` to prefill every non-exec `is_ro_source` sub-VMA when `eager > EAGER_MAX`, `s.len > EAGER_MAX`, or `is_relro_ro`, and set `self.ro_changed = true` in `Mm::move_range` whenever `!self.deferred_relro_spans.is_empty()` and a writable `PrivateFile` VMA moves.
+- **Why**: `prefill_ro_sources` previously inspected only the head VMA at `s.start` (skipping trailing coalesced `.rodata` sub-VMAs), and `move_range` missed ungrouped warm-pool `deferred_relro_spans`.
+- **Tradeoffs**: Small non-exec `.rodata` sub-VMAs next to `> EAGER_MAX` `.text` run one idempotent `fill_shared` pass before latching `v.ro_prefilled = true`, and moving any writable `PrivateFile` VMA while `deferred_relro_spans` is non-empty triggers one `sync_ro_sources` check.
+- **Watch out**: Keep `fill_shared` clamped to `v.eager_len().min(v.len)` so `SIGBUS` past EOF is preserved and existing PTEs stay untouched.
+- **Source**: 0ce687d0
+
+### D42: `CodeGroup` isolates `vdso_svc` translations with `VDSO_SVC_ID` and excludes both sentinels via `is_vdso_id`
+
+- **What**: Verify `[vdso]` against `self.vdso_image()` in `Mm::exec_source`, tag `vdso_svc` mappings with `CodeGroup::VDSO_SVC_ID` (differing from `VDSO_ID` in `id[4]` so `same_file` keeps them disjoint), exclude both via `CodeGroup::is_vdso_id` in `file_sources()`, and flag `exec_changes.full = true` in `Mm::vdso_syscalls`.
+- **Why**: Processes using `vdso::svc_image()` needed shared vDSO translations in `CodeGroup`s without colliding with host-vDSO spaces or exporting synthetic vDSO entries as file sources.
+- **Tradeoffs**: Adds a second synthetic sentinel constant in `CodeGroup` that every file-source filter must exclude.
+- **Watch out**: Comparing `id == CodeGroup::VDSO_ID` directly instead of `CodeGroup::is_vdso_id` would misclassify `VDSO_SVC_ID`.
+- **Source**: 9fcb60d5
+
+### D43: Non-failable `target_arena_size()` sizes Hybrid Tier 2 leases from accessible non-vDSO VMAs and keeps sparse-high-VA forks promotable
+
+- **What**: Remove `vdso_timens`, `restore_host_vdso()`, and `highest_vma_end()`, make `Mm::target_arena_size() -> u64` size buddy leases from accessible (`prot != 0`) non-foreign/non-`[vdso]` VMAs (returning `MIN_ARENA_SIZE` when `arena_sparse_high_va` holds or any non-vDSO VMA exceeds cap), and keep sparse-high-VA forked children `arena_promotable = true` so they share the parent's Tier 2 `CodeGroup`.
+- **Why**: High-VA native `[vdso]` from `execve` and Hybrid Tier 2 retention of past-cap spaces made `restore_host_vdso()` demotion machinery obsolete and let sparse-high-VA fork families stay on Tier 2.
+- **Tradeoffs**: Simplifies `release_direct_arena`, `code_space_with_arenas`, and `try_promote_direct_arena` while keeping time-namespace `vdso_syscalls()` intact across fork and demotion.
+- **Watch out**: Any future Tier 2-specific vDSO variant must maintain `CodeGroup` `VDSO_ID`/`VDSO_SVC_ID` partitioning.
+- **Source**: 475d63cb, 74c92379
+
+### D44: `SpaceAttachment` reloads `Dbt::set_arena_segs` via `arena_generation` and lazily attaches Layer 2 sparse segments
+
+- **What**: Carry `direct_arena_seg_table_ptr()` in `SpaceAttachment`, reload `Dbt::set_arena_segs(segs_ptr)` alongside `(base, size)` in `task::run` on `arena_generation` changes (bumping on first bind and quiescing siblings on slot edits), lazily attach sparse segments via `ensure_sparse_seg_attached` in `ensure_arena_mirrored_for`, and wire `Backing::Shared` `tmpfs` demand mirroring and `punch_tmpfs` unmirroring.
+- **Why**: Active Direct Arena threads needed live Layer 2 segment-table attachment without detaching `Dbt` or flushing jump caches, while routing unleased/colliding/unmirrorable high-VA accesses to Layer 1 `STUB_ARENA_TLB`.
+- **Tradeoffs**: First-time sparse-segment attachment per segment briefly quiesces sibling threads under the BKL.
+- **Watch out**: Any path releasing or swapping `ArenaLease` must bump `arena_generation`/`space_generation` and quiesce siblings before dropping the pinned `Box<ArenaSegTable>`.
+- **Source**: ac68970a
+
+### D45: `fault_range` mirrors `Backing::Shared` `tmpfs` directly and `skips_tier1_disk_cache` suppresses transient Tier 1 `.dbt` I/O
+
+- **What**: Call `arena_mirror_vma_range` directly in `Mm::fault_range` for newly admitted `Backing::Shared` `tmpfs` pages when `direct_arena.is_some()`, and skip `record_disk_sources`, `persist_after_unlock`, and `live_disk_persist_snapshot` whenever `skips_tier1_disk_cache(uses_arena)` (`!uses_arena && is_fork_promotion_pending()`) is true.
+- **Why**: Shared `tmpfs` faults previously forced `ensure_arena_mirrored_for` to rescan `LEAF_SPAN`, and transient Tier 1 spaces on `arena_promotable` fork children loaded and wrote `48 MiB` of duplicate Tier 1 `.dbt` files before promoting.
+- **Tradeoffs**: Short-lived non-exec fork children that never reach promotion translate their few Tier 1 blocks cold without touching `.dbt` disk images.
+- **Watch out**: A long-lived forked child stuck permanently below the promotion threshold (`256` exits / `20 ms` CPU) would miss Tier 1 `.dbt` reuse.
+- **Source**: 19cfdd87
+
+### D46: `TmpfsFaultSeq` adaptively clusters sequential `Backing::Shared` `tmpfs` faults (`16–512 KiB`) under generous quota
+
+- **What**: Add `TmpfsFaultSeq` to `FilePages::admit` so guest faults (`demand == PAGE_SIZE`) on `Backing::Shared` `tmpfs` stay `4 KiB` for the first four sequential faults (and permanently when `< 1024` free pages), then ramp `16 -> 32 -> 64 -> 128 -> 256 -> 512 KiB` while updating `fill_shared`, `protect_shared`, and `arena_mirror_vma_range` per cluster.
+- **Why**: Passing `demand = 4 KiB` on multi-megabyte Wayland SHM and `/dev/shm` Mojo buffers triggered ~`30k` `PageFault`s on VS Code startup and ~`33k` during settle across Tier 1 and Tier 2.
+- **Tradeoffs**: On mounts with `>= 4 MiB` free quota, faulting five or more sequential pages of a sparse `MAP_SHARED` file can pre-instantiate up to the next cluster in `st_blocks` and `SEEK_DATA`.
+- **Watch out**: Any future test expecting exact single-page granularity after five or more sequential faults on a generous-quota tmpfs mount will observe clustered pages.
+- **Source**: e81b64de
+
+### D47: `Mm::promote_anon_to_memfd` prefers `alloc_seg_memfd_at` before falling back to `MEMFD_SLAB_POOL`
+
+- **What**: Route `Mm::promote_anon_to_memfd` through `self.alloc_seg_memfd_at(s, host_len)` before falling back to `direct_arena::alloc_memfd_region_pooled(host_len)`.
+- **Why**: On-demand promotion of inherited non-`memfd` anonymous VMAs inside high-VA sparse segments previously drew from `MEMFD_SLAB_POOL` and fragmented unified `SparseSegLease` host VMAs.
+- **Tradeoffs**: Incurs no penalty when ineligible, occupied, or at the global cap because `alloc_seg_memfd_at` returns `None` cleanly.
+- **Watch out**: Preserves the same `SegMemfd` 1:1 occupancy and `UnifiedSegMap::non_unified` fallback invariants as `new_anonymous_for_mm_at` (`kernel/mm` D90).
+- **Source**: 1ce540eb
+
+### D48: `Mm::sync_ro_sources` publishes `.rodata` on sole-member/ungrouped spaces during `still_writable` and on empty `ro_sources()`
+
+- **What**: Update `Mm::sync_ro_sources` to prefill and call `set_ro_sources` on sole-member or ungrouped spaces while `deferred_relro_spans` are still writable and whenever `*group_ro != ro || ro.is_empty()`.
+- **Why**: Returning early while `deferred_relro_spans` remained writable at `attach_code_space` skipped `set_ro_sources` and left `ro_pool_stale` set until `dbt_recheck`.
+- **Tradeoffs**: Multi-member `CodeGroup` joins still wait for `GNU_RELRO` read-only protection before replacing shared `group.ro_ranges`.
+- **Watch out**: `ro_pool_stale` remains as a safety fallback if any future space bypasses `sync_ro_sources`.
+- **Source**: 7e1ac748
+
 ## Superseded
 
 - ~~128 MiB / 256-file DBT disk cache budget (D16 in part, b661cf60)~~ → replaced by **D19** in dd20574e (2026-12-03)
@@ -145,3 +257,5 @@
 - ~~Placing `core/kernel/src/dbt_cache.rs` under `kernel/mmu` (D16 in part, b661cf60)~~ → replaced by **D22** and `kernel/dbt-cache` **D1** in f89d75eb (2026-12-04)
 - ~~D22 ownership of the C radix page table (`mmu.c`), per-CPU TLB/STLB/itlb (`cpu.c`, `interp.c`), `Mmu` wrapper, and `tests/mmu.rs` in `kernel/mmu` (f89d75eb)~~ → replaced by **D22** and `engine/mmu` **D1** in f4140be4 (2026-12-16)
 - ~~Counting anonymous/JIT `private` executable reservations in `CodeGroup::admit_or_demote`'s `member_total_bytes` retention gate (D25 in part, 38578d5c)~~ → replaced by **D33** in 6488cfa0 (2026-12-21)
+- ~~Keeping Tier 2 out of the `.dbt` disk cache until Phase 5 (D37 in part, 69b27513)~~ → replaced by **D39** in 96e96267 (2026-12-27)
+- ~~`vdso_timens`, `restore_host_vdso()`, and past-cap demotion in `target_arena_size()` (475d63cb)~~ → replaced by **D43** in 74c92379 (2026-12-28)

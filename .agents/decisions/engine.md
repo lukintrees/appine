@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D18 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D18 were seeded by hand from the retired design
 > doc §4 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -153,6 +153,46 @@
 - **Watch out**: On hosts lacking ECV only the undefined-instruction branch of `ecv_follows_the_feature_set` executes; verify the read branch on ECV-capable hardware.
 - **Source**: 31d9e0b2
 
+### D38: `try_recover_arena_sigsegv` unifies ucontext state restoration, reads memop guest PCs via `memcpy`, and preserves `excl_size` on `STEP_TIER0` handoffs
+
+- **What**: `core/engine/src/c/guard.c` extracts `save_arena_ucontext_state` to unify GPR/SP/NZCV/FPSIMD/PC restoration across `memop_ranges`, standard, and `ARENA_FAULT_FAST_LOOP` paths (applying `fx != NULL` pin/unshift fixups afterward), copies the 4-byte-aligned embedded guest PC at `dbt_site - 8` with `memcpy`, preserves `cpu->excl_size` on `memop_ranges` `APPINE_ARENA_RECOVER_STEP_TIER0` handoffs, and returns `APPINE_ARENA_RECOVER_NONE` directly when a matched `memop_ranges` entry fails `dbt_site` validation.
+- **Why**: Direct dereference of 4-byte-aligned `dbt_site - 8` caused C17 unaligned-pointer UB, clearing `excl_size` on memop `STEP_TIER0` handoffs diverged from Tier 0 architectural fault semantics, and three recovery paths duplicated async-signal-safe register restoration loops.
+- **Tradeoffs**: Returns `APPINE_ARENA_RECOVER_NONE` immediately on invalid `dbt_site` instead of falling through to binary search, with zero runtime cost (`memcpy` lowers to a single unaligned AArch64 load).
+- **Watch out**: Keep `save_arena_ucontext_state` strictly async-signal-safe and verify `LDXR`/`STXR` reservation preservation across `PROT_READ` self-copy memop recovery on Linux arm64.
+- **Source**: 850529e1, e15b0232, 512cbbaa
+
+### D39: `try_recover_arena_sigsegv` leaves `cpu->excl_size` intact so `appine_dbt_run` clears it only on architectural faults
+
+- **What**: `core/engine/src/c/guard.c` removes `cpu->excl_size = 0` from `try_recover_arena_sigsegv`, delegating architectural exclusive-reservation clearing to `appine_dbt_run` after soft-MMU lookup fails.
+- **Why**: Unconditionally clearing `cpu->excl_size` in the signal handler broke `LDXR`/`STXR` atomics on soft-MMU-mapped unmirrorable Direct Arena VMAs by forcing every replayed `STXR` to fail in a livelock.
+- **Tradeoffs**: Relies on `appine_dbt_run` rather than the signal handler alone to clear `excl_size` on genuine Direct Arena page faults.
+- **Watch out**: Any future direct caller of `appine_guard_run_arena` outside `appine_dbt_run` must replicate the soft-MMU translation check before surfacing an architectural fault.
+- **Source**: b3dfd8dd
+
+### D40: `appine_guard_run_arena` tracks per-thread dynamic `(arena_base, arena_size)` bounds and drops fixed 32 GiB engine constants
+
+- **What**: `core/engine/src/c/internal.h` and `guard.c` remove `arena_base`/`arena_size` from shared `struct appine_arena_guard_ctx` along with legacy `APPINE_DIRECT_ARENA_BITS` and `APPINE_DIRECT_ARENA_SIZE` (validating `APPINE_DIRECT_ARENA_MIN_SIZE` directly against `APPINE_DIRECT_ARENA_GUARD` and `1 << APPINE_VA_BITS`), passing per-thread `(arena_base, arena_size)` into `appine_guard_run_arena` and caching them on `struct guard` for `si_addr` validation.
+- **Why**: Threads sharing one Direct Arena `DbtSpace` or relocating windows live need independent `[arena_base, arena_base + arena_size)` fault-recovery bounds without mutating shared `d->arena_ctx` or retaining dead 32 GiB macros.
+- **Tradeoffs**: Widens `appine_guard_run_arena`'s internal C signature and adds two `uint64_t` cache checks on entry while eliminating fixed-size defaults from shared engine headers.
+- **Watch out**: Every caller of `appine_guard_run_arena` with `arena != NULL` must supply matching non-zero `(arena_base, arena_size)` so `try_recover_arena_sigsegv` does not reject faults as `APPINE_ARENA_RECOVER_NONE`.
+- **Source**: 3b4f86a3, 030a946d
+
+### D41: `struct appine_cpu` holds `dbt_arena_segs` before `tlb` pointing to a 256-slot sparse segment table with sorted reverse lookup
+
+- **What**: `engine.h`, `cpu.c`, `guard.c`, and `lib.rs` place `const struct appine_arena_seg_table *dbt_arena_segs` before `tlb` while relocating `orig_x0` into pre-`stlb` alignment padding (preserving `TLB_OFF == 480`, `STLB_OFF == 143360`, and `sizeof(appine_cpu) == 176128`), define a 256-slot `appine_arena_seg_table` (`APPINE_ARENA_SEG_BITS = 8`, `HASH_SHIFT = 5`, `4 KiB` lookup array + sorted `rev[256]`), and recover sparse-segment faults asynchronously via `find_arena_seg_rev`.
+- **Why**: Direct Arena Layer 2 probes needed a single-load, NULL-free segment-table pointer within `ldp`/`ldr` offset range before `tlb`, async-signal-safe fault translation in `guard.c`, and 256 direct-mapped slots to eliminate hash collisions observed at 128 slots on VS Code.
+- **Tradeoffs**: Adds one pointer load on Window 0 misses, an `O(log active)` binary search in `guard.c` on sparse-segment faults, and `~8 KiB` per process (double the initial 128-slot table), invalidating prior 128-slot `.dbt` caches via `appine_dbt_cache_fingerprint`.
+- **Watch out**: Mutate `appine_arena_seg_table` only while sibling threads are quiesced so signal handlers never observe torn `slots[]`/`rev[]` entries, and note that two `128 MiB` segments separated by an exact `1 TiB` multiple still collide into Layer 1 Soft-TLB.
+- **Source**: ac68970a, e81b64de
+
+### D42: `struct appine_arena_fast_fixup` widens to 40 B with `shift_slot[16]` for direct `cpu->dbt_groups[]` fault unshifting
+
+- **What**: `core/engine/src/c/internal.h` and `guard.c` extend `struct appine_arena_fast_fixup` from 24 B to 40 B with packed 4-bit `shift_slot[ARENA_FAST_FIXUP_SHIFT_BYTES]` (`ARENA_FAST_FIXUP_MAX_SLOTS = 7`), delete `find_arena_unshift_delta`, and unshift every bit in `fx->shifted_mask` via `cpu->dbt_groups[arena_fast_fixup_slot(fx, r)]` inside `try_recover_arena_sigsegv`.
+- **Why**: Reverse-looking up shifted host pointers in `find_arena_unshift_delta` misidentified adjacent `SegChunk` slots or raised `APPINE_EXIT_HOST_FAULT` whenever an `M_REG` base register lay outside the `128 MiB` segment of its accessed address.
+- **Tradeoffs**: Adds 16 B per `appine_arena_fast_fixup` entry, growing demand-paged `ARENA_FAST_FIXUP_BYTES` virtual reservation from `1.5 MiB` to `2.5 MiB` and fast-loop metadata in templates and `.dbt` files by 16 B per fixup.
+- **Watch out**: `cpu->dbt_groups[0..fl->nptrs - 1]` must remain untouched throughout the fast-loop body until `emit_fast_epilogue` so `guard.c` always reads the exact root addends on mid-loop faults.
+- **Source**: fabccdb4
+
 ## Superseded
 
 - ~~Every FPCR write exits to Tier 0 in 16914003~~ → narrowed by **D25** in 8bc0e63b (2026-11-17).
@@ -161,3 +201,6 @@
 - ~~Combined Tier 0 and Tier 1 ownership in engine (D19, f9edf81)~~ → replaced by **D19** and engine/dbt **D1** in e4d7bbe5 (2026-11-22).
 - ~~Per-reset and per-reuse `MADV_DONTNEED` jump-cache tail discard in `engine/dbt` 3e3e36d4~~ → replaced by **D33** in 58058865 (2026-12-03, cross-module predecessor in `.agents/decisions/engine/dbt.md`).
 - ~~`engine` boundary referencing `kernel/mmu` and monolithic `engine/dbt` in **D19** (e4d7bbe5)~~ → updated by **D19** in f4140be4 (2026-12-16, implicit boundary refinement).
+- ~~Unconditional `cpu->excl_size = 0` on in-arena `SIGSEGV` in `try_recover_arena_sigsegv` (179a4d27)~~ → replaced by **D39** in b3dfd8dd (2026-12-27; untagged predecessor commit).
+- ~~`find_arena_unshift_delta` reverse-lookup fast-loop register unshifting in ac68970a~~ → replaced by **D42** in fabccdb4 (2026-12-28).
+- ~~128-slot `appine_arena_seg_table` (`APPINE_ARENA_SEG_BITS = 7`, `rev[128]`) in ac68970a~~ → widened by **D41** in e81b64de (2026-12-28, implicit refinement).

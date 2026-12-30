@@ -309,6 +309,289 @@ static uint32_t *emit_refill(struct xlate *x, bool write)
     return entry;
 }
 
+/* Mode bits carried inside `emit_arena_tlb_slow` (in T2 on entry, x0 on hit path, x7 on refill). */
+#define ARENA_TLB_MODE_WRITE_BIT 0u
+#define ARENA_TLB_MODE_EXT_BIT 1u
+
+/* Decode `base_reg` from `meta0` (`[T1, #0]`) and load the live host register into `T0` via a
+ * 32-entry (64-word) jump table. Leaves `w0 = meta0` and preserves `T0` when `base_reg == T0`. */
+static void emit_arena_tlb_load_base(struct xlate *x, size_t x0)
+{
+    emit(x, enc_ldr_w(0, T1, 0)); /* w0 = meta0 */
+    emit(x, enc_ubfx(2, 0, ARENA_TLB_BASE_SHIFT, ARENA_TLB_BASE_BITS));
+    emit(x, enc_adr(1, 12)); /* reg_table starts 3 words (12 B) ahead */
+    emit(x, enc_add_lsl(1, 1, 2, 3));
+    emit(x, enc_br(1));
+
+    uint32_t *got_base_branches[32] = {0};
+    for (unsigned r = 0; r < 32; r++) {
+        if (r < 3) {
+            emit(x, enc_ldr_x(T0, CTX, x0 + 8u * r));
+            got_base_branches[r] = here(x);
+            emit(x, enc_b(0));
+        } else if (r == T0) {
+            got_base_branches[r] = here(x);
+            emit(x, enc_b(0));
+            emit(x, enc_nop());
+        } else if (r == T1 || r == T2 || r == 31) {
+            emit(x, 0xd4200000u); /* BRK #0 (unreachable) */
+            emit(x, enc_nop());
+        } else {
+            emit(x, enc_mov(T0, r));
+            got_base_branches[r] = here(x);
+            emit(x, enc_b(0));
+        }
+    }
+    uint32_t *got_base = here(x);
+    for (unsigned r = 0; r < 32; r++) {
+        if (got_base_branches[r])
+            patch_branch(x->wdelta, got_base_branches[r], got_base);
+    }
+}
+
+/* Decode the signed stub offset into `x1` and finalize `x0 = mode` (`bit 0 = write`, `bit 1 = ext`)
+ * from `w0 = meta0` and `T2 = initial mode (0/1/2)`. Frees `T2` for the Soft-TLB addend. */
+static void emit_arena_tlb_decode_off(struct xlate *x)
+{
+    emit(x, enc_mov(2, 0));  /* w2 = meta0 */
+    emit(x, enc_mov(0, T2)); /* x0 = mode */
+    uint32_t *is_ext = here(x);
+    emit(x, enc_tbnz(0, ARENA_TLB_MODE_EXT_BIT));
+
+    /* Compact: 12-bit signed offset = meta0[31:30] : meta1[9:0] */
+    emit(x, enc_ldr_w(1, T1, 4));
+    emit(x, enc_and_low(1, 1, ARENA_TLB_OFF_LO_BITS));
+    emit(x, enc_ubfx(2, 2, ARENA_TLB_OFF_HI_SHIFT, 2));
+    emit(x, enc_orr_lsl(1, 1, 2, ARENA_TLB_OFF_LO_BITS));
+    emit(x, enc_sbfx(1, 1, 0, ARENA_TLB_COMPACT_OFF_BITS));
+    uint32_t *have_off_compact = here(x);
+    emit(x, enc_b(0));
+
+    /* Extended: meta0[30] = write, meta0[31] = has_offset, [T1+12] = int32 offset */
+    patch_branch(x->wdelta, is_ext, here(x));
+    emit(x, enc_ubfx(1, 2, ARENA_TLB_EXT_WRITE_BIT, 1));
+    emit(x, enc_orr_reg(0, 0, 1)); /* x0 = 2 | write */
+    emit(x, enc_movz(1, 0, 0));
+    uint32_t *ext_off0 = here(x);
+    emit(x, enc_tbz(2, ARENA_TLB_EXT_HAS_OFF_BIT));
+    emit(x, enc_ldr_w(1, T1, 12));
+    emit(x, enc_sbfx(1, 1, 0, 32));
+
+    uint32_t *have_off = here(x);
+    patch_branch(x->wdelta, have_off_compact, have_off);
+    patch_branch(x->wdelta, ext_off0, have_off);
+}
+
+/* Emit the Soft-TLB miss refill + cross-page probe body for `write` inside `emit_arena_tlb_slow`.
+ * Entry: x0..x7 saved in cpu->x[0..7], T0 = base (untouched), T1 = &meta0 (untouched),
+ *        x6 = addr (base + offset), x7 = mode (bit 0 = write, bit 1 = is_ext).
+ * On success: sets T2 = addend and branches through `done_b[0..1]` (patched to `refill_done`).
+ * On failure: appends failing branches to `f` (patched to `fail`). */
+static void emit_arena_tlb_refill_body(struct xlate *x, bool write, struct refill_fails *f,
+                                       uint32_t *done_b[2])
+{
+    emit(x, enc_ldr_w(0, CTX, offsetof(struct appine_cpu, nwatch)));
+    emit_to_fail(x, f, enc_cbnz_x(0));
+    emit(x, enc_ldr_w(3, T1, 0));
+    emit(x, enc_ubfx(3, 3, 0, ARENA_TLB_BYTES_BITS));
+    emit(x, enc_add_lsl(3, 6, 3, 0)); /* x3 = last = addr + (bytes - 1) */
+    emit(x, enc_orr_reg(0, 6, 3));
+    emit(x, enc_ubfx(0, 0, APPINE_VA_BITS, DATA_TAG_SHIFT - APPINE_VA_BITS));
+    emit_to_fail(x, f, enc_cbnz_x(0));
+    emit(x, enc_eor_lsr(0, 6, 3, 0));
+    emit(x, enc_ubfx(0, 0, APPINE_PAGE_SHIFT, 64 - APPINE_PAGE_SHIFT));
+    uint32_t *cross = here(x);
+    emit(x, enc_cbnz_x(0));
+
+    emit_fill(x, 6, write, f);
+    emit(x, enc_mov(T2, 2));
+    done_b[0] = here(x);
+    emit(x, enc_b(0));
+
+    /* Cross-page: x1, x2 = the two pages' addends */
+    uint32_t *probe = here(x);
+    patch_branch(x->wdelta, cross, probe);
+    uint32_t *miss[2];
+    miss[0] = emit_probe(x, 6, 1, write);
+    miss[1] = emit_probe(x, 3, 2, write);
+    emit(x, enc_sub_reg(0, 2, 1));
+    emit_to_fail(x, f, enc_cbnz_x(0));
+    emit(x, enc_mov(T2, 1));
+    done_b[1] = here(x);
+    emit(x, enc_b(0));
+    for (unsigned i = 0; i < 2; i++) {
+        patch_branch(x->wdelta, miss[i], here(x));
+        emit_fill(x, i ? 3 : 6, write, f);
+        emit(x, enc_b((intptr_t)probe - (intptr_t)here(x)));
+    }
+}
+
+/* Reconstruct faulting guest pc -> T0 and exit reason -> T2, restore x0..x7, and jump to d->exit. */
+static void emit_arena_tlb_fail(struct xlate *x, struct appine_dbt *d, size_t x0,
+                                const struct refill_fails *f_rd, const struct refill_fails *f_wr)
+{
+    uint32_t *fail = here(x);
+    for (unsigned i = 0; i < f_rd->n; i++)
+        patch_branch(x->wdelta, f_rd->site[i], fail);
+    for (unsigned i = 0; i < f_wr->n; i++)
+        patch_branch(x->wdelta, f_wr->site[i], fail);
+
+    uint32_t *fail_ext = here(x);
+    emit(x, enc_tbnz(7, ARENA_TLB_MODE_EXT_BIT));
+    /* Compact pc: *(uint64_t *)(T1 - 4 * pc_pool_back) + 4 * rel_pc_words */
+    emit(x, enc_ldr_w(0, T1, 4));
+    emit(x, enc_ubfx(1, 0, ARENA_TLB_PCPOOL_SHIFT, ARENA_TLB_PCPOOL_BITS));
+    emit(x, enc_sub_lsl(1, T1, 1, 2));
+    emit(x, enc_ldr_x(T0, 1, 0));
+    emit(x, enc_ubfx(0, 0, ARENA_TLB_RELPC_SHIFT, ARENA_TLB_RELPC_BITS));
+    emit(x, enc_add_lsl(T0, T0, 0, 2));
+    uint32_t *fail_got_pc = here(x);
+    emit(x, enc_b(0));
+
+    patch_branch(x->wdelta, fail_ext, here(x));
+    emit(x, enc_ldur_x(T0, T1, 4));
+
+    patch_branch(x->wdelta, fail_got_pc, here(x));
+    emit(x, enc_ldr_w(0, T1, 0));
+    emit(x, enc_movz(T2, R_INTERP, 0));
+    uint32_t *fail_is_interp = here(x);
+    emit(x, enc_tbz(0, ARENA_TLB_FAIL_BIT));
+    emit(x, enc_movz(T2, R_UNGROUP, 0));
+    patch_branch(x->wdelta, fail_is_interp, here(x));
+    emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
+    emit(x, enc_ldp_x(2, 3, CTX, (int)x0 + 16));
+    emit(x, enc_ldp_x(4, 5, CTX, (int)x0 + 32));
+    emit(x, enc_ldp_x(6, 7, CTX, (int)x0 + 48));
+    emit(x, enc_b((intptr_t)d->exit - (intptr_t)here(x)));
+}
+
+/*
+ * Shared Layer 1 Soft-TLB + refill slow path for Direct Arena `STUB_ARENA_TLB`, exposing three
+ * entry points in the center island (reusing TO_REFILL_READ/WRITE which Direct Arena blocks never
+ * use for soft-MMU refills):
+ *   - d->refill[0]  (TO_REFILL_READ) : compact read  (2 metadata words, shared block_pc pool)
+ *   - d->refill[1]  (TO_REFILL_WRITE): compact write (2 metadata words, shared block_pc pool)
+ *   - d->arena_tlb  (TO_ARENA_TLB)   : extended r/w  (3 words if offset == 0, else 4 words)
+ * Entry: T1 = &meta0 (and T0 = base iff base_reg == T0; all other host GPRs live).
+ * Strictly NZCV-free; loads `base` via a 32-entry register table into T0 (never modifying T0
+ * afterward so `pre_t0_live` M_PRE writebacks remain intact), probes/refills Soft-TLB for
+ * `[base + offset, base + offset + bytes - 1]`, computes `T2 = base + addend`, and returns
+ * directly to `s->resume` (or immediately after metadata when `resume_back == 0` for `dst_t1`).
+ */
+static void emit_arena_tlb_slow(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+
+    d->refill[0] = here(x); /* compact read: mode = 0 */
+    emit(x, enc_movz(T2, 0, 0));
+    uint32_t *from_rd = here(x);
+    emit(x, enc_b(0));
+
+    d->refill[1] = here(x); /* compact write: mode = 1 */
+    emit(x, enc_movz(T2, 1u << ARENA_TLB_MODE_WRITE_BIT, 0));
+    uint32_t *from_wr = here(x);
+    emit(x, enc_b(0));
+
+    d->arena_tlb = here(x); /* extended: mode = 2 (write bit loaded from meta0[30]) */
+    emit(x, enc_movz(T2, 1u << ARENA_TLB_MODE_EXT_BIT, 0));
+
+    uint32_t *common = here(x);
+    patch_branch(x->wdelta, from_rd, common);
+    patch_branch(x->wdelta, from_wr, common);
+
+    emit(x, enc_stp_x(0, 1, CTX, (int)x0));
+    emit(x, enc_str_x(2, CTX, x0 + 16));
+    emit_arena_tlb_load_base(x, x0);
+    emit_arena_tlb_decode_off(x);
+
+    /* Fast 4 KiB Soft-TLB probe over [addr, addr + bytes - 1] */
+    emit(x, enc_add_lsl(1, T0, 1, 0)); /* x1 = addr = base + offset */
+    emit(x, enc_ldr_w(2, T1, 0));
+    emit(x, enc_ubfx(2, 2, 0, ARENA_TLB_BYTES_BITS));
+    emit(x, enc_add_lsl(2, 1, 2, 0)); /* x2 = last = addr + (bytes - 1) */
+    emit(x, enc_ubfx(2, 2, APPINE_PAGE_SHIFT, TLB_BITS));
+    emit(x, enc_add_lsl(2, CTX, 2, 5));
+    uint32_t *is_write = here(x);
+    emit(x, enc_tbnz(0, ARENA_TLB_MODE_WRITE_BIT));
+
+    /* Read Soft-TLB probe */
+    emit(x, enc_ldp_x(2, T2, 2, (int)TLB_OFF));
+    emit(x, enc_eon_lsr(2, 2, 1, APPINE_PAGE_SHIFT));
+    uint32_t *miss_rd = here(x);
+    emit(x, enc_cbnz_x(2));
+    uint32_t *hit_from_rd = here(x);
+    emit(x, enc_b(0));
+
+    /* Write Soft-TLB probe */
+    patch_branch(x->wdelta, is_write, here(x));
+    emit(x, enc_ldp_x(2, T2, 2, (int)TLB_OFF + 16));
+    emit(x, enc_eon_lsr(2, 2, 1, APPINE_PAGE_SHIFT));
+    uint32_t *miss_wr = here(x);
+    emit(x, enc_cbnz_x(2));
+
+    /* Hit / refill success: T2 = addend, T0 = base, T1 = &meta0, x0 = mode */
+    uint32_t *hit = here(x);
+    patch_branch(x->wdelta, hit_from_rd, hit);
+    emit(x, enc_add_lsl(T2, T0, T2, 0)); /* T2 = base + addend */
+    emit(x, enc_ldr_w(1, T1, 0));
+    emit(x, enc_ubfx(2, 1, ARENA_TLB_RESUME_SHIFT, ARENA_TLB_RESUME_BITS));
+    uint32_t *resume_after = here(x);
+    emit(x, enc_cbz_x(2));
+    emit(x, enc_sub_lsl(T1, T1, 2, 2)); /* T1 = &meta0 - 4 * resume_back */
+    uint32_t *do_ret = here(x);
+    emit(x, enc_b(0));
+
+    /* resume_back == 0 (dst_t1 SP stub): resume immediately after stub metadata */
+    patch_branch(x->wdelta, resume_after, here(x));
+    emit(x, enc_add_imm(T1, T1, 8, 0)); /* compact: 2 words */
+    uint32_t *after_compact = here(x);
+    emit(x, enc_tbz(0, ARENA_TLB_MODE_EXT_BIT));
+    emit(x, enc_add_imm(T1, T1, 4, 0)); /* extended off==0: 3 words */
+    uint32_t *after_ext0 = here(x);
+    emit(x, enc_tbz(1, ARENA_TLB_EXT_HAS_OFF_BIT));
+    emit(x, enc_add_imm(T1, T1, 4, 0)); /* extended off!=0: 4 words */
+
+    uint32_t *ret_site = here(x);
+    patch_branch(x->wdelta, do_ret, ret_site);
+    patch_branch(x->wdelta, after_compact, ret_site);
+    patch_branch(x->wdelta, after_ext0, ret_site);
+    emit(x, enc_ldp_x(0, 1, CTX, (int)x0));
+    emit(x, enc_ldr_x(2, CTX, x0 + 16));
+    emit(x, enc_br(T1));
+
+    /* Soft-TLB miss (or cross-page): share x3..x7 save prologue, then dispatch read/write refill */
+    struct refill_fails f_rd = {.n = 0}, f_wr = {.n = 0};
+    uint32_t *done_rd[2] = {0}, *done_wr[2] = {0};
+
+    uint32_t *miss_common = here(x);
+    patch_branch(x->wdelta, miss_rd, miss_common);
+    patch_branch(x->wdelta, miss_wr, miss_common);
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_str_x(7, CTX, x0 + 56));
+    emit(x, enc_mov(6, 1));
+    emit(x, enc_mov(7, 0));
+    uint32_t *miss_is_write = here(x);
+    emit(x, enc_tbnz(7, ARENA_TLB_MODE_WRITE_BIT));
+    emit_arena_tlb_refill_body(x, false, &f_rd, done_rd);
+
+    patch_branch(x->wdelta, miss_is_write, here(x));
+    emit_arena_tlb_refill_body(x, true, &f_wr, done_wr);
+
+    uint32_t *refill_done = here(x);
+    patch_branch(x->wdelta, done_rd[0], refill_done);
+    patch_branch(x->wdelta, done_rd[1], refill_done);
+    patch_branch(x->wdelta, done_wr[0], refill_done);
+    patch_branch(x->wdelta, done_wr[1], refill_done);
+    emit(x, enc_mov(0, 7)); /* restore mode into x0 for .hit */
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(7, CTX, x0 + 56));
+    emit(x, enc_b((intptr_t)hit - (intptr_t)here(x)));
+
+    emit_arena_tlb_fail(x, d, x0, &f_rd, &f_wr);
+}
+
 /* Increment the cpu's dbt_lookup_seq (uses up x1 and x2); see table_lookup */
 static void emit_seq_step(struct xlate *x)
 {
@@ -572,36 +855,34 @@ static void emit_clamp_to_x2(struct xlate *x, unsigned reg)
     patch_branch(x->wdelta, ge, done);
 }
 
-/*
- * In-cache memset (32 <= n <= MEMOP_COPY_SUPER_MAX): X0 = dst, X1 = c, X2 = n, T0 = fallback PC.
- * Validates same-4 KiB-page write TLB hit first, falling back to 2 MiB STLB for cross-4 KiB spans
- * up to 4 KiB; n > 4 KiB goes straight to exec_memop (host libc NEON / DC ZVA). Preserves X0..X30
- * and NZCV.
- */
-static uint32_t *emit_memop_memset(struct xlate *x, struct appine_dbt *d)
+/* Replicate low byte of `src` across all 8 lanes of `dst` (NZCV-free). */
+static void emit_replicate_byte(struct xlate *x, unsigned dst, unsigned src)
 {
-    size_t x0 = offsetof(struct appine_cpu, x);
-    uint32_t *entry = here(x);
-    emit(x, enc_sub_imm(T1, 2, 1, 0)); /* n - 1 */
-    emit(x, enc_ubfx(T2, T1, MEMOP_COPY_SUPER_MAX_SHIFT, 64 - MEMOP_COPY_SUPER_MAX_SHIFT));
-    uint32_t *fail0 = here(x);
-    emit(x, enc_cbnz_x(T2)); /* n == 0 or n > 4096 -> fallback to exec_memop */
-    emit(x, enc_add_lsl(T1, 0, T1, 0)); /* dst + n - 1 */
-    emit(x, enc_ubfx(T1, T1, APPINE_PAGE_SHIFT, TLB_BITS));
-    emit(x, enc_add_lsl(T1, CTX, T1, 5));
-    emit(x, enc_ldp_x(T1, T2, T1, (int)(TLB_OFF + 16))); /* tag_write, addend_write */
-    emit(x, enc_eon_lsr(T1, T1, 0, APPINE_PAGE_SHIFT));
-    uint32_t *try_stlb = here(x);
-    emit(x, enc_cbnz_x(T1));
+    emit(x, enc_and_low(dst, src, 8));
+    emit(x, enc_orr_lsl(dst, dst, dst, 8));
+    emit(x, enc_orr_lsl(dst, dst, dst, 16));
+    emit(x, enc_orr_lsl(dst, dst, dst, 32));
+}
 
-    uint32_t *hit = here(x);
-    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_and_low(3, 1, 8));
-    emit(x, enc_orr_lsl(3, 3, 3, 8));
-    emit(x, enc_orr_lsl(3, 3, 3, 16));
-    emit(x, enc_orr_lsl(3, 3, 3, 32));
-    emit(x, enc_add_lsl(T1, T2, 0, 0)); /* host_dst */
-    emit(x, enc_add_lsl(T2, T1, 2, 0)); /* host_end */
+/* Given a non-zero byte-difference/NUL mask in `mask_reg`, extract the signed difference of the
+ * lowest marked byte between x5 and x6 into x0 (clobbers mask_reg, x5, x6; NZCV-free). */
+static void emit_memop_word_diff(struct xlate *x, unsigned mask_reg)
+{
+    emit(x, enc_rbit_x(mask_reg, mask_reg));
+    emit(x, enc_clz_x(mask_reg, mask_reg));
+    emit(x, enc_and_clear_low(mask_reg, mask_reg, 3));
+    emit(x, enc_lsrv(5, 5, mask_reg));
+    emit(x, enc_lsrv(6, 6, mask_reg));
+    emit(x, enc_and_low(5, 5, 8));
+    emit(x, enc_and_low(6, 6, 8));
+    emit(x, enc_sub_reg(0, 5, 6));
+}
+
+/* Shared in-cache memset body (32 <= n <= MEMOP_COPY_SUPER_MAX): expects T1 = host_dst,
+ * T2 = host_end, x1 = fill byte, x2 = n; clobbers x3, x4, T1, T2; preserves NZCV. */
+static void emit_memop_memset_body(struct xlate *x)
+{
+    emit_replicate_byte(x, 3, 1);
     /* Overlapping final 32 bytes (safe for all n >= 32) */
     emit(x, enc_stp_x(3, 3, T2, -32));
     emit(x, enc_stp_x(3, 3, T2, -16));
@@ -625,61 +906,13 @@ static uint32_t *emit_memop_memset(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_stp_x(3, 3, T1, 0));
     emit(x, enc_stp_x(3, 3, T1, 16));
     patch_branch(x->wdelta, no32, here(x));
-    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
-
-    /* 4 KiB TLB miss or cross-4 KiB span with 1 <= n <= 4096: probe 2 MiB STLB */
-    patch_branch(x->wdelta, try_stlb, here(x));
-    emit(x, enc_sub_imm(T1, 2, 1, 0));
-    uint32_t *fail1 = emit_memop_stlb_span(x, 0, true);
-    emit(x, enc_b((intptr_t)hit - (intptr_t)here(x)));
-
-    uint32_t *fail = here(x);
-    patch_branch(x->wdelta, fail0, fail);
-    patch_branch(x->wdelta, fail1, fail);
-    emit(x, enc_br(T0));
-    return entry;
 }
 
-/*
- * In-cache memcpy/memmove (32 <= n <= MEMOP_COPY_SUPER_MAX): X0 = dst, X1 = src, X2 = n,
- * T0 = fallback PC. Probes 4 KiB TLB first, falling back to 2 MiB STLB for cross-4 KiB spans up
- * to 4 KiB; n > 4 KiB goes straight to exec_memop (host libc NEON). Overlap-safe for both forward
- * and backward moves, including shared-page host aliases. Preserves X0..X30 and NZCV.
- */
-static uint32_t *emit_memop_memmove(struct xlate *x, struct appine_dbt *d)
+/* Shared overlap-safe memmove body (32 <= n <= MEMOP_COPY_SUPER_MAX): expects x3 = host_dst,
+ * x4 = host_src, x2 = n; clobbers x3..x6, T0..T2; preserves NZCV. */
+static void emit_memop_memmove_body(struct xlate *x)
 {
-    size_t x0 = offsetof(struct appine_cpu, x);
-    uint32_t *entry = here(x);
-    emit(x, enc_sub_imm(T1, 2, 1, 0));
-    emit(x, enc_ubfx(T2, T1, MEMOP_COPY_SUPER_MAX_SHIFT, 64 - MEMOP_COPY_SUPER_MAX_SHIFT));
-    uint32_t *fail0 = here(x);
-    emit(x, enc_cbnz_x(T2)); /* n == 0 or n > 4096 -> fallback to exec_memop */
-    /* dst 4 KiB write-TLB check */
-    emit(x, enc_add_lsl(T1, 0, T1, 0));
-    emit(x, enc_ubfx(T1, T1, APPINE_PAGE_SHIFT, TLB_BITS));
-    emit(x, enc_add_lsl(T1, CTX, T1, 5));
-    emit(x, enc_ldp_x(T1, T2, T1, (int)(TLB_OFF + 16)));
-    emit(x, enc_eon_lsr(T1, T1, 0, APPINE_PAGE_SHIFT));
-    uint32_t *dst_miss = here(x);
-    emit(x, enc_cbnz_x(T1));
-    uint32_t *dst_ok = here(x);
-    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
-    emit(x, enc_add_lsl(3, T2, 0, 0)); /* x3 = host_dst */
-    /* src 4 KiB read-TLB check */
-    emit(x, enc_sub_imm(T1, 2, 1, 0));
-    emit(x, enc_add_lsl(T1, 1, T1, 0));
-    emit(x, enc_ubfx(T1, T1, APPINE_PAGE_SHIFT, TLB_BITS));
-    emit(x, enc_add_lsl(T1, CTX, T1, 5));
-    emit(x, enc_ldp_x(T1, T2, T1, (int)TLB_OFF));
-    emit(x, enc_eon_lsr(T1, T1, 1, APPINE_PAGE_SHIFT));
-    uint32_t *src_miss = here(x);
-    emit(x, enc_cbnz_x(T1));
-
-    uint32_t *src_ok = here(x);
-    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
-    emit(x, enc_add_lsl(4, T2, 1, 0)); /* x4 = host_src */
-    emit(x, enc_sub_reg(T1, 3, 4));    /* diff = host_dst - host_src */
+    emit(x, enc_sub_reg(T1, 3, 4)); /* diff = host_dst - host_src */
     uint32_t *same = here(x);
     emit(x, enc_cbz_x(T1));
     /* Check unsigned 0 < diff < n without touching NZCV (n <= MEMOP_COPY_SUPER_MAX). */
@@ -789,6 +1022,162 @@ static uint32_t *emit_memop_memmove(struct xlate *x, struct appine_dbt *d)
     uint32_t *done = here(x);
     patch_branch(x->wdelta, same, done);
     patch_branch(x->wdelta, fwd_done, done);
+}
+
+/* Shared 8-byte memcmp scan + overlapping final 8-byte tail (n >= 8): expects x3 = host_a,
+ * x4 = host_b, x2 = n; outputs diff branches (T2 = x5 ^ x6 != 0) and eq_tail branch. */
+static void emit_memop_memcmp_body(struct xlate *x, uint32_t **diff0_out, uint32_t **diff1_out,
+                                   uint32_t **eq_tail_out)
+{
+    emit(x, enc_ubfx(T1, 2, 3, 61)); /* count8 = n / 8 (always >= 1) */
+    uint32_t *loop8 = here(x);
+    emit(x, enc_ldr_post(3, 5, 3, 8));
+    emit(x, enc_ldr_post(3, 6, 4, 8));
+    emit(x, enc_eor_lsr(T2, 5, 6, 0));
+    *diff0_out = here(x);
+    emit(x, enc_cbnz_x(T2));
+    emit(x, enc_sub_imm(T1, T1, 1, 0));
+    uint32_t *back8 = here(x);
+    emit(x, enc_cbnz_x(T1));
+    patch_branch(x->wdelta, back8, loop8);
+
+    emit(x, enc_and_low(T1, 2, 3)); /* n & 7 */
+    *eq_tail_out = here(x);
+    emit(x, enc_cbz_x(T1));
+    emit(x, enc_add_lsl(3, 3, T1, 0));
+    emit(x, enc_add_lsl(4, 4, T1, 0));
+    emit(x, enc_ldur_size(3, 5, 3, -8));
+    emit(x, enc_ldur_size(3, 6, 4, -8));
+    emit(x, enc_eor_lsr(T2, 5, 6, 0));
+    *diff1_out = here(x);
+    emit(x, enc_cbnz_x(T2));
+}
+
+/* Shared 8-byte SWAR + <8 B tail strcmp/strncmp chunk scanner: expects x3 = cur_a, x4 = cur_b,
+ * x7 = 0x0101..., T0 = chunk_len in [1, MEMOP_SUPER_MAX]; outputs hit_word (T1 = diff|nul),
+ * hit_byte (T1 = a[i] - b[i]), and hit_nul branches. */
+static void emit_strcmp_scan_chunk(struct xlate *x, uint32_t **hit_word_out,
+                                   uint32_t **hit_byte_out, uint32_t **hit_nul_out)
+{
+    emit(x, enc_sub_imm(T0, T0, 8, 0));
+    uint32_t *lt8 = here(x);
+    emit(x, enc_tbnz(T0, 63));
+    uint32_t *loop8 = here(x);
+    emit(x, enc_ldr_post(3, 5, 3, 8));
+    emit(x, enc_ldr_post(3, 6, 4, 8));
+    emit(x, enc_eor_lsr(T1, 5, 6, 0)); /* diff = w1 ^ w2 */
+    emit(x, enc_sub_reg(T2, 5, 7));    /* w1 - 0x0101... */
+    emit(x, enc_bic_reg(T2, T2, 5));   /* (w1 - 0x0101...) & ~w1 */
+    emit(x, enc_and_80s(T2, T2));      /* nul = ... & 0x8080... */
+    emit(x, enc_orr_reg(T1, T1, T2));  /* diff | nul */
+    *hit_word_out = here(x);
+    emit(x, enc_cbnz_x(T1));
+    emit(x, enc_sub_imm(T0, T0, 8, 0));
+    uint32_t *back8 = here(x);
+    emit(x, enc_tbz(T0, 63));
+    patch_branch(x->wdelta, back8, loop8);
+
+    patch_branch(x->wdelta, lt8, here(x));
+    emit(x, enc_add_imm(T0, T0, 8, 0)); /* chunk_len & 7 (0..7) */
+    uint32_t *no1 = here(x);
+    emit(x, enc_cbz_x(T0));
+    uint32_t *loop1 = here(x);
+    emit(x, enc_ldr_post(0, 5, 3, 1));
+    emit(x, enc_ldr_post(0, 6, 4, 1));
+    emit(x, enc_sub_reg(T1, 5, 6));
+    *hit_byte_out = here(x);
+    emit(x, enc_cbnz_x(T1));
+    *hit_nul_out = here(x);
+    emit(x, enc_cbz_x(5));
+    emit(x, enc_sub_imm(T0, T0, 1, 0));
+    uint32_t *back1 = here(x);
+    emit(x, enc_cbnz_x(T0));
+    patch_branch(x->wdelta, back1, loop1);
+    patch_branch(x->wdelta, no1, here(x));
+}
+
+/*
+ * In-cache memset (32 <= n <= MEMOP_COPY_SUPER_MAX): X0 = dst, X1 = c, X2 = n, T0 = fallback PC.
+ * Validates same-4 KiB-page write TLB hit first, falling back to 2 MiB STLB for cross-4 KiB spans
+ * up to 4 KiB; n > 4 KiB goes straight to exec_memop (host libc NEON / DC ZVA). Preserves X0..X30
+ * and NZCV.
+ */
+static uint32_t *emit_memop_memset(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    emit(x, enc_sub_imm(T1, 2, 1, 0)); /* n - 1 */
+    emit(x, enc_ubfx(T2, T1, MEMOP_COPY_SUPER_MAX_SHIFT, 64 - MEMOP_COPY_SUPER_MAX_SHIFT));
+    uint32_t *fail0 = here(x);
+    emit(x, enc_cbnz_x(T2)); /* n == 0 or n > 4096 -> fallback to exec_memop */
+    emit(x, enc_add_lsl(T1, 0, T1, 0)); /* dst + n - 1 */
+    emit(x, enc_ubfx(T1, T1, APPINE_PAGE_SHIFT, TLB_BITS));
+    emit(x, enc_add_lsl(T1, CTX, T1, 5));
+    emit(x, enc_ldp_x(T1, T2, T1, (int)(TLB_OFF + 16))); /* tag_write, addend_write */
+    emit(x, enc_eon_lsr(T1, T1, 0, APPINE_PAGE_SHIFT));
+    uint32_t *try_stlb = here(x);
+    emit(x, enc_cbnz_x(T1));
+
+    uint32_t *hit = here(x);
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_add_lsl(T1, T2, 0, 0)); /* host_dst */
+    emit(x, enc_add_lsl(T2, T1, 2, 0)); /* host_end */
+    emit_memop_memset_body(x);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+
+    /* 4 KiB TLB miss or cross-4 KiB span with 1 <= n <= 4096: probe 2 MiB STLB */
+    patch_branch(x->wdelta, try_stlb, here(x));
+    emit(x, enc_sub_imm(T1, 2, 1, 0));
+    uint32_t *fail1 = emit_memop_stlb_span(x, 0, true);
+    emit(x, enc_b((intptr_t)hit - (intptr_t)here(x)));
+
+    uint32_t *fail = here(x);
+    patch_branch(x->wdelta, fail0, fail);
+    patch_branch(x->wdelta, fail1, fail);
+    emit(x, enc_br(T0));
+    return entry;
+}
+
+/*
+ * In-cache memcpy/memmove (32 <= n <= MEMOP_COPY_SUPER_MAX): X0 = dst, X1 = src, X2 = n,
+ * T0 = fallback PC. Probes 4 KiB TLB first, falling back to 2 MiB STLB for cross-4 KiB spans up
+ * to 4 KiB; n > 4 KiB goes straight to exec_memop (host libc NEON). Overlap-safe for both forward
+ * and backward moves, including shared-page host aliases. Preserves X0..X30 and NZCV.
+ */
+static uint32_t *emit_memop_memmove(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    emit(x, enc_sub_imm(T1, 2, 1, 0));
+    emit(x, enc_ubfx(T2, T1, MEMOP_COPY_SUPER_MAX_SHIFT, 64 - MEMOP_COPY_SUPER_MAX_SHIFT));
+    uint32_t *fail0 = here(x);
+    emit(x, enc_cbnz_x(T2)); /* n == 0 or n > 4096 -> fallback to exec_memop */
+    /* dst 4 KiB write-TLB check */
+    emit(x, enc_add_lsl(T1, 0, T1, 0));
+    emit(x, enc_ubfx(T1, T1, APPINE_PAGE_SHIFT, TLB_BITS));
+    emit(x, enc_add_lsl(T1, CTX, T1, 5));
+    emit(x, enc_ldp_x(T1, T2, T1, (int)(TLB_OFF + 16)));
+    emit(x, enc_eon_lsr(T1, T1, 0, APPINE_PAGE_SHIFT));
+    uint32_t *dst_miss = here(x);
+    emit(x, enc_cbnz_x(T1));
+    uint32_t *dst_ok = here(x);
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_add_lsl(3, T2, 0, 0)); /* x3 = host_dst */
+    /* src 4 KiB read-TLB check */
+    emit(x, enc_sub_imm(T1, 2, 1, 0));
+    emit(x, enc_add_lsl(T1, 1, T1, 0));
+    emit(x, enc_ubfx(T1, T1, APPINE_PAGE_SHIFT, TLB_BITS));
+    emit(x, enc_add_lsl(T1, CTX, T1, 5));
+    emit(x, enc_ldp_x(T1, T2, T1, (int)TLB_OFF));
+    emit(x, enc_eon_lsr(T1, T1, 1, APPINE_PAGE_SHIFT));
+    uint32_t *src_miss = here(x);
+    emit(x, enc_cbnz_x(T1));
+
+    uint32_t *src_ok = here(x);
+    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_add_lsl(4, T2, 1, 0)); /* x4 = host_src */
+    emit_memop_memmove_body(x);
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
@@ -854,28 +1243,8 @@ static uint32_t *emit_memop_memcmp(struct xlate *x, struct appine_dbt *d)
     emit(x, enc_eor_lsr(T1, 3, 4, 0));
     uint32_t *same = here(x);
     emit(x, enc_cbz_x(T1));
-    emit(x, enc_ubfx(T1, 2, 3, 61)); /* count8 = n / 8 (always >= 1) */
-    uint32_t *loop8 = here(x);
-    emit(x, enc_ldr_post(3, 5, 3, 8));
-    emit(x, enc_ldr_post(3, 6, 4, 8));
-    emit(x, enc_eor_lsr(T2, 5, 6, 0));
-    uint32_t *diff0 = here(x);
-    emit(x, enc_cbnz_x(T2));
-    emit(x, enc_sub_imm(T1, T1, 1, 0));
-    uint32_t *back8 = here(x);
-    emit(x, enc_cbnz_x(T1));
-    patch_branch(x->wdelta, back8, loop8);
-
-    emit(x, enc_and_low(T1, 2, 3)); /* n & 7 */
-    uint32_t *eq_tail = here(x);
-    emit(x, enc_cbz_x(T1));
-    emit(x, enc_add_lsl(3, 3, T1, 0));
-    emit(x, enc_add_lsl(4, 4, T1, 0));
-    emit(x, enc_ldur_size(3, 5, 3, -8));
-    emit(x, enc_ldur_size(3, 6, 4, -8));
-    emit(x, enc_eor_lsr(T2, 5, 6, 0));
-    uint32_t *diff1 = here(x);
-    emit(x, enc_cbnz_x(T2));
+    uint32_t *diff0, *diff1, *eq_tail;
+    emit_memop_memcmp_body(x, &diff0, &diff1, &eq_tail);
 
     uint32_t *equal = here(x);
     patch_branch(x->wdelta, same, equal);
@@ -888,14 +1257,7 @@ static uint32_t *emit_memop_memcmp(struct xlate *x, struct appine_dbt *d)
     uint32_t *diff = here(x);
     patch_branch(x->wdelta, diff0, diff);
     patch_branch(x->wdelta, diff1, diff);
-    emit(x, enc_rbit_x(T2, T2));
-    emit(x, enc_clz_x(T2, T2));
-    emit(x, enc_and_clear_low(T2, T2, 3)); /* shift = 8 * first_diff_byte */
-    emit(x, enc_lsrv(5, 5, T2));
-    emit(x, enc_lsrv(6, 6, T2));
-    emit(x, enc_and_low(5, 5, 8));
-    emit(x, enc_and_low(6, 6, 8));
-    emit(x, enc_sub_reg(0, 5, 6));
+    emit_memop_word_diff(x, T2);
     emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
     emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
     emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
@@ -987,10 +1349,7 @@ static uint32_t *emit_memop_memchr(struct xlate *x, struct appine_dbt *d)
     emit_clamp_to_x2(x, T1);
 
     uint32_t *have_chunk = here(x);
-    emit(x, enc_and_low(3, 1, 8));
-    emit(x, enc_orr_lsl(3, 3, 3, 8));
-    emit(x, enc_orr_lsl(3, 3, 3, 16));
-    emit(x, enc_orr_lsl(3, 3, 3, 32));
+    emit_replicate_byte(x, 3, 1);
     emit_mov_const(x, 4, UINT64_C(0x0101010101010101));
 
     uint32_t *scan_chunk = here(x);
@@ -1239,43 +1598,10 @@ static uint32_t *emit_memop_strcmp_common(struct xlate *x, struct appine_dbt *d,
 
     /* SWAR 8-byte scan + <8 B tail; T0 holds chunk_len (in [1, MEMOP_SUPER_MAX]). */
     uint32_t *scan_chunk = here(x);
-    emit(x, enc_sub_imm(T0, T0, 8, 0));
-    uint32_t *lt8 = here(x);
-    emit(x, enc_tbnz(T0, 63));
-    uint32_t *loop8 = here(x);
-    emit(x, enc_ldr_post(3, 5, 3, 8));
-    emit(x, enc_ldr_post(3, 6, 4, 8));
-    emit(x, enc_eor_lsr(T1, 5, 6, 0)); /* diff = w1 ^ w2 */
-    emit(x, enc_sub_reg(T2, 5, 7));    /* w1 - 0x0101... */
-    emit(x, enc_bic_reg(T2, T2, 5));   /* (w1 - 0x0101...) & ~w1 */
-    emit(x, enc_and_80s(T2, T2));      /* nul = ... & 0x8080... */
-    emit(x, enc_orr_reg(T1, T1, T2));  /* diff | nul */
-    uint32_t *hit_word = here(x);
-    emit(x, enc_cbnz_x(T1));
-    emit(x, enc_sub_imm(T0, T0, 8, 0));
-    uint32_t *back8 = here(x);
-    emit(x, enc_tbz(T0, 63));
-    patch_branch(x->wdelta, back8, loop8);
-
-    patch_branch(x->wdelta, lt8, here(x));
-    emit(x, enc_add_imm(T0, T0, 8, 0)); /* chunk_len & 7 (0..7) */
-    uint32_t *no1 = here(x);
-    emit(x, enc_cbz_x(T0));
-    uint32_t *loop1 = here(x);
-    emit(x, enc_ldr_post(0, 5, 3, 1));
-    emit(x, enc_ldr_post(0, 6, 4, 1));
-    emit(x, enc_sub_reg(T1, 5, 6));
-    uint32_t *hit_byte = here(x);
-    emit(x, enc_cbnz_x(T1));
-    uint32_t *hit_nul = here(x);
-    emit(x, enc_cbz_x(5));
-    emit(x, enc_sub_imm(T0, T0, 1, 0));
-    uint32_t *back1 = here(x);
-    emit(x, enc_cbnz_x(T0));
-    patch_branch(x->wdelta, back1, loop1);
+    uint32_t *hit_word, *hit_byte, *hit_nul;
+    emit_strcmp_scan_chunk(x, &hit_word, &hit_byte, &hit_nul);
 
     /* Chunk exhausted without diff or NUL */
-    patch_branch(x->wdelta, no1, here(x));
     emit(x, enc_ldr_x(T2, CTX, x0 + 72)); /* host_a */
     emit(x, enc_sub_reg(5, 3, T2));       /* x5 = total_scanned = cur_a - host_a */
     uint32_t *done_n = NULL;
@@ -1331,14 +1657,7 @@ static uint32_t *emit_memop_strcmp_common(struct xlate *x, struct appine_dbt *d,
 
     /* Word diff or NUL: lowest set bit of (diff | nul) lies in byte min(first_diff, first_nul) */
     patch_branch(x->wdelta, hit_word, here(x));
-    emit(x, enc_rbit_x(T1, T1));
-    emit(x, enc_clz_x(T1, T1));
-    emit(x, enc_and_clear_low(T1, T1, 3)); /* shift = 8 * min(first_diff, first_nul) */
-    emit(x, enc_lsrv(5, 5, T1));
-    emit(x, enc_lsrv(6, 6, T1));
-    emit(x, enc_and_low(5, 5, 8));
-    emit(x, enc_and_low(6, 6, 8));
-    emit(x, enc_sub_reg(0, 5, 6));
+    emit_memop_word_diff(x, T1);
     emit(x, enc_b((intptr_t)ret_x0 - (intptr_t)here(x)));
 
     /* Fallback paths (restore borrowed regs on cross_fail; untouched on a entry miss) */
@@ -1376,6 +1695,466 @@ static uint32_t *emit_memop_strcmp_common(struct xlate *x, struct appine_dbt *d,
     return entry;
 }
 
+/* ---- Direct Arena in-cache memop helpers (hardware-MMU bounds check + guard.c recovery) ---- */
+
+static void record_da_memop_range(struct appine_dbt *d, const uint32_t *start, const uint32_t *end,
+                                  uint16_t borrow_mask)
+{
+    struct appine_arena_guard_ctx *a = &d->arena_ctx;
+    if (a->nmemop_ranges >= ARENA_MEMOP_MAX_RANGES)
+        appine_guard_fail();
+    uint32_t sw = (uint32_t)(start - d->cache);
+    uint32_t ew = (uint32_t)(end - d->cache);
+    a->memop_ranges[a->nmemop_ranges++] = (struct appine_arena_memop_range){
+        .start_word = sw,
+        .end_word = ew,
+        .borrow_mask = borrow_mask,
+        .pad = 0,
+    };
+    if (sw < a->memop_min_word)
+        a->memop_min_word = sw;
+    if (ew > a->memop_max_word)
+        a->memop_max_word = ew;
+}
+
+/* Resolve `[addr, addr + len_m1]` (caller guarantees `len_m1 < 64 KiB`) to host pointer `dst`:
+ * tries Window 0 `[0, arena_size)` first, then probes `cpu->dbt_arena_segs` for a single mirrored
+ * 128 MiB sparse segment covering both endpoints without 64-bit wraparound. Branches to `*fail0`
+ * or `*fail1` on miss. Preserves `addr`, `len_m1`, `T0`, and NZCV; clobbers `tmp1`, `tmp2`, and
+ * `dst` (which may alias `len_m1` since `dst` is written only on success). */
+static void emit_da_memop_resolve(struct xlate *x, unsigned addr, unsigned len_m1, unsigned dst,
+                                  unsigned tmp1, unsigned tmp2, uint32_t **fail0, uint32_t **fail1)
+{
+    emit(x, enc_add_lsl(tmp1, addr, len_m1, 0));
+    emit(x, enc_orr_reg(tmp2, tmp1, addr));
+    emit(x, enc_bic_reg(tmp2, tmp2, ARENA_MASK));
+    uint32_t *try_seg = here(x);
+    emit(x, enc_cbnz_x(tmp2));
+    emit(x, enc_add_lsl(dst, addr, ARENA_BASE, 0));
+    uint32_t *done = here(x);
+    emit(x, enc_b(0));
+
+    patch_branch(x->wdelta, try_seg, here(x));
+    emit(x, enc_eor_lsr(tmp2, addr, tmp1, 0));
+    emit(x, enc_ubfx(tmp2, tmp2, APPINE_ARENA_SEG_SHIFT, 64 - APPINE_ARENA_SEG_SHIFT));
+    *fail0 = here(x);
+    emit(x, enc_cbnz_x(tmp2));
+    *fail1 = dbt_emit_arena_seg_probe(x, addr, tmp1, tmp2);
+    emit(x, enc_add_lsl(dst, addr, tmp2, 0));
+    patch_branch(x->wdelta, done, here(x));
+}
+
+static uint32_t *emit_memop_da_memset(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    emit(x, enc_sub_imm(T1, 2, 1, 0));
+    emit(x, enc_ubfx(T2, T1, MEMOP_COPY_SUPER_MAX_SHIFT, 64 - MEMOP_COPY_SUPER_MAX_SHIFT));
+    uint32_t *fail0 = here(x);
+    emit(x, enc_cbnz_x(T2));
+
+    emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    uint32_t *fail1, *fail2;
+    emit_da_memop_resolve(x, 0, T1, T1, 3, 4, &fail1, &fail2);
+    emit(x, enc_add_lsl(T2, T1, 2, 0)); /* host_end */
+
+    uint32_t *fault_start = here(x);
+    /* No-op write probe on both endpoint pages (n <= 4096 touches at most 2 pages) so PROT_NONE
+     * demand-paging or CoW RO pages fault cleanly before mutating any byte. */
+    emit(x, enc_ldr_size(0, 3, T1));
+    emit(x, enc_str_size(0, 3, T1));
+    emit(x, enc_ldur_size(0, 3, T2, -1));
+    emit(x, enc_stur_size(0, 3, T2, -1));
+    emit_memop_memset_body(x);
+    uint32_t *fault_end = here(x);
+
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+
+    uint32_t *fail_restore = here(x);
+    patch_branch(x->wdelta, fail1, fail_restore);
+    patch_branch(x->wdelta, fail2, fail_restore);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    patch_branch(x->wdelta, fail0, here(x));
+    emit(x, enc_br(T0));
+    record_da_memop_range(d, fault_start, fault_end, (uint16_t)((1u << 3) | (1u << 4)));
+    return entry;
+}
+
+static uint32_t *emit_memop_da_memmove(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    emit(x, enc_sub_imm(T1, 2, 1, 0));
+    emit(x, enc_ubfx(T2, T1, MEMOP_COPY_SUPER_MAX_SHIFT, 64 - MEMOP_COPY_SUPER_MAX_SHIFT));
+    uint32_t *fail0 = here(x);
+    emit(x, enc_cbnz_x(T2));
+
+    emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
+    uint32_t *fail1, *fail2, *fail3, *fail4;
+    emit_da_memop_resolve(x, 0, T1, 3, 5, 6, &fail1, &fail2);
+    emit_da_memop_resolve(x, 1, T1, 4, 5, 6, &fail3, &fail4);
+
+    uint32_t *fault_start = here(x);
+    /* Probe src read endpoints and dst no-op write endpoints before mutating any byte so
+     * overlapping memmove never corrupts src on a mid-copy demand-paging or CoW fault. */
+    emit(x, enc_ldr_size(0, 5, 4));
+    emit(x, enc_add_lsl(T1, 4, 2, 0));
+    emit(x, enc_ldur_size(0, 5, T1, -1));
+    emit(x, enc_ldr_size(0, 5, 3));
+    emit(x, enc_str_size(0, 5, 3));
+    emit(x, enc_add_lsl(T1, 3, 2, 0));
+    emit(x, enc_ldur_size(0, 5, T1, -1));
+    emit(x, enc_stur_size(0, 5, T1, -1));
+    emit_memop_memmove_body(x);
+    uint32_t *fault_end = here(x);
+
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+
+    uint32_t *fail_restore = here(x);
+    patch_branch(x->wdelta, fail1, fail_restore);
+    patch_branch(x->wdelta, fail2, fail_restore);
+    patch_branch(x->wdelta, fail3, fail_restore);
+    patch_branch(x->wdelta, fail4, fail_restore);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    patch_branch(x->wdelta, fail0, here(x));
+    emit(x, enc_br(T0));
+    record_da_memop_range(d, fault_start, fault_end,
+                          (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6)));
+    return entry;
+}
+
+static uint32_t *emit_memop_da_memcmp(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    emit(x, enc_sub_imm(T1, 2, 1, 0));
+    emit(x, enc_ubfx(T2, T1, MEMOP_SUPER_MAX_SHIFT, 64 - MEMOP_SUPER_MAX_SHIFT));
+    uint32_t *fail0 = here(x);
+    emit(x, enc_cbnz_x(T2));
+
+    emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
+    uint32_t *fail1, *fail2, *fail3, *fail4;
+    emit_da_memop_resolve(x, 0, T1, 3, 5, 6, &fail1, &fail2);
+    emit_da_memop_resolve(x, 1, T1, 4, 5, 6, &fail3, &fail4);
+
+    uint32_t *fault_start = here(x);
+    uint32_t *diff0, *diff1, *eq_tail;
+    emit_memop_memcmp_body(x, &diff0, &diff1, &eq_tail);
+    uint32_t *fault_end = here(x);
+
+    patch_branch(x->wdelta, eq_tail, here(x));
+    emit(x, enc_movz(0, 0, 0));
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+
+    uint32_t *diff = here(x);
+    patch_branch(x->wdelta, diff0, diff);
+    patch_branch(x->wdelta, diff1, diff);
+    emit_memop_word_diff(x, T2);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+
+    uint32_t *fail_restore = here(x);
+    patch_branch(x->wdelta, fail1, fail_restore);
+    patch_branch(x->wdelta, fail2, fail_restore);
+    patch_branch(x->wdelta, fail3, fail_restore);
+    patch_branch(x->wdelta, fail4, fail_restore);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    patch_branch(x->wdelta, fail0, here(x));
+    emit(x, enc_br(T0));
+    record_da_memop_range(d, fault_start, fault_end,
+                          (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6)));
+    return entry;
+}
+
+static uint32_t *emit_memop_da_memchr(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_str_x(7, CTX, x0 + 56));
+    _Static_assert(MEMOP_SUPER_MAX - 1 <= 0xffffu, "MEMOP_SUPER_MAX - 1 fits in movz imm16");
+    emit(x, enc_movz(T1, (uint32_t)(MEMOP_SUPER_MAX - 1), 0));
+    uint32_t *fail0, *fail1;
+    emit_da_memop_resolve(x, 0, T1, 5, 3, 4, &fail0, &fail1);
+    emit(x, enc_mov(T0, 5));
+    emit(x, enc_movz(T1, 1, 1)); /* MEMOP_SUPER_MAX = 65536 */
+    emit_clamp_to_x2(x, T1);
+    emit_replicate_byte(x, 3, 1);
+    emit_mov_const(x, 4, UINT64_C(0x0101010101010101));
+
+    uint32_t *fault_start = here(x);
+    /* Pre-align T0 to 8 bytes so aligned 8-byte SWAR loads never cross a page boundary or read
+     * past s + n. */
+    emit(x, enc_and_low(T2, T0, 3));
+    uint32_t *aligned = here(x);
+    emit(x, enc_cbz_x(T2));
+    emit(x, enc_movz(6, 8, 0));
+    emit(x, enc_sub_reg(T2, 6, T2)); /* to_align in [1, 7] */
+    emit(x, enc_sub_reg(6, T1, T2));
+    uint32_t *keep_align = here(x);
+    emit(x, enc_tbz(6, 63));
+    emit(x, enc_mov(T2, T1));
+    patch_branch(x->wdelta, keep_align, here(x));
+    emit(x, enc_sub_reg(T1, T1, T2));
+    uint32_t *pre_loop = here(x);
+    emit(x, enc_ldr_post(0, 6, T0, 1));
+    emit(x, enc_eor_lsr(6, 6, 3, 0));
+    emit(x, enc_and_low(6, 6, 8));
+    uint32_t *hit_byte0 = here(x);
+    emit(x, enc_cbz_x(6));
+    emit(x, enc_sub_imm(T2, T2, 1, 0));
+    uint32_t *pre_back = here(x);
+    emit(x, enc_cbnz_x(T2));
+    patch_branch(x->wdelta, pre_back, pre_loop);
+
+    patch_branch(x->wdelta, aligned, here(x));
+    emit(x, enc_and_low(7, T1, 3)); /* tail_len = remaining & 7 */
+    emit(x, enc_ubfx(T2, T1, 3, 61));
+    uint32_t *no8 = here(x);
+    emit(x, enc_cbz_x(T2));
+    uint32_t *loop8 = here(x);
+    emit(x, enc_ldr_post(3, 6, T0, 8));
+    emit(x, enc_eor_lsr(6, 6, 3, 0));
+    emit(x, enc_sub_reg(T1, 6, 4));
+    emit(x, enc_bic_reg(T1, T1, 6));
+    emit(x, enc_and_80s(T1, T1));
+    uint32_t *hit_word = here(x);
+    emit(x, enc_cbnz_x(T1));
+    emit(x, enc_sub_imm(T2, T2, 1, 0));
+    uint32_t *back8 = here(x);
+    emit(x, enc_cbnz_x(T2));
+    patch_branch(x->wdelta, back8, loop8);
+
+    patch_branch(x->wdelta, no8, here(x));
+    uint32_t *no1 = here(x);
+    emit(x, enc_cbz_x(7));
+    uint32_t *loop1 = here(x);
+    emit(x, enc_ldr_post(0, 6, T0, 1));
+    emit(x, enc_eor_lsr(6, 6, 3, 0));
+    emit(x, enc_and_low(6, 6, 8));
+    uint32_t *hit_byte1 = here(x);
+    emit(x, enc_cbz_x(6));
+    emit(x, enc_sub_imm(7, 7, 1, 0));
+    uint32_t *back1 = here(x);
+    emit(x, enc_cbnz_x(7));
+    patch_branch(x->wdelta, back1, loop1);
+    uint32_t *fault_end = here(x);
+
+    patch_branch(x->wdelta, no1, here(x));
+    emit(x, enc_sub_reg(T1, T0, 5)); /* total_scanned */
+    emit(x, enc_sub_reg(T2, 2, T1));
+    uint32_t *more = here(x);
+    emit(x, enc_cbnz_x(T2));
+    emit(x, enc_movz(0, 0, 0));
+    uint32_t *ret_x0 = here(x);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(7, CTX, x0 + 56));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+
+    uint32_t *fail_memchr = here(x);
+    patch_branch(x->wdelta, more, fail_memchr);
+    patch_branch(x->wdelta, fail0, fail_memchr);
+    patch_branch(x->wdelta, fail1, fail_memchr);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldr_x(7, CTX, x0 + 56));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_br(T0));
+
+    patch_branch(x->wdelta, hit_word, here(x));
+    emit(x, enc_rbit_x(T1, T1));
+    emit(x, enc_clz_x(T1, T1));
+    emit(x, enc_ubfx(T1, T1, 3, 61));
+    emit(x, enc_sub_imm(T0, T0, 8, 0));
+    emit(x, enc_sub_reg(T0, T0, 5));
+    emit(x, enc_add_lsl(T0, T0, T1, 0));
+    emit(x, enc_add_lsl(0, 0, T0, 0));
+    emit(x, enc_b((intptr_t)ret_x0 - (intptr_t)here(x)));
+
+    uint32_t *hit_byte = here(x);
+    patch_branch(x->wdelta, hit_byte0, hit_byte);
+    patch_branch(x->wdelta, hit_byte1, hit_byte);
+    emit(x, enc_sub_imm(T0, T0, 1, 0));
+    emit(x, enc_sub_reg(T0, T0, 5));
+    emit(x, enc_add_lsl(0, 0, T0, 0));
+    emit(x, enc_b((intptr_t)ret_x0 - (intptr_t)here(x)));
+    record_da_memop_range(d, fault_start, fault_end,
+                          (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7)));
+    return entry;
+}
+
+static uint32_t *emit_memop_da_strlen(struct xlate *x, struct appine_dbt *d)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_str_x(5, CTX, x0 + 40));
+    emit(x, enc_movz(T1, (uint32_t)(MEMOP_SUPER_MAX - 1), 0));
+    uint32_t *fail0, *fail1;
+    emit_da_memop_resolve(x, 0, T1, 3, 4, 5, &fail0, &fail1);
+    emit(x, enc_and_clear_low(T0, 3, 3)); /* 8-byte aligned down (guaranteed same 4 KiB page) */
+    emit_mov_const(x, 4, UINT64_C(0x0101010101010101));
+
+    uint32_t *fault_start = here(x);
+    emit(x, enc_ldr_post(3, 5, T0, 8));
+    emit(x, enc_and_low(T1, 3, 3));
+    emit(x, enc_add_lsl(T1, 31, T1, 3)); /* (host_s & 7) * 8 */
+    emit(x, enc_movz(T2, 1, 0));
+    emit(x, enc_lslv(T2, T2, T1));
+    emit(x, enc_sub_imm(T2, T2, 1, 0)); /* 0xff mask for bytes strictly before host_s */
+    emit(x, enc_orr_reg(5, 5, T2));
+    emit(x, enc_sub_reg(T1, 5, 4));
+    emit(x, enc_bic_reg(T1, T1, 5));
+    emit(x, enc_and_80s(T1, T1));
+    uint32_t *hit_word0 = here(x);
+    emit(x, enc_cbnz_x(T1));
+
+    emit(x, enc_movz(T2, (uint32_t)(MEMOP_SUPER_MAX / 8 - 1), 0));
+    uint32_t *loop8 = here(x);
+    emit(x, enc_ldr_post(3, 5, T0, 8));
+    emit(x, enc_sub_reg(T1, 5, 4));
+    emit(x, enc_bic_reg(T1, T1, 5));
+    emit(x, enc_and_80s(T1, T1));
+    uint32_t *hit_word1 = here(x);
+    emit(x, enc_cbnz_x(T1));
+    emit(x, enc_sub_imm(T2, T2, 1, 0));
+    uint32_t *back8 = here(x);
+    emit(x, enc_cbnz_x(T2));
+    patch_branch(x->wdelta, back8, loop8);
+    uint32_t *fault_end = here(x);
+
+    uint32_t *fail_strlen = here(x);
+    patch_branch(x->wdelta, fail0, fail_strlen);
+    patch_branch(x->wdelta, fail1, fail_strlen);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldr_x(5, CTX, x0 + 40));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_br(T0));
+
+    uint32_t *hit_word = here(x);
+    patch_branch(x->wdelta, hit_word0, hit_word);
+    patch_branch(x->wdelta, hit_word1, hit_word);
+    emit(x, enc_rbit_x(T1, T1));
+    emit(x, enc_clz_x(T1, T1));
+    emit(x, enc_ubfx(T1, T1, 3, 61));
+    emit(x, enc_sub_imm(T0, T0, 8, 0));
+    emit(x, enc_sub_reg(0, T0, 3));
+    emit(x, enc_add_lsl(0, 0, T1, 0));
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldr_x(5, CTX, x0 + 40));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+    record_da_memop_range(d, fault_start, fault_end,
+                          (uint16_t)((1u << 3) | (1u << 4) | (1u << 5)));
+    return entry;
+}
+
+static uint32_t *emit_memop_da_strcmp_common(struct xlate *x, struct appine_dbt *d, bool bounded)
+{
+    size_t x0 = offsetof(struct appine_cpu, x);
+    uint32_t *entry = here(x);
+    emit(x, enc_str_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_stp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_stp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_stp_x(7, 8, CTX, (int)x0 + 56));
+    emit(x, enc_movz(T1, (uint32_t)(MEMOP_SUPER_MAX - 1), 0));
+    uint32_t *fail0, *fail1, *fail2, *fail3;
+    emit_da_memop_resolve(x, 0, T1, 3, 5, 6, &fail0, &fail1);
+    emit_da_memop_resolve(x, 1, T1, 4, 5, 6, &fail2, &fail3);
+    emit(x, enc_movz(8, 1, 1)); /* total_rem = MEMOP_SUPER_MAX (65536) */
+    if (bounded)
+        emit_clamp_to_x2(x, 8);
+    emit_mov_const(x, 7, UINT64_C(0x0101010101010101));
+
+    uint32_t *fault_start = here(x);
+    /* Process in 4 KiB page-safe chunks bounded by 4096 - max(a & 4095, b & 4095) so 8-byte SWAR
+     * loads never cross into an unmapped page past NUL, while long strings keep full 8 B/iter
+     * throughput across pages. */
+    uint32_t *chunk_loop = here(x);
+    emit(x, enc_and_low(5, 3, APPINE_PAGE_SHIFT));
+    emit(x, enc_and_low(6, 4, APPINE_PAGE_SHIFT));
+    emit(x, enc_sub_reg(T1, 5, 6));
+    uint32_t *a_ge_b = here(x);
+    emit(x, enc_tbz(T1, 63));
+    emit(x, enc_mov(5, 6));
+    patch_branch(x->wdelta, a_ge_b, here(x));
+    emit(x, enc_movz(6, APPINE_PAGE_SIZE, 0));
+    emit(x, enc_sub_reg(T0, 6, 5)); /* page_rem in [1, 4096] */
+    emit(x, enc_sub_reg(T1, 8, T0));
+    uint32_t *rem_ge_pr = here(x);
+    emit(x, enc_tbz(T1, 63));
+    emit(x, enc_mov(T0, 8));
+    patch_branch(x->wdelta, rem_ge_pr, here(x));
+    emit(x, enc_sub_reg(8, 8, T0)); /* remaining budget after this chunk */
+
+    uint32_t *hit_word, *hit_byte, *hit_nul;
+    emit_strcmp_scan_chunk(x, &hit_word, &hit_byte, &hit_nul);
+    uint32_t *next_chunk = here(x);
+    emit(x, enc_cbnz_x(8));
+    patch_branch(x->wdelta, next_chunk, chunk_loop);
+    uint32_t *fault_end = here(x);
+
+    uint32_t *done_n = NULL;
+    if (bounded) {
+        emit(x, enc_sub_imm(T1, 2, 1, 0));
+        emit(x, enc_ubfx(T1, T1, MEMOP_SUPER_MAX_SHIFT, 64 - MEMOP_SUPER_MAX_SHIFT));
+        done_n = here(x);
+        emit(x, enc_cbz_x(T1));
+    }
+    uint32_t *fail = here(x);
+    patch_branch(x->wdelta, fail0, fail);
+    patch_branch(x->wdelta, fail1, fail);
+    patch_branch(x->wdelta, fail2, fail);
+    patch_branch(x->wdelta, fail3, fail);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldp_x(7, 8, CTX, (int)x0 + 56));
+    emit(x, enc_ldr_x(T0, CTX, offsetof(struct appine_cpu, dbt_site)));
+    emit(x, enc_br(T0));
+
+    uint32_t *ret_zero = here(x);
+    patch_branch(x->wdelta, hit_nul, ret_zero);
+    if (done_n)
+        patch_branch(x->wdelta, done_n, ret_zero);
+    emit(x, enc_movz(0, 0, 0));
+    uint32_t *ret_x0 = here(x);
+    emit(x, enc_ldp_x(3, 4, CTX, (int)x0 + 24));
+    emit(x, enc_ldp_x(5, 6, CTX, (int)x0 + 40));
+    emit(x, enc_ldp_x(7, 8, CTX, (int)x0 + 56));
+    emit(x, enc_b((intptr_t)d->memop_ret - (intptr_t)here(x)));
+
+    patch_branch(x->wdelta, hit_byte, here(x));
+    emit(x, enc_mov(0, T1));
+    emit(x, enc_b((intptr_t)ret_x0 - (intptr_t)here(x)));
+
+    patch_branch(x->wdelta, hit_word, here(x));
+    emit_memop_word_diff(x, T1);
+    emit(x, enc_b((intptr_t)ret_x0 - (intptr_t)here(x)));
+    record_da_memop_range(
+        d, fault_start, fault_end,
+        (uint16_t)((1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8)));
+    return entry;
+}
+
 /* Frame slots inside enter's stack frame reserved for lazy FP/SIMD save/restore */
 #define FRAME_FPCR_OFF 104
 #define FRAME_D8_OFF 112
@@ -1389,10 +2168,12 @@ void dbt_emit_routines(struct appine_dbt *d)
     struct xlate *x = &routines;
     size_t x0 = offsetof(struct appine_cpu, x), v0 = offsetof(struct appine_cpu, v);
 
-    /* uint64_t enter(struct appine_cpu *cpu, uint32_t *code): save host callee-saved GPRs and
-     * reserve frame slots for host FPCR (+FRAME_FPCR_OFF) and d8–d15 (+FRAME_D8_OFF). Host FP/SIMD
-     * state is not touched until the first FP/SIMD block invokes d->load_fp, so integer-only runs
-     * skip saving and restoring 512 B of V0–V31, d8–d15, FPCR and FPSR. */
+    /* uint64_t enter(struct appine_cpu *cpu, uint32_t *code, uint64_t arena_base,
+     * uint64_t arena_mask): save host callee-saved GPRs and reserve frame slots for host FPCR
+     * (+FRAME_FPCR_OFF) and d8–d15 (+FRAME_D8_OFF). Direct Arena profiles bind ARENA_BASE and
+     * ARENA_MASK from x2/x3 before loading guest GPRs. Host FP/SIMD state is not touched until the
+     * first FP/SIMD block invokes d->load_fp, so integer-only runs skip saving and restoring 512 B
+     * of V0–V31, d8–d15, FPCR and FPSR. */
     d->enter = here(x);
     emit(x, enc_stp_x_pre(29, 30, 31, -FRAME_BYTES));
     emit(x, enc_stp_x(27, 28, 31, 16));
@@ -1402,6 +2183,10 @@ void dbt_emit_routines(struct appine_dbt *d)
     emit(x, enc_stp_x(19, 20, 31, 80));
     emit(x, enc_mov(CTX, 0));
     emit(x, enc_mov(T0, 1));
+    if (dbt_uses_arena(d)) {
+        emit(x, enc_mov(ARENA_BASE, 2));
+        emit(x, enc_mov(ARENA_MASK, 3));
+    }
     emit(x, enc_str_w(31, CTX, offsetof(struct appine_cpu, dbt_fp_loaded)));
     emit(x, enc_ldr_x(T1, CTX, offsetof(struct appine_cpu, nzcv)));
     emit(x, enc_msr_nzcv(T1));
@@ -1489,8 +2274,13 @@ void dbt_emit_routines(struct appine_dbt *d)
     emit(x, enc_ldp_x_post(29, 30, 31, FRAME_BYTES));
     emit(x, enc_ret());
 
-    d->refill[0] = emit_refill(x, false);
-    d->refill[1] = emit_refill(x, true);
+    if (dbt_uses_arena(d)) {
+        emit_arena_tlb_slow(x, d);
+    } else {
+        d->refill[0] = emit_refill(x, false);
+        d->refill[1] = emit_refill(x, true);
+        d->arena_tlb = NULL;
+    }
     d->lookup = emit_lookup(x, d);
 
     /* Landing pad of empty shadow return stack entries: look up by guest x30 through the same
@@ -1501,13 +2291,26 @@ void dbt_emit_routines(struct appine_dbt *d)
 
     d->ret_miss = emit_ret_miss(x, d);
     d->memop_ret = emit_memop_ret(x, d);
-    d->memop_memset = emit_memop_memset(x, d);
-    d->memop_memmove = emit_memop_memmove(x, d);
-    d->memop_memcmp = emit_memop_memcmp(x, d);
-    d->memop_memchr = emit_memop_memchr(x, d);
-    d->memop_strlen = emit_memop_strlen(x, d);
-    d->memop_strcmp = emit_memop_strcmp_common(x, d, false);
-    d->memop_strncmp = emit_memop_strcmp_common(x, d, true);
+    d->arena_ctx.nmemop_ranges = 0;
+    d->arena_ctx.memop_min_word = UINT32_MAX;
+    d->arena_ctx.memop_max_word = 0;
+    if (dbt_uses_arena(d)) {
+        d->memop_memset = emit_memop_da_memset(x, d);
+        d->memop_memmove = emit_memop_da_memmove(x, d);
+        d->memop_memcmp = emit_memop_da_memcmp(x, d);
+        d->memop_memchr = emit_memop_da_memchr(x, d);
+        d->memop_strlen = emit_memop_da_strlen(x, d);
+        d->memop_strcmp = emit_memop_da_strcmp_common(x, d, false);
+        d->memop_strncmp = emit_memop_da_strcmp_common(x, d, true);
+    } else {
+        d->memop_memset = emit_memop_memset(x, d);
+        d->memop_memmove = emit_memop_memmove(x, d);
+        d->memop_memcmp = emit_memop_memcmp(x, d);
+        d->memop_memchr = emit_memop_memchr(x, d);
+        d->memop_strlen = emit_memop_strlen(x, d);
+        d->memop_strcmp = emit_memop_strcmp_common(x, d, false);
+        d->memop_strncmp = emit_memop_strcmp_common(x, d, true);
+    }
 
     memset(d->routines, 0, sizeof(d->routines));
     d->routines[TO_EXIT] = d->exit_stub;
@@ -1525,6 +2328,7 @@ void dbt_emit_routines(struct appine_dbt *d)
     d->routines[TO_MEMOP_STRCMP] = d->memop_strcmp;
     d->routines[TO_MEMOP_STRNCMP] = d->memop_strncmp;
     d->routines[TO_EXIT_COLD] = d->exit_cold;
+    d->routines[TO_ARENA_TLB] = d->arena_tlb;
 
     if (x->n >= ROUTINE_MAX_WORDS)
         appine_guard_fail();

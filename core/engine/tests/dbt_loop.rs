@@ -376,8 +376,8 @@ fn uxtw_sxtw_32bit_mreg_indices_and_wrap() {
 
         // 6. Stolen 32-bit index register (w16 in Default, w21 in Go) with UXTW #3.
         let idx_s: u32 = match r.regs {
-            DbtRegs::Default => 16,
-            DbtRegs::Go => 21,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16,
+            DbtRegs::Go | DbtRegs::GoArena => 21,
         };
         let p6 = CODE + 0x240;
         let code6 = [
@@ -792,8 +792,8 @@ fn early_exit_side_branches_exact_state_and_nzcv() {
         let p1 = CODE + 0x800;
         let fail1 = CODE + 0x840;
         let stolen_r: u32 = match r.regs {
-            DbtRegs::Default => 28,
-            DbtRegs::Go => 25,
+            DbtRegs::Default | DbtRegs::DefaultArena => 28,
+            DbtRegs::Go | DbtRegs::GoArena => 25,
         };
         let code1 = [
             0xaa00_03e5 | (stolen_r << 16), // mov x5, xS (live alias BEFORE side exit!)
@@ -1105,8 +1105,8 @@ fn header_branch_uses_operands_at_cmp() {
 fn unpinned_pair_load_preserves_distinct_destinations() {
     for_each_regs(|r| {
         let base = match r.regs {
-            DbtRegs::Default => 16,
-            DbtRegs::Go => 21,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16,
+            DbtRegs::Go | DbtRegs::GoArena => 21,
         };
         for (i, (rt, rt2)) in [(base, base + 1), (base + 1, base)].into_iter().enumerate() {
             let pc = CODE + 0x1100 + i as u64 * 0x100;
@@ -1145,8 +1145,8 @@ fn same_page_fast_loop_tracks_latch_beyond_checked_body() {
         let latch = pc + 255 * 4;
         let done = latch + 4;
         let base_reg: u32 = match r.regs {
-            DbtRegs::Default => 16,
-            DbtRegs::Go => 21,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16,
+            DbtRegs::Go | DbtRegs::GoArena => 21,
         };
         let mut code = vec![
             cbz(pc, done, 3, true),
@@ -1197,8 +1197,8 @@ fn adr_adrp_m_literal_and_raised_kick_budget() {
         let p1 = CODE + 0xd00;
         let lit_pool = CODE + 0xd80; // 16-byte aligned in same code page
         let stolen_r: u32 = match r.regs {
-            DbtRegs::Default => 17,
-            DbtRegs::Go => 22,
+            DbtRegs::Default | DbtRegs::DefaultArena => 17,
+            DbtRegs::Go | DbtRegs::GoArena => 22,
         };
         let code1 = [
             0xf840_842a,                           // ldr x10, [x1], #8

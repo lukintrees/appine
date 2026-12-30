@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/procfs"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D8 were seeded by hand from the retired design
+> Last distilled: 2026-12-27 (HEAD = 4841bd58). D1–D8 were seeded by hand from the retired design
 > doc §8.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries cite
 > commits.
 
@@ -184,6 +184,22 @@
 - **Tradeoffs**: Alters the exact byte output of `Groups:` relative to earlier Appine releases while leaving whitespace-splitting callers unaffected.
 - **Watch out**: External scripts asserting exact string equality against the old non-Linux `Groups:` line without a trailing space will need updating.
 - **Source**: 581032d8
+
+### D55: `/proc/asound` PCM and substream `info` views share `format_asound_pcm_info`
+
+- **What**: Extract `format_asound_pcm_info` in `pseudo.rs` to format both `/proc/asound/card0/pcm0{p,c}/info` and `sub<n>/info`, and replace the iterator lookup in `asound_pcm_direction` with a direct two-arm `match`.
+- **Why**: Both PCM and substream `info` views previously duplicated the same multi-line format template, and `asound_pcm_direction` scanned a two-element array.
+- **Tradeoffs**: Adds one small internal formatting helper in `pseudo.rs`.
+- **Watch out**: Guard against formatting drift across playback and capture `info` views through the existing audio procfs and guest ALSA tests.
+- **Source**: 8626c734
+
+### D56: `pseudo::write_id_map` synchronizes native Fast-SVC ID caches via `ThreadGroup::native_proc`
+
+- **What**: Scan `k.groups` under the BKL in `pseudo::write_id_map` using `ThreadGroup::native_proc`, refreshing translated UID/GIDs for single-threaded native groups in the namespace and disabling the Fast-SVC ID cache for multi-threaded groups.
+- **Why**: Writing `/proc/<pid>/{uid,gid}_map` previously lacked a safe synchronization path to update native Fast-SVC ID caches without risking cross-thread `Task::native` `RefCell` borrow conflicts.
+- **Tradeoffs**: Adds a linear scan over `k.groups` on infrequent `uid_map`/`gid_map` writes.
+- **Watch out**: Relies on `ThreadGroup::native_proc` accurately tracking every native process belonging to the namespace.
+- **Source**: 5fbcb237
 
 ## Superseded
 

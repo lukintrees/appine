@@ -62,6 +62,9 @@ pub(crate) struct Oom {
     pub limit: u64,
     /// The highest usage measured since reset (`/sys/fs/cgroup/memory.peak`).
     pub peak: Cell<u64>,
+    /// Fast `/proc/self/status` upper bound at which [`check`] last refreshed `peak` via
+    /// `/proc/self/smaps_rollup` while Direct Arenas are active (hysteresis watermark).
+    pss_watermark: Cell<u64>,
     /// When the next check is due; None means all threads are waiting and checks have stopped.
     next: Option<Instant>,
     /// The process ended most recently, and when it was ended.
@@ -79,6 +82,7 @@ impl Default for Oom {
         Oom {
             limit: u64::MAX,
             peak: Cell::new(0),
+            pss_watermark: Cell::new(0),
             next: None,
             victim: None,
             stuck: Vec::new(),
@@ -103,6 +107,7 @@ impl Oom {
     fn reset_peak_with(&self, measure: impl FnOnce() -> Option<u64>) -> u64 {
         let used = measure().unwrap_or(0);
         self.peak.set(used);
+        self.pss_watermark.set(0);
         used
     }
 
@@ -163,7 +168,14 @@ pub(crate) fn check(k: &mut Kernel, shared: &Shared) -> Option<Instant> {
     let mut over = None;
     let mut near = false;
     if k.oom.limit != u64::MAX {
-        match measure_root(&k.oom, k.oom.limit, footprint, reclaim_dbt_memory) {
+        match measure_root_check(
+            &k.oom,
+            k.oom.limit,
+            crate::direct_arena::has_active_arenas(),
+            fast_footprint,
+            footprint,
+            reclaim_dbt_memory,
+        ) {
             Some(used) => {
                 let used = reclaim_over_limit(k, ROOT, used, k.oom.limit);
                 near = used > k.oom.limit / 4 * 3;
@@ -239,6 +251,7 @@ pub(crate) fn handle_memory_high(k: &mut Kernel, id: u64) {
 fn reclaim_dbt_memory() {
     appine_engine::trim_dbt_pool();
     appine_engine::unmap_written_code();
+    crate::native::clear_exec_cache();
 }
 
 /// Reclaims droppable pages once per available address space in the subtree, including
@@ -290,19 +303,68 @@ fn measure_root(
     sample().or(Some(used))
 }
 
+/// Whole-app root check for [`check`]: without active Direct Arenas this is identical to
+/// [`measure_root`] (`~2 µs` `/proc/self/status`). With active Direct Arenas, `/proc/self/status`
+/// `RssShmem` double-counts `memfd` pages mapped in both `HostRegion` and `DirectArena`; so
+/// `fast_measure` serves as a cheap upper bound and `accurate_measure` (`/proc/self/smaps_rollup`
+/// PSS) is consulted only when `fast > limit` or `fast > pss_watermark`.
+fn measure_root_check(
+    oom: &Oom,
+    limit: u64,
+    has_active_arenas: bool,
+    fast_measure: impl Fn() -> Option<u64>,
+    accurate_measure: impl Fn() -> Option<u64>,
+    reclaim: impl FnOnce(),
+) -> Option<u64> {
+    if !has_active_arenas {
+        return measure_root(oom, limit, fast_measure, reclaim);
+    }
+    let fast = fast_measure()?;
+    if fast <= limit && fast <= oom.pss_watermark.get() {
+        return Some(fast);
+    }
+    let accurate = accurate_measure().inspect(|&used| oom.note(used))?;
+    oom.pss_watermark
+        .set(fast.saturating_add((fast / 16).max(1 << 20)));
+    if accurate <= limit {
+        return Some(accurate);
+    }
+    reclaim();
+    accurate_measure()
+        .inspect(|&used| oom.note(used))
+        .or(Some(accurate))
+}
+
+/// Fast upper-bound footprint from `/proc/self/status` minus writable W^X code views.
+fn fast_footprint() -> Option<u64> {
+    fast_app_memory().map(|u| u.anon + u.shmem + u.swap)
+}
+
 /// The app's memory usage (bytes): the sum of the items of [`app_memory`]. Returns None when it
 /// cannot be read.
 fn footprint() -> Option<u64> {
     app_memory().map(|u| u.anon + u.shmem + u.swap)
 }
 
-/// The app's memory usage, item by item ([`appine_hal::memory_usage`]). Pages Tier 1's code cache
-/// has written in the writable view and that are not torn down yet ([`unmap_code_views`]) count
-/// twice in the host's RssShmem, so one count is subtracted.
-pub(crate) fn app_memory() -> Option<appine_hal::MemoryUsage> {
+/// Fast `/proc/self/status` memory usage with W^X writable code views subtracted from `RssShmem`.
+fn fast_app_memory() -> Option<appine_hal::MemoryUsage> {
     let mut u = appine_hal::memory_usage()?;
     u.shmem = u.shmem.saturating_sub(appine_engine::written_code_bytes());
     Some(u)
+}
+
+/// The app's memory usage, item by item. When Direct Arenas are active, prefers
+/// [`appine_hal::memory_usage_pss`] (`/proc/self/smaps_rollup` `Pss_Anon` / `Pss_Shmem` /
+/// `SwapPss`), which deduplicates `memfd` pages mapped in both `HostRegion` and `DirectArena`
+/// (as well as W^X code views) to their true physical share. Falls back to `/proc/self/status`
+/// minus `written_code_bytes()` when no Direct Arena is active or `smaps_rollup` lacks PSS fields.
+pub(crate) fn app_memory() -> Option<appine_hal::MemoryUsage> {
+    if crate::direct_arena::has_active_arenas()
+        && let Some(u) = appine_hal::memory_usage_pss()
+    {
+        return Some(u);
+    }
+    fast_app_memory()
 }
 
 /// Gives an exiting victim time to release memory, then tries droppable reclaim before
@@ -447,7 +509,7 @@ fn swap_context(k: &Kernel) -> SwapContext {
     if appine_hal::pagemap_readable() {
         return SwapContext::Exact;
     }
-    let host_swap_pages = app_memory().map_or(0, |u| u.swap / PAGE_SIZE);
+    let host_swap_pages = appine_hal::host_swap_bytes().unwrap_or(0) / PAGE_SIZE;
     fallback_swap_context(k, host_swap_pages)
 }
 
@@ -616,7 +678,7 @@ pub(crate) fn proc_score(k: &Kernel, g: &ThreadGroup) -> u64 {
     if appine_hal::pagemap_readable() {
         return scaled(mm.exact_swap_pages().unwrap_or(0));
     }
-    let host_swap = app_memory().map_or(0, |u| u.swap / PAGE_SIZE);
+    let host_swap = appine_hal::host_swap_bytes().unwrap_or(0) / PAGE_SIZE;
     // An individual proc read has no pass to share with other readers. Both the
     // host swap total and this mm's candidates bound its share. If either bound
     // rounds to the same integer score as zero, the denominator cannot matter.
@@ -1640,5 +1702,67 @@ mod tests {
         let _ = check(&mut k, &shared);
         assert_eq!(k.cgroups.get(cg).unwrap().mem_events.high, 2);
         assert!(proc_g.borrow().exiting.is_none());
+    }
+
+    #[test]
+    fn measure_root_check_uses_pss_to_avoid_false_oom_with_active_arenas() {
+        let oom = Oom::default();
+        let limit = 4000u64 << 20; // 4000 MiB
+        let accurate_calls = Cell::new(0usize);
+        let reclaimed = Cell::new(false);
+
+        // Dual-mapped Direct Arena memory inflates /proc/self/status fast_used to 4200 MiB (> limit),
+        // while true PSS is 2100 MiB (<= limit): must NOT reclaim or trigger OOM, and peak records PSS.
+        let used = measure_root_check(
+            &oom,
+            limit,
+            true,
+            || Some(4200u64 << 20),
+            || {
+                accurate_calls.set(accurate_calls.get() + 1);
+                Some(2100u64 << 20)
+            },
+            || reclaimed.set(true),
+        );
+        assert_eq!(used, Some(2100u64 << 20));
+        assert_eq!(accurate_calls.get(), 1);
+        assert!(!reclaimed.get());
+        assert_eq!(oom.peak.get(), 2100u64 << 20);
+
+        // Steady-state below limit and below watermark skips smaps_rollup completely.
+        let used_steady = measure_root_check(
+            &oom,
+            limit,
+            true,
+            || Some(3000u64 << 20),
+            || {
+                accurate_calls.set(accurate_calls.get() + 1);
+                Some(1500u64 << 20)
+            },
+            || reclaimed.set(true),
+        );
+        assert_eq!(used_steady, Some(3000u64 << 20));
+        assert_eq!(accurate_calls.get(), 1);
+        assert_eq!(oom.peak.get(), 2100u64 << 20);
+
+        // Genuine over-limit PSS triggers reclaim and resamples accurate PSS.
+        let step = Cell::new(0usize);
+        let used_over = measure_root_check(
+            &oom,
+            limit,
+            true,
+            || Some(8200u64 << 20),
+            || {
+                accurate_calls.set(accurate_calls.get() + 1);
+                let s = step.get();
+                step.set(s + 1);
+                Some(if s == 0 { 4100u64 << 20 } else { 3800u64 << 20 })
+            },
+            || reclaimed.set(true),
+        );
+        assert_eq!(used_over, Some(3800u64 << 20));
+        assert!(reclaimed.get());
+        assert_eq!(accurate_calls.get(), 3);
+        assert_eq!(oom.peak.get(), 4100u64 << 20);
     }
 }

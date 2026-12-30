@@ -1,6 +1,6 @@
 //! End-to-end guest Wayland compositor integration tests running `tests/guest/wayland_shm.c`
-//! under `appine-kernel` + `appine-wayland` (`Compositor`) + `MockDisplaySink` across Tier 0 and
-//! Tier 1.
+//! under `appine-kernel` + `appine-wayland` (`Compositor`) + `MockDisplaySink` across Tier 0,
+//! Tier 1, and (on 4 KiB-page hosts) Tier 2.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
 use std::path::{Path, PathBuf};
@@ -14,7 +14,13 @@ use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
 use appine_wayland::{Compositor, DisplaySink, OutputConfig, Rect, WindowSummary};
 
 const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const TIERS: [Tier; 2] = [Tier::Interpreter, Tier::Dbt];
+fn tiers() -> &'static [Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[Tier::Interpreter, Tier::Dbt, Tier::DirectArena]
+    } else {
+        &[Tier::Interpreter, Tier::Dbt]
+    }
+}
 
 // ---- Mock host DisplaySink with condition-variable notifications ----
 
@@ -168,7 +174,7 @@ fn wayland_shm_guest_end_to_end() {
         return;
     };
 
-    for tier in TIERS {
+    for &tier in tiers() {
         let store = make_empty_store(&format!("wayland-{tier:?}"));
         appine_kernel::write_file(store.path(), "/wayland_shm", bytes, 0o755, true, 0, 0).unwrap();
 
@@ -179,7 +185,9 @@ fn wayland_shm_guest_end_to_end() {
 
         let options = MachineOptions {
             tier,
+            native_guest: None,
             rootfs: Some(store.path().to_path_buf()),
+            dbt_cache_dir: None,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: false,

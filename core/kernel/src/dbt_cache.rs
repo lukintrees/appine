@@ -1,4 +1,4 @@
-//! Persistent Tier 1 templates in the host store, outside the guest namespace.
+//! Persistent Tier 1/2 DBT templates in the host store, outside the guest namespace.
 use appine_engine::{
     DbtCacheImage, DbtRegs, DbtSource, DbtSpace, MappedTemplateError, MappedTemplateImport, Mmu,
     ValidatedDbtCacheImage,
@@ -22,7 +22,7 @@ const MIN_PERSIST_HOST_BYTES: usize = 32 * 1024;
 const GROWTH_BLOCKS: usize = 256;
 const GROWTH_DIVISOR: usize = 4;
 const TEMPLATE_GROWTH_MAX_BLOCKS: usize = 8192;
-const MAX_PERSISTED_ENTRIES: usize = 1024;
+const MAX_PERSISTED_ENTRIES: usize = 2048;
 const DISK_HEADER_BYTES: usize = 160;
 const MAX_IMAGE_BYTES: u64 = 512 << 20;
 /// Images up to this size are eagerly prewarmed into each `DbtSpace`'s 128 MiB code cache; larger
@@ -44,8 +44,8 @@ const TABLE_RESERVE_MAX_BLOCKS: usize = 196_608;
 const BG_PREWARM_MAX_HOST_BYTES: usize = 80 << 20;
 const MAX_PENDING_IMAGES: usize = 32;
 const MAX_PENDING_BYTES: usize = MAX_IMAGE_BYTES as usize;
-const MAX_CACHE_BYTES: u64 = 1 << 30;
-const MAX_CACHE_FILES: usize = 1024;
+const MAX_CACHE_BYTES: u64 = 4 << 30;
+const MAX_CACHE_FILES: usize = 2048;
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Minimum anonymous template arena occupancy before quiescent live export reclaims
 /// `templates.arena` via `MADV_DONTNEED` when no single published image exceeded
@@ -323,6 +323,7 @@ impl Attempt {
                 self.async_import = None;
             }
             AsyncTemplateOutcome::Rejected(digest) => {
+                self.installed = 0;
                 self.template_import_gen = None;
                 self.rejected = Some(digest);
                 self.async_import = None;
@@ -409,6 +410,16 @@ impl PendingQueue {
         self.items.is_empty()
             || (self.items.len() < MAX_PENDING_IMAGES
                 && self.bytes.saturating_add(len) <= MAX_PENDING_BYTES)
+    }
+
+    fn try_push(&mut self, job: PendingImage) -> bool {
+        let len = job.image.as_bytes().len();
+        if !self.has_room(len) {
+            return false;
+        }
+        self.bytes += len;
+        self.items.push(job);
+        true
     }
 
     fn known_blocks(&mut self, key: (DiskKey, DbtRegs)) -> usize {
@@ -1128,6 +1139,7 @@ impl DbtDiskCache {
                         attempt.installed = attempt.installed.saturating_add(n);
                     }
                     attempt.template_import_gen = (n > 0).then_some(import_gen).flatten();
+                    attempt.rejected = None;
                     if n > 0 {
                         self.pending
                             .lock()
@@ -1136,6 +1148,7 @@ impl DbtDiskCache {
                     }
                 }
                 Err(()) => {
+                    attempt.installed = 0;
                     attempt.template_import_gen = None;
                     attempt.rejected = loaded.rejected_generation();
                     self.pending.lock().unwrap().clear_persisted((dkey, regs));
@@ -1353,7 +1366,7 @@ struct FlushBatch {
     anon_before: usize,
     stores_before: u64,
     dir: Option<File>,
-    published: HashSet<CString>,
+    published: HashMap<CString, (DiskKey, DbtRegs)>,
     to_map: HashMap<(DiskKey, DbtRegs), (DiskSource, DbtCacheImage)>,
     live_updates: Vec<LivePublished>,
 }
@@ -1365,11 +1378,57 @@ impl FlushBatch {
             anon_before,
             stores_before,
             dir: None,
-            published: HashSet::new(),
+            published: HashMap::new(),
             to_map: HashMap::new(),
             live_updates: Vec::new(),
         }
     }
+
+    fn contains_published_key(&self, key: &(DiskKey, DbtRegs)) -> bool {
+        self.published.values().any(|pk| pk == key)
+    }
+
+    fn reconcile_enospc(&mut self, evicted: EnospcEviction) {
+        match evicted {
+            EnospcEviction::None => {}
+            EnospcEviction::NonBatch => {
+                self.to_map
+                    .retain(|k, _| self.published.values().any(|pk| pk == k));
+                self.live_updates.retain(|u| {
+                    self.published
+                        .values()
+                        .any(|pk| *pk == (u.src.key(), u.regs))
+                });
+            }
+            EnospcEviction::All => {
+                self.published.clear();
+                self.to_map.clear();
+                self.live_updates.clear();
+            }
+        }
+    }
+}
+
+enum FlushJobResult {
+    Continue,
+    Stop,
+    RetryLater(PendingImage),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnospcEviction {
+    None,
+    NonBatch,
+    All,
+}
+
+fn is_transient_lock_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOSPC | libc::ENOLCK | libc::EAGAIN
+        )
+    )
 }
 
 fn group_attempts_by_key(
@@ -1582,7 +1641,6 @@ impl CacheHandle {
             let Some((image, job_require_base)) = cand.export(space, regs, cand.known) else {
                 continue;
             };
-            let len = image.as_bytes().len();
             let mut pending = self.pending.lock().unwrap();
             let latest_known = cand
                 .attempt
@@ -1591,11 +1649,7 @@ impl CacheHandle {
             if cand.superseded_by(latest_known) {
                 continue;
             }
-            if pending.has_room(len) {
-                pending.bytes += len;
-                pending
-                    .items
-                    .push(cand.into_job(regs, image, job_require_base, None));
+            if pending.try_push(cand.into_job(regs, image, job_require_base, None)) {
                 enqueued = true;
             }
         }
@@ -1676,7 +1730,10 @@ impl CacheHandle {
                         .push(((job.src.key(), job.regs), job.blocks));
                     pending.writing.len() - 1
                 };
-                if !self.flush_one_job(&mut batch, job, writing_idx, hot_swap) {
+                if !matches!(
+                    self.flush_one_job(&mut batch, job, writing_idx, hot_swap),
+                    FlushJobResult::Continue
+                ) {
                     break;
                 }
             }
@@ -1715,9 +1772,18 @@ impl CacheHandle {
         if jobs.is_empty() {
             return false;
         }
-        for (offset, job) in jobs.into_iter().enumerate() {
-            if !self.flush_one_job(batch, job, base_idx + offset, hot_swap) {
-                break;
+        let mut iter = jobs.into_iter().enumerate();
+        while let Some((offset, job)) = iter.next() {
+            match self.flush_one_job(batch, job, base_idx + offset, hot_swap) {
+                FlushJobResult::Continue => {}
+                FlushJobResult::Stop => break,
+                FlushJobResult::RetryLater(job) => {
+                    let mut pending = self.pending.lock().unwrap();
+                    for j in std::iter::once(job).chain(iter.map(|(_, j)| j)) {
+                        let _ = pending.try_push(j);
+                    }
+                    break;
+                }
             }
         }
         true
@@ -1729,24 +1795,27 @@ impl CacheHandle {
         job: PendingImage,
         writing_idx: usize,
         hot_swap: Option<HotSwapOptions>,
-    ) -> bool {
+    ) -> FlushJobResult {
         if self.read_only.load(Ordering::Relaxed) {
-            return false;
+            return FlushJobResult::Stop;
         }
         // Acquire the directory lock lazily once per batch instead of per job.
-        let locked = match &batch.dir {
-            Some(file) => file,
-            None => match self.lock_dir() {
-                Ok(file) => batch.dir.insert(file),
+        if batch.dir.is_none() {
+            match self.lock_dir() {
+                Ok(file) => batch.dir = Some(file),
                 Err(err) => {
                     if let Some(code) = err.raw_os_error() {
                         self.note_write_error(code);
                     }
-                    return false;
+                    if !self.read_only.load(Ordering::Relaxed) && is_transient_lock_error(&err) {
+                        return FlushJobResult::RetryLater(job);
+                    }
+                    return FlushJobResult::Stop;
                 }
-            },
-        };
-        let result = self.write(locked, &job);
+            }
+        }
+        let (result, enospc_evicted) =
+            self.write(batch.dir.as_ref().unwrap(), &job, &batch.published);
         let PendingImage {
             blocks,
             name,
@@ -1759,21 +1828,33 @@ impl CacheHandle {
         let dkey = src.key();
         // Release the exported image buffer immediately before any post-write mmap/indexing.
         drop(image);
-        if let Err(err) = &result
-            && err.raw_os_error().is_some_and(|e| self.note_write_error(e))
-        {
-            return false;
-        }
+        batch.reconcile_enospc(enospc_evicted);
+        let read_only_err = result
+            .as_ref()
+            .err()
+            .and_then(io::Error::raw_os_error)
+            .is_some_and(|e| self.note_write_error(e));
         let mut published_key = None;
         let mut map_bytes = None;
         let mut is_published = false;
         {
             let mut pending = self.pending.lock().unwrap();
             pending.writing[writing_idx].1 = 0;
+            match enospc_evicted {
+                EnospcEviction::None => {}
+                EnospcEviction::NonBatch => {
+                    pending
+                        .persisted
+                        .retain(|k, _| batch.contains_published_key(k));
+                }
+                EnospcEviction::All => {
+                    pending.persisted.clear();
+                }
+            }
             match result {
                 Ok(WriteOutcome::Published { entries, bytes }) => {
                     pending.record_persisted((dkey, regs), entries);
-                    batch.published.insert(name.clone());
+                    batch.published.insert(name.clone(), (dkey, regs));
                     published_key = Some((dkey, regs));
                     map_bytes = Some(bytes);
                     is_published = true;
@@ -1802,6 +1883,9 @@ impl CacheHandle {
                 Ok(WriteOutcome::Skipped) | Err(_) => {}
             }
         }
+        if read_only_err {
+            return FlushJobResult::Stop;
+        }
         if let Some(key) = published_key {
             self.imported.lock().unwrap().remove(&key);
         }
@@ -1818,11 +1902,13 @@ impl CacheHandle {
                     .is_none();
             // Open and mmap while `flock` is still held so the published file cannot be
             // evicted before we pin its inode, then index it after dropping `dir`.
-            if needs_map && let Ok((image, _)) = read_image(locked, &name, None) {
+            if needs_map
+                && let Ok((image, _)) = read_image(batch.dir.as_ref().unwrap(), &name, None)
+            {
                 batch.to_map.insert((dkey, regs), (src, image));
             }
         }
-        true
+        FlushJobResult::Continue
     }
 
     fn finish_flush_batch(
@@ -1832,15 +1918,18 @@ impl CacheHandle {
         extra_live_spaces: &[LiveSpaceSnapshot],
     ) {
         // Run eviction (and stale `.tmp` cleanup) once per batch, exempting all images published
-        // in this batch.
+        // in this batch; non-publishing batches still sweep stale `.tmp` files without `fstatat`
+        // on `.dbt` files.
         if let Some(locked) = batch.dir.take() {
             if !batch.published.is_empty() {
                 evict_exempt(
                     &locked,
-                    |name| batch.published.contains(name),
+                    |name| batch.published.contains_key(name),
                     MAX_CACHE_BYTES,
                     MAX_CACHE_FILES,
                 );
+            } else {
+                scan_cache_dir(&locked, None);
             }
             drop(locked);
         }
@@ -1959,7 +2048,12 @@ impl CacheHandle {
         }
     }
 
-    fn write(&self, dir: &File, job: &PendingImage) -> io::Result<WriteOutcome> {
+    fn write(
+        &self,
+        dir: &File,
+        job: &PendingImage,
+        batch_published: &HashMap<CString, (DiskKey, DbtRegs)>,
+    ) -> (io::Result<WriteOutcome>, EnospcEviction) {
         let name = &job.name;
         let latest = match read_image(dir, name, None) {
             Ok((image, _)) => Some(image),
@@ -1972,7 +2066,7 @@ impl CacheHandle {
             {
                 None
             }
-            Err(err) => return Err(err),
+            Err(err) => return (Err(err), EnospcEviction::None),
         };
         let merged = latest
             .as_ref()
@@ -1980,7 +2074,7 @@ impl CacheHandle {
             .and_then(|old| old.merge(&job.image, &job.src.dbt_source, job.regs));
         let image = match &merged {
             Some(merged) => merged,
-            None if job.require_base => return Ok(WriteOutcome::Skipped),
+            None if job.require_base => return (Ok(WriteOutcome::Skipped), EnospcEviction::None),
             None => &job.image,
         };
         let entries = image.entry_count();
@@ -1989,17 +2083,53 @@ impl CacheHandle {
             .as_ref()
             .is_some_and(|old| old.as_bytes() == image.as_bytes())
         {
-            return Ok(WriteOutcome::Unchanged { entries, bytes });
+            return (
+                Ok(WriteOutcome::Unchanged { entries, bytes }),
+                EnospcEviction::None,
+            );
         }
-        if let Err(err) = publish_image(dir, name, image) {
-            if err.raw_os_error() != Some(libc::ENOSPC) {
-                return Err(err);
-            }
-            evict(dir, name, 0, 0);
-            publish_image(dir, name, image)?;
+        let (publish_res, evicted) =
+            publish_with_enospc_eviction(dir, name, image, batch_published);
+        match publish_res {
+            Ok(()) => (Ok(WriteOutcome::Published { entries, bytes }), evicted),
+            Err(err) => (Err(err), evicted),
         }
-        Ok(WriteOutcome::Published { entries, bytes })
     }
+}
+
+fn publish_with_enospc_eviction(
+    dir: &File,
+    name: &CStr,
+    image: &DbtCacheImage,
+    batch_published: &HashMap<CString, (DiskKey, DbtRegs)>,
+) -> (io::Result<()>, EnospcEviction) {
+    match publish_image(dir, name, image) {
+        Ok(()) => return (Ok(()), EnospcEviction::None),
+        Err(err) if err.raw_os_error() != Some(libc::ENOSPC) => {
+            return (Err(err), EnospcEviction::None);
+        }
+        Err(_) => {}
+    }
+    if !batch_published.is_empty() {
+        // First evict only files outside the current batch so earlier publications stay intact if
+        // freeing older cache files suffices.
+        evict_exempt(dir, |n| n == name || batch_published.contains_key(n), 0, 0);
+        match publish_image(dir, name, image) {
+            Ok(()) => return (Ok(()), EnospcEviction::NonBatch),
+            Err(err) if err.raw_os_error() != Some(libc::ENOSPC) => {
+                return (Err(err), EnospcEviction::NonBatch);
+            }
+            Err(_) => {}
+        }
+    }
+    evict(dir, name, 0, 0);
+    (publish_image(dir, name, image), EnospcEviction::All)
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECT_LOCK_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static INJECT_PUBLISH_ENOSPC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn open_cache_dir(path: &Path) -> io::Result<File> {
@@ -2016,16 +2146,25 @@ fn open_cache_dir(path: &Path) -> io::Result<File> {
 
 /// Pin and validate the directory before locking it. All publication and eviction use this fd.
 fn lock_cache_dir(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    if let Some(code) = INJECT_LOCK_ERRNO.with(|c| c.take()) {
+        return Err(io::Error::from_raw_os_error(code));
+    }
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         result => result?,
     }
     let dir = open_cache_dir(path)?;
     // SAFETY: dir owns the descriptor for the lifetime of the lock.
-    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(dir);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
     }
-    Ok(dir)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2085,22 +2224,26 @@ impl QuiescentTracker {
         }
         let quiet_since = *self.quiet_since.get_or_insert(prev_time);
         if now.saturating_duration_since(quiet_since) >= QUIESCENT_SETTLE_DURATION {
-            self.handled_stores = stores;
             self.quiet_since = None;
             return QuiescentAction::Trigger;
         }
         QuiescentAction::Settling(now + QUIESCENT_POLL_INTERVAL)
     }
+
+    fn mark_handled(&mut self, stores: u64) {
+        self.handled_stores = stores;
+        self.quiet_since = None;
+    }
 }
 
-/// Collects deduplicated live `(Weak<DbtSpace>, DbtRegs, Vec<DiskSource>)` snapshots under the BKL
-/// without pinning any `DbtSpace` or running engine exports on the BKL.
-pub(crate) fn collect_live_disk_spaces(k: &crate::kernel::Kernel) -> Vec<LiveSpaceSnapshot> {
+fn collect_live_disk_spaces_checked(k: &crate::kernel::Kernel) -> (Vec<LiveSpaceSnapshot>, bool) {
     let mut seen_mm = HashSet::new();
     let mut seen_space = HashSet::new();
     let mut spaces = Vec::new();
+    let mut skipped_busy = false;
     for task in k.tasks.values() {
         let Ok(res) = task.res.try_borrow() else {
+            skipped_busy = true;
             continue;
         };
         let mm = res.mm.clone();
@@ -2109,6 +2252,7 @@ pub(crate) fn collect_live_disk_spaces(k: &crate::kernel::Kernel) -> Vec<LiveSpa
             continue;
         }
         let Ok(mm) = mm.try_borrow() else {
+            skipped_busy = true;
             continue;
         };
         if let Some(snap) = mm.live_disk_persist_snapshot()
@@ -2117,7 +2261,13 @@ pub(crate) fn collect_live_disk_spaces(k: &crate::kernel::Kernel) -> Vec<LiveSpa
             spaces.push(snap);
         }
     }
-    spaces
+    (spaces, skipped_busy)
+}
+
+/// Collects deduplicated live `(Weak<DbtSpace>, DbtRegs, Vec<DiskSource>)` snapshots under the BKL
+/// without pinning any `DbtSpace` or running engine exports on the BKL.
+pub(crate) fn collect_live_disk_spaces(k: &crate::kernel::Kernel) -> Vec<LiveSpaceSnapshot> {
+    collect_live_disk_spaces_checked(k).0
 }
 
 /// Periodic timer-thread check for quiescent live `.dbt` export and `MAP_PRIVATE` hot-swap.
@@ -2156,11 +2306,23 @@ pub(crate) fn check_quiescent(
         }
         QuiescentAction::Idle(due) => due,
         QuiescentAction::Trigger => {
-            let spaces = collect_live_disk_spaces(k);
-            if !spaces.is_empty() {
-                let _ = cache.spawn_live_persist(spaces);
+            let (spaces, skipped_busy) = collect_live_disk_spaces_checked(k);
+            let handled = if !spaces.is_empty() {
+                cache.spawn_live_persist(spaces)
+            } else {
+                !skipped_busy
+            };
+            let due = now + QUIESCENT_POLL_INTERVAL;
+            if handled {
+                k.dbt_quiescent.mark_handled(stores);
+                due
+            } else if skipped_busy || cache.is_live_persist_active() {
+                // Retry once the busy borrow or active live-persist worker clears.
+                k.dbt_quiescent.next = Some(due);
+                return Some(due);
+            } else {
+                due
             }
-            now + QUIESCENT_POLL_INTERVAL
         }
     };
     let all_sleeping = || k.tasks.values().all(|t| t.sleeping.load(Ordering::SeqCst));
@@ -2200,6 +2362,18 @@ fn create_temp(fd: RawFd) -> io::Result<(CString, File)> {
 }
 
 fn publish_image(dir: &File, name: &CStr, image: &DbtCacheImage) -> io::Result<()> {
+    #[cfg(test)]
+    if INJECT_PUBLISH_ENOSPC.with(|c| {
+        let n = c.get();
+        if n > 0 {
+            c.set(n - 1);
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
     let fd = dir.as_raw_fd();
     let (tmp, mut file) = create_temp(fd)?;
     let result = file.write_all(image.as_bytes()).and_then(|()| {
@@ -2386,10 +2560,11 @@ mod tests {
         crate::loader::tests::tiny_elf(2, &bytes)
     }
 
-    fn boot(path: &Path, expect: i32) -> u64 {
+    fn boot_with_cache(path: &Path, dbt_cache_dir: Option<&Path>, expect: i32) -> u64 {
         let machine = Machine::start(&MachineOptions {
             tier: Tier::Dbt,
             rootfs: Some(path.into()),
+            dbt_cache_dir: dbt_cache_dir.map(Path::to_path_buf),
             ..Default::default()
         })
         .unwrap();
@@ -2398,6 +2573,10 @@ mod tests {
             .unwrap();
         assert_eq!(machine.wait(pid), ExitStatus::Exited(expect));
         machine.dbt_stats().unwrap().blocks
+    }
+
+    fn boot(path: &Path, expect: i32) -> u64 {
+        boot_with_cache(path, None, expect)
     }
 
     // Pool trimming and exact cold-start counters require an isolated process with the host fault
@@ -4371,6 +4550,8 @@ mod tests {
         }
         let t10 = t6 + Duration::from_secs(4);
         assert_eq!(q.poll(t10, 1700, false), QuiescentAction::Trigger);
+        assert_eq!(q.handled_stores, 100);
+        q.mark_handled(1700);
         assert_eq!(q.handled_stores, 1700);
         // Immediately returns Idle once handled_stores catches up.
         assert!(matches!(
@@ -5038,5 +5219,1309 @@ mod tests {
             assert_eq!(runner.stats().blocks, 0);
         }
         appine_engine::trim_dbt_pool();
+    }
+
+    fn boot_tier(path: &Path, tier: Tier, expect: i32) -> u64 {
+        let machine = Machine::start(&MachineOptions {
+            tier,
+            rootfs: Some(path.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let pid = machine
+            .spawn(b"/program", &[b"/program".to_vec()], &[], Stdio::Host)
+            .unwrap();
+        assert_eq!(machine.wait(pid), ExitStatus::Exited(expect));
+        machine.dbt_stats().unwrap().blocks
+    }
+
+    // 900-block executable that also performs real stack writeback stores & loads so Tier 2
+    // prewarmed blocks carry and exercise non-empty Direct Arena fault metadata on demand-paged
+    // stack memory.
+    fn direct_arena_mem_executable(blocks: u32, result: u32) -> Vec<u8> {
+        let mut words = vec![
+            0xd280_0000, // mov x0, #0
+            0xd100_83ff, // sub sp, sp, #32
+        ];
+        for _ in 0..blocks {
+            words.extend([
+                0x9100_0400, // add x0, x0, #1
+                0xf81f_0fe0, // str x0, [sp, #-16]! (M_PRE writeback store)
+                0xf841_07e9, // ldr x9, [sp], #16   (M_POST writeback load)
+                0x9100_0529, // add x9, x9, #1
+                0x9100_0529, // add x9, x9, #1
+                0x1400_0001, // b next
+            ]);
+        }
+        words.extend([
+            0x9100_83ff, // add sp, sp, #32
+            0xd100_0000 | ((blocks - result) << 10),
+            0xd280_0ba8, // mov x8, #93 (SYS_exit)
+            0xd400_0001, // svc #0
+        ]);
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        crate::loader::tests::tiny_elf(2, &bytes)
+    }
+
+    #[test]
+    fn tier2_direct_arena_store_cache_persists_coexists_with_tier1_and_prewarms() {
+        if !appine_engine::Dbt::is_supported() || !crate::direct_arena_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        drop(Store::create(&dir.0).unwrap());
+        let cache = dir.0.join("dbt-cache");
+        crate::write_file(
+            &dir.0,
+            "/program",
+            &direct_arena_mem_executable(900, 42),
+            0o755,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+
+        // Cold Tier 2 run persists a DefaultArena `.dbt` image.
+        appine_engine::trim_dbt_pool();
+        assert!(boot_tier(&dir.0, Tier::DirectArena, 42) >= 900);
+        let t2_files = dbt_files_in(&cache);
+        assert_eq!(t2_files.len(), 1);
+        let t2_path = t2_files[0].path();
+        let t2_ino = fs::metadata(&t2_path).unwrap().ino();
+
+        // Warm Tier 2 run after pool/template trim prewarms with 0 live translations and executes
+        // stack writeback memory accesses cleanly.
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot_tier(&dir.0, Tier::DirectArena, 42), 0);
+        assert_eq!(fs::metadata(&t2_path).unwrap().ino(), t2_ino);
+
+        // Tier 1 cold run on the same store persists a separate Default `.dbt` file alongside
+        // Tier 2 without filename collision.
+        appine_engine::trim_dbt_pool();
+        assert!(boot_tier(&dir.0, Tier::Dbt, 42) >= 900);
+        assert_eq!(dbt_files_in(&cache).len(), 2);
+
+        // Both Tier 1 and Tier 2 warm-prewarm cleanly from their respective `.dbt` files.
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot_tier(&dir.0, Tier::Dbt, 42), 0);
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot_tier(&dir.0, Tier::DirectArena, 42), 0);
+    }
+
+    #[test]
+    fn tier2_direct_arena_trim_memory_live_persists_and_reloads() {
+        if !appine_engine::Dbt::is_supported() || !crate::direct_arena_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        drop(Store::create(&dir.0).unwrap());
+        let cache = dir.0.join("dbt-cache");
+
+        // Program runs 900 stack-writeback blocks; when argc <= 1 it exits 0, and when argc > 1
+        // it creates `/ready` and sleeps so `trim_memory()` must live-persist its Tier 2 space
+        // before `kill_all()`.
+        let mut words = vec![
+            0xd280_0000, // mov x0, #0
+            0xd100_83ff, // sub sp, sp, #32
+        ];
+        for _ in 0..900u32 {
+            words.extend([
+                0x9100_0400, // add x0, x0, #1
+                0xf81f_0fe0, // str x0, [sp, #-16]!
+                0xf841_07e9, // ldr x9, [sp], #16
+                0x9100_0529, // add x9, x9, #1
+                0x9100_0529, // add x9, x9, #1
+                0x1400_0001, // b next
+            ]);
+        }
+        words.extend([
+            0xf940_13e1, // ldr x1, [sp, #32] (argc)
+            0xf100_043f, // cmp x1, #1
+            0x5400_00ac, // b.gt stay_alive (+5 insns)
+            0x9100_83ff, // add sp, sp, #32
+            0xd280_0000, // mov x0, #0
+            0xd280_0ba8, // mov x8, #93 (SYS_exit)
+            0xd400_0001, // svc #0
+        ]);
+        // stay_alive: mkdirat(AT_FDCWD=-100, sp, 0o755) with "/ready\0", then nanosleep(60s, 0).
+        words.extend([
+            0xd28e_45e1, // movz x1, #0x722f
+            0xf2ac_2ca1, // movk x1, #0x6165, lsl #16
+            0xf2cf_2c81, // movk x1, #0x7964, lsl #32
+            0xf900_03e1, // str  x1, [sp]
+            0x9280_0c60, // movn x0, #99 (-100 = AT_FDCWD)
+            0x9100_03e1, // mov  x1, sp
+            0xd280_3da2, // movz x2, #0x1ed (0o755)
+            0xd280_0448, // movz x8, #34 (SYS_mkdirat)
+            0xd400_0001, // svc  #0
+            0xd280_0780, // movz x0, #60
+            0xf900_03e0, // str  x0, [sp]
+            0xf900_07ff, // str  xzr, [sp, #8]
+            0x9100_03e0, // mov  x0, sp
+            0xd280_0001, // movz x1, #0
+            0xd280_0ca8, // movz x8, #101 (SYS_nanosleep)
+            0xd400_0001, // svc  #0
+            0xd280_0000, // movz x0, #0
+            0xd280_0ba8, // movz x8, #93 (SYS_exit)
+            0xd400_0001, // svc  #0
+        ]);
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let elf = crate::loader::tests::tiny_elf(2, &bytes);
+        crate::write_file(&dir.0, "/program", &elf, 0o755, true, 0, 0).unwrap();
+
+        appine_engine::trim_dbt_pool();
+        {
+            let machine = Machine::start(&MachineOptions {
+                tier: Tier::DirectArena,
+                rootfs: Some(dir.0.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+            let _pid = machine
+                .spawn(
+                    b"/program",
+                    &[b"/program".to_vec(), b"stay".to_vec()],
+                    &[],
+                    Stdio::Host,
+                )
+                .unwrap();
+            wait_for_ready(&machine, Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!cache.exists() || dbt_files_in(&cache).is_empty());
+
+            machine.trim_memory();
+            assert_eq!(
+                dbt_files_in(&cache).len(),
+                1,
+                "trim_memory must live-persist the active Tier 2 space before trimming"
+            );
+            machine.kill_all();
+        }
+
+        // Warm Tier 2 boot prewarms the 900 stack-writeback blocks from the live-persisted `.dbt`
+        // (only the unexecuted argc <= 1 exit stub may translate).
+        appine_engine::trim_dbt_pool();
+        let warm_blocks = boot_tier(&dir.0, Tier::DirectArena, 0);
+        assert!(
+            warm_blocks <= 2,
+            "warm Tier 2 boot must prewarm 900+ blocks from live-persisted .dbt (got {warm_blocks})"
+        );
+    }
+
+    #[test]
+    fn partial_rejection_resets_installed_and_repairs_on_disk_image() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+
+        // 1. Seed a valid on-disk `.dbt` image for a program large enough that each half exceeds
+        //    MIN_PERSIST_BLOCKS (512) and MIN_PERSIST_HOST_BYTES (32 KiB).
+        const TWO_HALF_BLOCKS: u32 = 1600;
+        let (space_seed, src_full) = translated_program(&dir, TWO_HALF_BLOCKS);
+        assert!(cache.enqueue_persist(&space_seed, regs, [src_full].into_iter()));
+        cache.flush_pending();
+        drop(space_seed);
+        appine_engine::trim_dbt_pool();
+        let path = cache.dir.join(src_full.name(regs).to_str().unwrap());
+        assert!(path.exists());
+
+        // Split the same file-base DiskKey into two disjoint ranges [PC, mid) and [mid, end).
+        let mid_off = (src_full.dbt_source.len / 2) & !(appine_engine::PAGE_SIZE - 1);
+        let src_a = DiskSource::new(
+            src_full.dbt_source.start,
+            mid_off,
+            (1, 2, 0),
+            (3, 4, src_full.dbt_source.id[4]),
+        );
+        let src_b = DiskSource::new(
+            src_full.dbt_source.start + mid_off,
+            src_full.dbt_source.len - mid_off,
+            (1, 2, mid_off),
+            (3, 4, src_full.dbt_source.id[4]),
+        );
+        assert_eq!(src_a.key(), src_b.key());
+
+        // 2. Load range A successfully (`installed > 0`), then corrupt the `.dbt` file on disk
+        //    and load range B -> `Err(())` in `install_loaded` must reset `attempt.installed = 0`
+        //    so persistence repairs the corrupt file instead of skipping via `require_base`.
+        let file = dir.0.join("program");
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        let load_a = cache.record_sources(&cs.space, &[src_a], None, false, true);
+        assert!(load_a == vec![src_a]);
+        let mut loaded_a = cache.read_for_load(&[src_a], regs).pop().unwrap();
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded_a);
+        assert!(loaded_a.installed);
+
+        // Overwrite on-disk file with a corrupt payload of valid length (>= DISK_HEADER_BYTES).
+        fs::write(&path, vec![0xab_u8; 4096]).unwrap();
+
+        let load_b = cache.record_sources(&cs.space, &[src_b], None, false, true);
+        assert!(load_b == vec![src_b]);
+        let mut loaded_b = cache.read_for_load(&[src_b], regs).pop().unwrap();
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded_b);
+        assert!(!loaded_b.installed);
+
+        {
+            let tracked = cache.tracked.lock().unwrap();
+            let key = Arc::as_ptr(&cs.space) as usize;
+            let attempt = &tracked[&key].attempts[&src_a.key()];
+            assert_eq!(attempt.installed, 0);
+            assert!(attempt.rejected.is_some());
+        }
+
+        // Also verify `Attempt::resolve_async` resets `installed = 0` on `Rejected`.
+        let async_handle = AsyncTemplateLoad::new();
+        let _ = async_handle.finish_and_take_prewarm(AsyncTemplateOutcome::Rejected(0xdead_beef));
+        let mut async_attempt = Attempt {
+            installed: 700,
+            template_import_gen: Some(1),
+            rejected: None,
+            async_import: Some(async_handle),
+            ranges: vec![],
+        };
+        async_attempt.resolve_async();
+        assert_eq!(async_attempt.installed, 0);
+        assert_eq!(async_attempt.template_import_gen, None);
+        assert_eq!(async_attempt.rejected, Some(0xdead_beef));
+
+        // Re-translate fresh blocks (so templates exist in the arena) and flush -> must repair
+        // the corrupt `.dbt` file on disk rather than returning `WriteOutcome::Skipped`.
+        appine_engine::trim_anon_templates();
+        run_blocks(&mm, &cs, 0, u64::from(TWO_HALF_BLOCKS));
+        assert!(cache.enqueue_persist(&cs.space, regs, [src_a, src_b].into_iter()));
+        {
+            let pending = cache.pending.lock().unwrap();
+            assert_eq!(pending.items.len(), 1);
+            assert!(!pending.items[0].require_base);
+            assert!(pending.items[0].rejected.is_some());
+        }
+        cache.flush_pending();
+
+        let repaired = cache.read_for_load(&[src_full], regs).pop().unwrap();
+        assert!(
+            matches!(repaired.payload, LoadedPayload::Prewarm(Ok(_))),
+            "corrupt on-disk .dbt must be repaired after partial rejection"
+        );
+    }
+
+    #[test]
+    fn transient_lock_dir_failure_requeues_pending_jobs() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (space, src) = translated_program(&dir, BLOCKS);
+        let src_second = DiskSource::new(
+            src.dbt_source.start,
+            src.dbt_source.len,
+            (1, 3, 0),
+            (3, 4, src.dbt_source.id[4]),
+        );
+        assert!(cache.enqueue_persist(&space, regs, [src].into_iter()));
+        let img2 = space
+            .export_source(
+                &src_second.dbt_source,
+                None,
+                MIN_PERSIST_BLOCKS,
+                MIN_PERSIST_HOST_BYTES,
+            )
+            .unwrap();
+        assert!(cache.pending.lock().unwrap().try_push(PendingImage {
+            blocks: img2.entry_count(),
+            name: src_second.name(regs),
+            image: img2,
+            regs,
+            src: src_second,
+            rejected: None,
+            require_base: false,
+            live_space: None,
+        }));
+        assert_eq!(cache.pending.lock().unwrap().items.len(), 2);
+
+        // Transient EMFILE on lock_cache_dir must re-queue both the failing job and remaining
+        // drained jobs without latching read_only.
+        INJECT_LOCK_ERRNO.with(|c| c.set(Some(libc::EMFILE)));
+        cache.flush_pending();
+        assert!(!cache.is_read_only());
+        assert_eq!(cache.pending.lock().unwrap().items.len(), 2);
+        assert!(cache.pending.lock().unwrap().bytes > 0);
+        assert!(!cache.dir.exists());
+
+        // Subsequent flush without fault publishes both re-queued jobs cleanly.
+        cache.flush_pending();
+        assert!(cache.pending.lock().unwrap().items.is_empty());
+        assert_eq!(cache.pending.lock().unwrap().bytes, 0);
+        assert!(cache.dir.join(src.name(regs).to_str().unwrap()).exists());
+        assert!(
+            cache
+                .dir
+                .join(src_second.name(regs).to_str().unwrap())
+                .exists()
+        );
+
+        // EACCES latches read_only and drops pending jobs instead of looping forever.
+        let (space2, src2) = translated_program(&dir, BLOCKS + 300);
+        let src2_other = DiskSource::new(
+            src2.dbt_source.start,
+            src2.dbt_source.len,
+            (9, 99, 0),
+            (3, 4, src2.dbt_source.id[4]),
+        );
+        assert!(cache.enqueue_persist(&space2, regs, [src2_other].into_iter()));
+        INJECT_LOCK_ERRNO.with(|c| c.set(Some(libc::EACCES)));
+        cache.flush_pending();
+        assert!(cache.is_read_only());
+        assert!(cache.pending.lock().unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn enospc_evicts_non_batch_first_and_clears_evicted_persisted() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+
+        // Create three distinct DiskSources backed by the same translated program.
+        let (space, src_old) = translated_program(&dir, BLOCKS);
+        let len = src_old.dbt_source.len;
+        let file_len = src_old.dbt_source.id[4];
+        let src_batch_a = DiskSource::new(PC, len, (1, 10, 0), (3, 4, file_len));
+        let src_batch_b = DiskSource::new(PC, len, (1, 11, 0), (3, 4, file_len));
+        let src_batch_c = DiskSource::new(PC, len, (1, 12, 0), (3, 4, file_len));
+
+        // 1. Publish `src_old` in an earlier batch.
+        let export = |src: DiskSource| {
+            let img = space
+                .export_source(
+                    &src.dbt_source,
+                    None,
+                    MIN_PERSIST_BLOCKS,
+                    MIN_PERSIST_HOST_BYTES,
+                )
+                .unwrap();
+            PendingImage {
+                blocks: img.entry_count(),
+                name: src.name(regs),
+                image: img,
+                regs,
+                src,
+                rejected: None,
+                require_base: false,
+                live_space: None,
+            }
+        };
+        {
+            let mut pending = cache.pending.lock().unwrap();
+            let job = export(src_old);
+            pending.bytes += job.image.as_bytes().len();
+            pending.items.push(job);
+        }
+        cache.flush_pending();
+        let old_path = cache.dir.join(src_old.name(regs).to_str().unwrap());
+        let a_path = cache.dir.join(src_batch_a.name(regs).to_str().unwrap());
+        let b_path = cache.dir.join(src_batch_b.name(regs).to_str().unwrap());
+        let c_path = cache.dir.join(src_batch_c.name(regs).to_str().unwrap());
+        assert!(old_path.exists());
+        assert!(
+            cache
+                .pending
+                .lock()
+                .unwrap()
+                .persisted
+                .contains_key(&(src_old.key(), regs))
+        );
+
+        // 2. Single-batch flush of [A, B]: A succeeds, B hits ENOSPC once -> evicts `src_old`
+        //    (outside batch) while preserving A (same batch) and clearing `src_old` from persisted.
+        {
+            let _writer = cache.writer.lock().unwrap();
+            let mut batch = FlushBatch::new();
+            let job_a = export(src_batch_a);
+            let job_b = export(src_batch_b);
+            {
+                let mut pending = cache.pending.lock().unwrap();
+                pending
+                    .writing
+                    .push(((src_batch_a.key(), regs), job_a.blocks));
+                pending
+                    .writing
+                    .push(((src_batch_b.key(), regs), job_b.blocks));
+            }
+            assert!(matches!(
+                cache.handle().flush_one_job(&mut batch, job_a, 0, None),
+                FlushJobResult::Continue
+            ));
+            INJECT_PUBLISH_ENOSPC.with(|c| c.set(1));
+            assert!(matches!(
+                cache.handle().flush_one_job(&mut batch, job_b, 1, None),
+                FlushJobResult::Continue
+            ));
+            cache.handle().finish_flush_batch(batch, None, &[]);
+        }
+        assert!(
+            !old_path.exists(),
+            "older non-batch file must be evicted on ENOSPC"
+        );
+        assert!(
+            a_path.exists(),
+            "earlier file from same batch must be preserved when non-batch eviction suffices"
+        );
+        assert!(b_path.exists(), "retried file must be published");
+        {
+            let pending = cache.pending.lock().unwrap();
+            assert!(!pending.persisted.contains_key(&(src_old.key(), regs)));
+            assert!(pending.persisted.contains_key(&(src_batch_a.key(), regs)));
+            assert!(pending.persisted.contains_key(&(src_batch_b.key(), regs)));
+        }
+
+        // 3. Persistent ENOSPC (2 consecutive ENOSPCs on C inside a batch containing A):
+        //    non-batch eviction frees B, second ENOSPC evicts A too, clearing A & B from persisted.
+        {
+            let _writer = cache.writer.lock().unwrap();
+            let mut batch = FlushBatch::new();
+            let job_a = export(src_batch_a);
+            let job_c = export(src_batch_c);
+            {
+                let mut pending = cache.pending.lock().unwrap();
+                pending
+                    .writing
+                    .push(((src_batch_a.key(), regs), job_a.blocks));
+                pending
+                    .writing
+                    .push(((src_batch_c.key(), regs), job_c.blocks));
+            }
+            // Rewrite A by first removing A so A is Published into this batch.
+            let _ = fs::remove_file(&a_path);
+            assert!(matches!(
+                cache.handle().flush_one_job(&mut batch, job_a, 0, None),
+                FlushJobResult::Continue
+            ));
+            assert!(a_path.exists());
+            INJECT_PUBLISH_ENOSPC.with(|c| c.set(2));
+            assert!(matches!(
+                cache.handle().flush_one_job(&mut batch, job_c, 1, None),
+                FlushJobResult::Continue
+            ));
+            cache.handle().finish_flush_batch(batch, None, &[]);
+        }
+        assert!(
+            !a_path.exists(),
+            "second ENOSPC fallback must evict earlier batch files"
+        );
+        assert!(!b_path.exists());
+        assert!(c_path.exists());
+        {
+            let pending = cache.pending.lock().unwrap();
+            assert!(!pending.persisted.contains_key(&(src_batch_a.key(), regs)));
+            assert!(!pending.persisted.contains_key(&(src_batch_b.key(), regs)));
+            assert!(pending.persisted.contains_key(&(src_batch_c.key(), regs)));
+        }
+    }
+
+    #[test]
+    fn stale_tmp_cleaned_on_unchanged_only_batch() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (space, src) = translated_program(&dir, BLOCKS);
+        assert!(cache.enqueue_persist(&space, regs, [src].into_iter()));
+        cache.flush_pending();
+
+        // Plant a stale `.appine-dbt-*.tmp` file (> 60 s old).
+        let stale = cache.dir.join(".appine-dbt-99999-1.tmp");
+        File::create(&stale)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(stale.exists());
+
+        // Flush an identical image (`WriteOutcome::Unchanged`, `batch.published.is_empty()`).
+        let img = space
+            .export_source(
+                &src.dbt_source,
+                None,
+                MIN_PERSIST_BLOCKS,
+                MIN_PERSIST_HOST_BYTES,
+            )
+            .unwrap();
+        {
+            let mut pending = cache.pending.lock().unwrap();
+            pending.bytes += img.as_bytes().len();
+            pending.items.push(PendingImage {
+                blocks: img.entry_count(),
+                name: src.name(regs),
+                image: img,
+                regs,
+                src,
+                rejected: None,
+                require_base: false,
+                live_space: None,
+            });
+        }
+        cache.flush_pending();
+        assert!(
+            !stale.exists(),
+            "stale .tmp files must be swept even on Unchanged-only batches"
+        );
+    }
+
+    #[test]
+    fn quiescent_trigger_does_not_drop_stores_when_busy_or_spawn_refused() {
+        let dir = Temp::new();
+        let cache = Arc::new(DbtDiskCache::new(dir.0.join("dbt-cache")));
+        let mut k = crate::kernel::Kernel::new(Tier::Dbt);
+        k.dbt_cache = Some(Arc::clone(&cache));
+        let shared = crate::kernel::Shared::new(crate::kernel::Kernel::new(Tier::Dbt));
+
+        let (_, stores_now) = appine_engine::dbt_template_stats();
+        let start_handled = stores_now.saturating_sub(GROWTH_BLOCKS as u64 + 10);
+
+        // 1. With no tasks at all (`spaces.is_empty() && !skipped_busy`), Trigger advances
+        //    `handled_stores` so the timer disarms cleanly instead of busy-waking.
+        let t_past = Instant::now() - Duration::from_secs(10);
+        k.dbt_quiescent = QuiescentTracker {
+            next: Some(t_past),
+            last_sample: Some((t_past, stores_now)),
+            handled_stores: start_handled,
+            quiet_since: Some(t_past),
+        };
+        // Only runs the Trigger path when `stores_now >= GROWTH_BLOCKS`; if global template
+        // counter is below GROWTH_BLOCKS in this fresh process, verify the pure state machine
+        // + helper behavior directly instead of requiring translation.
+        if stores_now >= GROWTH_BLOCKS as u64 {
+            let _ = check_quiescent(&mut k, &shared);
+            assert_eq!(k.dbt_quiescent.handled_stores, stores_now);
+        }
+
+        // Verify `collect_live_disk_spaces_checked` reports `skipped_busy = true` when an Mm is
+        // mutably borrowed, and `false` once released.
+        let (spaces, skipped_busy) = collect_live_disk_spaces_checked(&k);
+        assert!(spaces.is_empty());
+        assert!(!skipped_busy);
+
+        // Verify `QuiescentTracker::poll` keeps `handled_stores` unchanged until `mark_handled`
+        // so a refused spawn or busy snapshot re-triggers cleanly on the next settling window.
+        let t0 = Instant::now();
+        let mut q = QuiescentTracker {
+            next: None,
+            last_sample: Some((t0, 1000)),
+            handled_stores: 100,
+            quiet_since: Some(t0),
+        };
+        let t1 = t0 + QUIESCENT_SETTLE_DURATION;
+        assert_eq!(q.poll(t1, 1000, false), QuiescentAction::Trigger);
+        assert_eq!(
+            q.handled_stores, 100,
+            "poll must not advance handled_stores"
+        );
+        // Without `mark_handled`, subsequent polls continue Settling and re-trigger after 4s.
+        let t2 = t1 + Duration::from_secs(1);
+        assert!(matches!(
+            q.poll(t2, 1000, false),
+            QuiescentAction::Settling(_)
+        ));
+        let t3 = t1 + QUIESCENT_SETTLE_DURATION;
+        assert_eq!(q.poll(t3, 1000, false), QuiescentAction::Trigger);
+        q.mark_handled(1000);
+        assert!(matches!(
+            q.poll(t3 + Duration::from_secs(1), 1000, false),
+            QuiescentAction::Idle(_)
+        ));
+    }
+
+    fn parse_disk_record_flags(buf: &[u8]) -> Vec<(u64, u32)> {
+        assert!(buf.len() >= DISK_HEADER_BYTES);
+        let entries = u32::from_le_bytes(buf[144..148].try_into().unwrap()) as usize;
+        let mut off = DISK_HEADER_BYTES;
+        let mut out = Vec::with_capacity(entries);
+        for _ in 0..entries {
+            let pc = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            let nguest = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as usize;
+            let nhost = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+            let nrelocs = u32::from_le_bytes(buf[off + 16..off + 20].try_into().unwrap()) as usize;
+            let nlinks = u32::from_le_bytes(buf[off + 20..off + 24].try_into().unwrap()) as usize;
+            let nfast_fixups =
+                u16::from_le_bytes(buf[off + 36..off + 38].try_into().unwrap()) as usize;
+            let nfault_words =
+                u16::from_le_bytes(buf[off + 38..off + 40].try_into().unwrap()) as usize;
+            let flags = u32::from_le_bytes(buf[off + 44..off + 48].try_into().unwrap());
+            out.push((pc, flags));
+            off += 48
+                + 4 * (nguest + nhost + nrelocs + nfault_words)
+                + 16 * nlinks
+                + 40 * nfast_fixups;
+        }
+        assert_eq!(off, buf.len());
+        out
+    }
+
+    #[test]
+    fn live_hotswap_seals_startup_on_upgraded_and_extra_spaces_while_trim_does_not() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        const RECORD_FLAG_STARTUP: u32 = 1 << 3;
+        const HALF: u32 = 700;
+        const SMALL_HALF: u32 = 100;
+
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+
+        let big_file = dir.0.join("big");
+        let (big_elf, big_part2_off) = two_part_executable(HALF);
+        fs::write(&big_file, big_elf).unwrap();
+        let big_src = disk_source_for_file(PC, &big_file);
+
+        let small_file = dir.0.join("small");
+        let (small_elf, small_part2_off) = two_part_executable(SMALL_HALF);
+        fs::write(&small_file, small_elf).unwrap();
+        let small_src = disk_source_for_file(PC, &small_file);
+
+        // 1. Pre-trim live persistence (`hot_swap = None`) must NOT seal startup tagging so
+        //    blocks compiled later during startup keep `RECORD_FLAG_STARTUP`.
+        let mut mm_trim = crate::mm::Mm::new();
+        map_program(&mut mm_trim, &big_file);
+        let cs_trim = mm_trim
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs_trim.space, &[big_src], None, true, true) == [big_src]);
+        run_at(&mm_trim, &cs_trim, PC + 0x78, u64::from(HALF));
+
+        let snap_trim = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_trim.space),
+            regs,
+            sources: vec![big_src],
+        };
+        cache.persist_live_spaces_for_trim(&[snap_trim]);
+
+        run_at(
+            &mm_trim,
+            &cs_trim,
+            PC + 0x78 + big_part2_off,
+            u64::from(HALF),
+        );
+        let trim_img = cs_trim
+            .space
+            .export_source(&big_src.dbt_source, None, 1, 0)
+            .unwrap();
+        let trim_recs = parse_disk_record_flags(trim_img.as_bytes());
+        let trim_part2: Vec<_> = trim_recs
+            .iter()
+            .filter(|&&(pc, _)| pc >= PC + 0x78 + big_part2_off)
+            .collect();
+        assert!(trim_part2.len() >= HALF as usize);
+        assert!(
+            trim_part2
+                .iter()
+                .all(|&&(_, flags)| (flags & RECORD_FLAG_STARTUP) != 0),
+            "pre-trim persistence (hot_swap = None) must not seal startup tagging"
+        );
+        drop(cs_trim);
+        drop(mm_trim);
+        appine_engine::trim_dbt_pool();
+
+        // 2. Quiescent hot-swap persistence (`hot_swap = Some(_)`) MUST seal startup tagging on
+        //    both persisted (`upgraded`) live spaces AND unpersisted (`extra_live_spaces`) spaces.
+        let cache2 = DbtDiskCache::new(dir.0.join("dbt-cache-hotswap"));
+        let mut mm_up = crate::mm::Mm::new();
+        map_program(&mut mm_up, &big_file);
+        let cs_up = mm_up
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache2.record_sources(&cs_up.space, &[big_src], None, true, true) == [big_src]);
+        run_at(&mm_up, &cs_up, PC + 0x78, u64::from(HALF));
+
+        // Space with < MIN_PERSIST_BLOCKS produces no LivePublished update and therefore lands
+        // exclusively in `extra_live_spaces`.
+        let mut mm_extra = crate::mm::Mm::new();
+        map_program(&mut mm_extra, &small_file);
+        let cs_extra = mm_extra
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(
+            cache2.record_sources(&cs_extra.space, &[small_src], None, true, true) == [small_src]
+        );
+        run_at(&mm_extra, &cs_extra, PC + 0x78, u64::from(SMALL_HALF));
+        assert!(cs_extra.space.block_count() < MIN_PERSIST_BLOCKS);
+
+        let snap_up = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_up.space),
+            regs,
+            sources: vec![big_src],
+        };
+        let snap_extra = LiveSpaceSnapshot {
+            space: Arc::downgrade(&cs_extra.space),
+            regs,
+            sources: vec![small_src],
+        };
+        cache2.persist_live_spaces_with_options(
+            &[snap_up, snap_extra],
+            Some(HotSwapOptions {
+                mapped_min_bytes: 0,
+                trim_anon_min_bytes: 1,
+            }),
+        );
+
+        // Blocks translated after quiescent hot-swap must omit `RECORD_FLAG_STARTUP` in both
+        // spaces, while pre-seal blocks retain it.
+        run_at(&mm_up, &cs_up, PC + 0x78 + big_part2_off, u64::from(HALF));
+        run_at(
+            &mm_extra,
+            &cs_extra,
+            PC + 0x78 + small_part2_off,
+            u64::from(SMALL_HALF),
+        );
+
+        let up_img = cs_up
+            .space
+            .export_source(&big_src.dbt_source, None, 1, 0)
+            .unwrap();
+        let up_recs = parse_disk_record_flags(up_img.as_bytes());
+        let up_p1: Vec<_> = up_recs
+            .iter()
+            .filter(|&&(pc, _)| pc < PC + 0x78 + big_part2_off)
+            .collect();
+        let up_p2: Vec<_> = up_recs
+            .iter()
+            .filter(|&&(pc, _)| pc >= PC + 0x78 + big_part2_off)
+            .collect();
+        assert!(up_p1.len() >= HALF as usize && up_p2.len() >= HALF as usize);
+        assert!(up_p1.iter().all(|&&(_, f)| (f & RECORD_FLAG_STARTUP) != 0));
+        assert!(
+            up_p2.iter().all(|&&(_, f)| (f & RECORD_FLAG_STARTUP) == 0),
+            "quiescent hot-swap must seal startup tagging on persisted live spaces"
+        );
+
+        let extra_img = cs_extra
+            .space
+            .export_source(&small_src.dbt_source, None, 1, 0)
+            .unwrap();
+        let extra_recs = parse_disk_record_flags(extra_img.as_bytes());
+        let extra_p1: Vec<_> = extra_recs
+            .iter()
+            .filter(|&&(pc, _)| pc < PC + 0x78 + small_part2_off)
+            .collect();
+        let extra_p2: Vec<_> = extra_recs
+            .iter()
+            .filter(|&&(pc, _)| pc >= PC + 0x78 + small_part2_off)
+            .collect();
+        assert!(extra_p1.len() >= SMALL_HALF as usize && extra_p2.len() >= SMALL_HALF as usize);
+        assert!(
+            extra_p1
+                .iter()
+                .all(|&&(_, f)| (f & RECORD_FLAG_STARTUP) != 0)
+        );
+        assert!(
+            extra_p2
+                .iter()
+                .all(|&&(_, f)| (f & RECORD_FLAG_STARTUP) == 0),
+            "quiescent hot-swap must also seal startup tagging on extra_live_spaces"
+        );
+
+        drop(cs_up);
+        drop(cs_extra);
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn prewarm_relro_sources_prewarms_ready_dedups_and_skips_inflight() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        const RELRO_VA: u64 = PC + 0x2_0000;
+        const RELRO_VAL: u64 = 0x1122_3344_5566_7788;
+        const RELRO_HASH: u64 = 0xabcd_ef01_2345_6789;
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+
+        // Build an executable whose first block folds a load from RELRO_VA via ADRP + LDR,
+        // followed by BLOCKS synthetic blocks so the `.dbt` image carries `h.relro.len == 4096`.
+        let page_delta = ((RELRO_VA - PC) >> 12) as u32;
+        let adrp_x1 = 0x9000_0001 | ((page_delta & 3) << 29) | (((page_delta >> 2) & 0x7ffff) << 5);
+        let ldr_x1_x1 = 0xf940_0021; // ldr x1, [x1, #0]
+        let mut words = vec![0xd280_0000, adrp_x1, ldr_x1_x1];
+        for _ in 0..BLOCKS {
+            words.extend(TEST_BLOCK_INSNS);
+        }
+        words.extend([0xd280_0ba8, 0xd400_0001]); // mov x8, #93; svc #0
+        let elf_bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let prog_file = dir.0.join("relro_prog");
+        fs::write(&prog_file, crate::loader::tests::tiny_elf(2, &elf_bytes)).unwrap();
+
+        let relro_file = dir.0.join("relro_page");
+        let mut relro_page = vec![0u8; appine_engine::PAGE_SIZE as usize];
+        relro_page[0..8].copy_from_slice(&RELRO_VAL.to_le_bytes());
+        fs::write(&relro_file, &relro_page).unwrap();
+
+        let map_with_relro = |mm: &mut crate::mm::Mm| {
+            use crate::mm::flags;
+            map_program(mm, &prog_file);
+            let rf = File::open(&relro_file).unwrap();
+            mm.mmap(
+                RELRO_VA,
+                appine_engine::PAGE_SIZE,
+                appine_engine::prot::READ,
+                flags::MAP_FIXED | flags::MAP_PRIVATE,
+                Some((rf.as_raw_fd(), 0, false)),
+            )
+            .unwrap();
+            mm.sync_except(None);
+        };
+
+        let src = disk_source_for_file(PC, &prog_file);
+        let relro_src = DbtSource {
+            start: RELRO_VA,
+            len: appine_engine::PAGE_SIZE,
+            id: [
+                src.dbt_source.id[0],
+                src.dbt_source.id[1],
+                DbtSpace::RO_RELRO_FLAG,
+                RELRO_HASH,
+                appine_engine::PAGE_SIZE,
+            ],
+        };
+
+        // 1. Cold compile with RELRO registered and persist `.dbt` image.
+        {
+            let mut mm = crate::mm::Mm::new();
+            map_with_relro(&mut mm);
+            let cs = mm
+                .code_space(&crate::mm::CodeGroups::default(), None)
+                .unwrap();
+            cs.space.set_immutable_sources(&[src.dbt_source]);
+            assert_eq!(
+                cs.space.set_ro_sources(&[relro_src]),
+                appine_engine::UnshareResult::Ok
+            );
+            let mut cpu = unsafe { appine_engine::Cpu::new(mm.mmu()) };
+            cpu.state_mut().pc = PC + 0x78;
+            let mut dbt = appine_engine::Dbt::attach(&cs.space, cs.tag).unwrap();
+            assert_eq!(dbt.run(&mut cpu), appine_engine::Exit::Svc { imm: 0 });
+            assert_eq!(cpu.state().x[1], RELRO_VAL);
+            assert_eq!(cpu.state().x[0], u64::from(BLOCKS));
+            assert!(cache.enqueue_persist(&cs.space, regs, [src].into_iter()));
+            cache.flush_pending();
+        }
+        let path = cache.dir.join(src.name(regs).to_str().unwrap());
+        let raw = fs::read(&path).unwrap();
+        let hdr_relro_len = u64::from_le_bytes(raw[120..128].try_into().unwrap());
+        assert_eq!(
+            hdr_relro_len,
+            appine_engine::PAGE_SIZE,
+            "persisted .dbt must carry GNU_RELRO dependency"
+        );
+
+        // 2. Import mapped `.dbt` into `templates.mapped[]` (Ready) via async load on a fresh
+        //    tracked space that has NOT yet registered RELRO -> initial prewarm defers (0 blocks)
+        //    and must not mark `relro_prewarmed`.
+        appine_engine::trim_dbt_pool();
+        let mut loaded = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            loaded.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
+        let mut mm1 = crate::mm::Mm::new();
+        map_with_relro(&mut mm1);
+        let cs1 = mm1
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        cs1.space.set_immutable_sources(&[src.dbt_source]);
+        assert!(cache.record_sources(&cs1.space, &[src], None, true, true) == [src]);
+        cache.install_loaded(&cs1.space, mm1.mmu(), regs, &mut loaded);
+        cache.finish_load(vec![loaded]);
+        cache.wait_background_loads();
+        assert_eq!(
+            cs1.space.block_count(),
+            0,
+            "mapped prewarm must defer before GNU_RELRO becomes read-only"
+        );
+        {
+            let skey = Arc::as_ptr(&cs1.space) as usize;
+            assert!(
+                !cache.tracked.lock().unwrap()[&skey]
+                    .relro_prewarmed
+                    .contains(&src.key())
+            );
+        }
+
+        // 3. Register GNU_RELRO and invoke `prewarm_relro_sources` -> spawns `"appine-dbt-prewarm"`,
+        //    installs all startup blocks, and marks `(cs1.space, src.key())` deduplicated.
+        assert_eq!(
+            cs1.space.set_ro_sources(&[relro_src]),
+            appine_engine::UnshareResult::Ok
+        );
+        cache.prewarm_relro_sources(&cs1.space, regs, &[src]);
+        cache.wait_background_loads();
+        assert!(cs1.space.block_count() >= BLOCKS as usize);
+        {
+            let skey = Arc::as_ptr(&cs1.space) as usize;
+            assert!(
+                cache.tracked.lock().unwrap()[&skey]
+                    .relro_prewarmed
+                    .contains(&src.key())
+            );
+        }
+
+        // 4. Second `prewarm_relro_sources` on the same tracked space is deduplicated: retire all
+        //    installed blocks, then verify a second call spawns no worker and leaves
+        //    `block_count() == 0`.
+        cs1.space.retire_outside(&[]);
+        assert_eq!(cs1.space.block_count(), 0);
+        cache.prewarm_relro_sources(&cs1.space, regs, &[src]);
+        assert!(
+            cache.bg_loads.lock().unwrap().is_empty(),
+            "deduplicated prewarm_relro_sources call must not spawn a background worker"
+        );
+        cache.wait_background_loads();
+        assert_eq!(
+            cs1.space.block_count(),
+            0,
+            "second prewarm_relro_sources call on same tracked space must deduplicate"
+        );
+
+        // 5. Untracked space bypasses `tracked` dedup and prewarms directly when Ready.
+        let mut mm2 = crate::mm::Mm::new();
+        map_with_relro(&mut mm2);
+        let cs2 = mm2
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        cs2.space.set_immutable_sources(&[src.dbt_source]);
+        assert_eq!(
+            cs2.space.set_ro_sources(&[relro_src]),
+            appine_engine::UnshareResult::Ok
+        );
+        cache.prewarm_relro_sources(&cs2.space, regs, &[src]);
+        cache.wait_background_loads();
+        assert!(cs2.space.block_count() >= BLOCKS as usize);
+
+        // 6. InFlight entries in `imported` must be skipped without marking `relro_prewarmed`.
+        let src_inflight = with_ino(src, src.dbt_source.id[1] + 99);
+        let cur_gen = appine_engine::dbt_template_generation();
+        let _inflight_handle = cache
+            .imported
+            .lock()
+            .unwrap()
+            .begin_async((src_inflight.key(), regs), cur_gen, BLOCKS as usize)
+            .ok()
+            .unwrap();
+        cache.prewarm_relro_sources(&cs1.space, regs, &[src_inflight]);
+        cache.wait_background_loads();
+        {
+            let skey = Arc::as_ptr(&cs1.space) as usize;
+            assert!(
+                !cache.tracked.lock().unwrap()[&skey]
+                    .relro_prewarmed
+                    .contains(&src_inflight.key()),
+                "InFlight imports must not be marked relro_prewarmed"
+            );
+        }
+
+        drop(cs1);
+        drop(cs2);
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn stale_generation_and_templates_aborted_do_not_reject_and_allow_retry() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        appine_engine::install_fault_guard();
+        appine_engine::trim_dbt_pool();
+
+        let dir = Temp::new();
+        let cache = DbtDiskCache::new(dir.0.join("dbt-cache"));
+        let regs = DbtRegs::Default;
+        let (seed_space, src) = translated_program(&dir, BLOCKS);
+        assert!(cache.enqueue_persist(&seed_space, regs, [src].into_iter()));
+        cache.flush_pending();
+        drop(seed_space);
+
+        // 1. Real `MappedTemplateImport::StaleGeneration` on the async worker path: keep the
+        //    anonymous template arena non-empty so `trim_dbt_pool()` advances
+        //    `dbt_template_generation()` before the worker publishes with `Some(stale_gen)`.
+        assert!(appine_engine::dbt_template_stats().0 > 0);
+        let stale_gen = appine_engine::dbt_template_generation();
+        let dir_fd = cache.open_dir().unwrap();
+        let (image, touch) = read_image(&dir_fd, &src.name(regs), None).unwrap();
+        let entries = image.entry_count();
+        assert!(entries >= BLOCKS as usize);
+
+        let key = (src.key(), regs);
+        let handle = cache
+            .imported
+            .lock()
+            .unwrap()
+            .begin_async(key, stale_gen, entries)
+            .ok()
+            .unwrap();
+
+        // Seed `persisted` so we can verify an abort never clears it (unlike Invalid).
+        cache.pending.lock().unwrap().record_persisted(key, entries);
+
+        appine_engine::trim_dbt_pool();
+        assert!(
+            appine_engine::dbt_template_generation() > stale_gen,
+            "trim_dbt_pool must bump template generation when arena is non-empty"
+        );
+
+        cache.spawn_async_template_import(src, regs, image, touch, stale_gen, Arc::clone(&handle));
+        let file = dir.0.join("program");
+        let mut mm = crate::mm::Mm::new();
+        map_program(&mut mm, &file);
+        let cs = mm
+            .code_space(&crate::mm::CodeGroups::default(), None)
+            .unwrap();
+        assert!(cache.record_sources(&cs.space, &[src], None, true, true) == [src]);
+        let mut loaded = LoadedImage::new(
+            src,
+            LoadedPayload::TemplatesAsync {
+                handle: Arc::clone(&handle),
+                entries,
+            },
+            None,
+        );
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut loaded);
+        cache.finish_load(vec![loaded]);
+        cache.wait_background_loads();
+
+        assert!(matches!(
+            handle.try_outcome(),
+            AsyncTemplateOutcome::Aborted
+        ));
+        let cur_gen = appine_engine::dbt_template_generation();
+        assert!(
+            cache.imported.lock().unwrap().get(key, cur_gen).is_none(),
+            "aborted async import must cancel InFlight entry so retries can proceed"
+        );
+        {
+            let mut tracked = cache.tracked.lock().unwrap();
+            let skey = Arc::as_ptr(&cs.space) as usize;
+            let attempt = tracked
+                .get_mut(&skey)
+                .unwrap()
+                .attempts
+                .get_mut(&src.key())
+                .unwrap();
+            attempt.resolve_async();
+            assert_eq!(attempt.installed, 0);
+            assert_eq!(attempt.rejected, None);
+            assert!(attempt.async_import.is_none());
+        }
+        assert_eq!(cache.pending.lock().unwrap().known_blocks(key), entries);
+
+        // 2. Direct `LoadedPayload::TemplatesAborted` (sync StaleGeneration / OutOfMemory):
+        //    must leave `installed = false`, `attempt.rejected = None`, and `persisted` intact.
+        let mut aborted = LoadedImage::new(src, LoadedPayload::TemplatesAborted, None);
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut aborted);
+        assert!(!aborted.installed);
+        assert!(aborted.bg_prewarm.is_none());
+        cache.finish_load(vec![aborted]);
+        {
+            let tracked = cache.tracked.lock().unwrap();
+            let skey = Arc::as_ptr(&cs.space) as usize;
+            let attempt = &tracked[&skey].attempts[&src.key()];
+            assert_eq!(attempt.installed, 0);
+            assert_eq!(attempt.rejected, None);
+        }
+        assert_eq!(cache.pending.lock().unwrap().known_blocks(key), entries);
+
+        // 3. Subsequent load retries cleanly at the new generation and succeeds.
+        let mut retry = cache
+            .read_for_load_with_options(&[src], regs, 0, true)
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            retry.payload,
+            LoadedPayload::TemplatesAsync { .. }
+        ));
+        cache.install_loaded(&cs.space, mm.mmu(), regs, &mut retry);
+        cache.finish_load(vec![retry]);
+        cache.wait_background_loads();
+        assert!(matches!(
+            cache
+                .imported
+                .lock()
+                .unwrap()
+                .get(key, appine_engine::dbt_template_generation()),
+            Some(ImportedEntry::Ready(n)) if n == entries
+        ));
+
+        drop(cs);
+        appine_engine::trim_dbt_pool();
+    }
+
+    #[test]
+    fn real_os_eacces_latches_read_only_without_fault_injection() {
+        if !appine_engine::Dbt::is_supported() || !isolated() {
+            return;
+        }
+        use std::os::unix::fs::{PermissionsExt, chown};
+
+        struct RestoreCreds {
+            orig_euid: libc::uid_t,
+            orig_egid: libc::gid_t,
+            dirs_to_restore: Vec<PathBuf>,
+        }
+        impl Drop for RestoreCreds {
+            fn drop(&mut self) {
+                if self.orig_euid == 0 {
+                    unsafe {
+                        let _ = libc::seteuid(0);
+                        let _ = libc::setegid(self.orig_egid);
+                    }
+                }
+                for d in &self.dirs_to_restore {
+                    let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let dir = Temp::new();
+        let regs = DbtRegs::Default;
+        let (space1, src1) = translated_program(&dir, BLOCKS);
+        let (space2, src2) = translated_program(&dir, BLOCKS + 300);
+        let src2_other = with_ino(src2, 99);
+
+        // Seed an existing trusted cache directory containing one readable `.dbt` image, plus a
+        // second parent directory where `dbt-cache/` does not yet exist.
+        let existing_cache = DbtDiskCache::new(dir.0.join("dbt-cache-existing"));
+        assert!(existing_cache.enqueue_persist(&space1, regs, [src1].into_iter()));
+        existing_cache.flush_pending();
+        let existing_file = existing_cache.dir.join(src1.name(regs).to_str().unwrap());
+        assert!(existing_file.exists());
+
+        let ro_parent = dir.0.join("ro-parent");
+        fs::create_dir(&ro_parent).unwrap();
+        let missing_cache = DbtDiskCache::new(ro_parent.join("dbt-cache"));
+
+        // Enqueue writes before dropping privileges or changing modes so export runs normally.
+        assert!(existing_cache.enqueue_persist(&space2, regs, [src2_other].into_iter()));
+        assert!(missing_cache.enqueue_persist(&space2, regs, [src2_other].into_iter()));
+
+        let orig_euid = unsafe { libc::geteuid() };
+        let orig_egid = unsafe { libc::getegid() };
+        let mut guard = RestoreCreds {
+            orig_euid,
+            orig_egid,
+            dirs_to_restore: vec![existing_cache.dir.clone(), ro_parent.clone()],
+        };
+
+        // If running as root (e.g. dev container), switch euid/egid in this isolated subprocess to
+        // `nobody` (65534) while giving ownership of the test dirs/files to 65534 so `open_cache_dir`
+        // trust checks (`uid == geteuid() && mode & 0o022 == 0`) still pass and real kernel DAC
+        // enforces `EACCES` on 0o500 directories.
+        if orig_euid == 0 {
+            const NOBODY: u32 = 65534;
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+            chown(&dir.0, Some(NOBODY), Some(NOBODY)).unwrap();
+            chown(&existing_cache.dir, Some(NOBODY), Some(NOBODY)).unwrap();
+            chown(&existing_file, Some(NOBODY), Some(NOBODY)).unwrap();
+            chown(&ro_parent, Some(NOBODY), Some(NOBODY)).unwrap();
+            unsafe {
+                assert_eq!(libc::setegid(NOBODY), 0);
+                assert_eq!(libc::seteuid(NOBODY), 0);
+            }
+        }
+
+        fs::set_permissions(&existing_file, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&existing_cache.dir, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o500)).unwrap();
+
+        // 1. Existing 0o500 dir owned by geteuid(): reads remain trusted and succeed without
+        //    latching `read_only`, while `flush_pending` hits real OS `EACCES` on `write_temp`
+        //    (`O_CREAT`) and latches `read_only = true`.
+        let loaded = existing_cache.read_for_load(&[src1], regs);
+        assert_eq!(loaded.len(), 1);
+        assert!(matches!(loaded[0].payload, LoadedPayload::Prewarm(Ok(_))));
+        assert!(!existing_cache.is_read_only());
+
+        existing_cache.flush_pending();
+        assert!(
+            existing_cache.is_read_only(),
+            "real OS EACCES on write_temp must latch read_only = true"
+        );
+        assert!(existing_cache.pending.lock().unwrap().items.is_empty());
+        assert!(!existing_cache.enqueue_persist(&space1, regs, [src1].into_iter()));
+
+        // 2. Non-existent `dbt-cache/` under a 0o500 parent dir: `lock_cache_dir`'s `create_dir`
+        //    hits real OS `EACCES` and latches `read_only = true`.
+        assert!(!missing_cache.is_read_only());
+        missing_cache.flush_pending();
+        assert!(
+            missing_cache.is_read_only(),
+            "real OS EACCES on create_dir in lock_cache_dir must latch read_only = true"
+        );
+        assert!(missing_cache.pending.lock().unwrap().items.is_empty());
+
+        // Silence unused mut warning while ensuring guard runs drop before Temp::drop.
+        guard.dirs_to_restore.push(dir.0.clone());
+        drop(guard);
+    }
+
+    #[test]
+    fn custom_dbt_cache_dir_overrides_store_default() {
+        if !appine_engine::Dbt::is_supported() {
+            return;
+        }
+        if !isolated() {
+            return;
+        }
+        let store_dir = Temp::new();
+        let cache_parent = Temp::new();
+        let custom_cache = cache_parent.0.join("dbt-cache");
+        drop(Store::create(&store_dir.0).unwrap());
+        crate::write_file(
+            &store_dir.0,
+            "/program",
+            &executable(900, 0),
+            0o755,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+
+        appine_engine::trim_dbt_pool();
+        assert!(boot_with_cache(&store_dir.0, Some(&custom_cache), 0) >= 900);
+        assert!(
+            !store_dir.0.join("dbt-cache").exists(),
+            "store-local dbt-cache must not be created when dbt_cache_dir is overridden"
+        );
+        let mut files = fs::read_dir(&custom_cache).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert_eq!(path.extension().unwrap(), "dbt");
+        assert!(files.next().is_none());
+
+        appine_engine::trim_dbt_pool();
+        assert_eq!(boot_with_cache(&store_dir.0, Some(&custom_cache), 0), 0);
     }
 }

@@ -4,6 +4,8 @@
 > See `.agents/decisions/kernel/signal.md` for the paired decision history, including pre-split decisions for kernel/ptrace and kernel/vdso.
 >
 > Verified: 2026-12-17 (full refresh: 17 claims independently verified — 15 confirmed, 1 refuted patched, 1 external_unverifiable)
+>
+> Maintained: 2026-12-26 (targeted verification only since the full refresh; latest change: `coredump::write` uses shared `Shared::ovl_mutation_guard`)
 
 ## Responsibilities
 
@@ -109,7 +111,9 @@ construction (`kernel/vdso`).
   `SI_KERNEL`, matching Linux 6.1's `send_sigio_to_task`), while `tkill`/`tgkill` on RT signals and
   `rt_sigqueueinfo`/`rt_tgsigqueueinfo`/`pidfd_send_signal` with non-`SI_USER` `uinfo` return
   `EAGAIN`. A pidfd process-group send succeeds if any permitted member accepts the signal.
-- Waking & retargeting: `send_to_task` wakes the thread if unblocked; `send_group` picks the first
+- Waking & retargeting: `wake` kicks the engine (`kicker.kick()`), kicks any active native helper
+  thread (`sync.kick_native()` via `tgkill(SIGUSR2)`), and signals `task.event`. `send_to_task`
+  wakes the thread if unblocked; `send_group` picks the first
   thread with the signal unmasked and not in a ptrace stop (`send_cpu_timer` rotates among running
   unmasked threads via a global counter); if none qualifies, requests `wake::SIGNAL`. `retarget`
   wakes siblings (skipping ptrace-stopped threads) for group-pending signals blocked by the current
@@ -118,7 +122,10 @@ construction (`kernel/vdso`).
 ### Delivery and syscall restart
 
 - `deliver(cx, cpu, syscall)` runs before returning to guest code (after syscalls, kicks, faults,
-  sigreturn, and exec). When `syscall == true`, BEFORE checking `killed`, it rewinds any restart
+  sigreturn, and exec). If `task.native` currently holds a staged `PendingAction` (`ACT_MAP_FD` /
+  `ACT_MAP_ANON` / `ACT_CLONE_THREAD`), `deliver` returns `Flow::Continue` immediately so
+  `native::run_loop` completes the helper handshake and delivers signals once the true guest return
+  value exists. When `syscall == true`, BEFORE checking `killed`, it rewinds any restart
   code (`-ERESTARTSYS`, `-ERESTARTNOINTR`, `-ERESTARTNOHAND`, `-ERESTART_RESTARTBLOCK`: restores
   `x0 = orig_x0`, `pc -= 4` onto `svc`) and calls `KernelEntry::forget_syscall` so `/proc/<pid>/syscall`
   shows `-1` with current `sp` and rewound `pc`. When a tracer or seccomp skips a syscall
@@ -159,14 +166,17 @@ construction (`kernel/vdso`).
   `altstack` top when `SA_ONSTACK` is set, enabled, and not already on it; calls `cx.grow_stack`
   before `mm.write`; `SS_AUTODISARM` clears `altstack` after write regardless of `SA_ONSTACK`.
   Sets `x0 = sig`, `x1`/`x2` under `SA_SIGINFO`, `sp = frame`, `x29 = record`, `x30 = sa_restorer`
-  or vDSO `__kernel_rt_sigreturn`, `pc = handler`.
+  or `native::SIGRET_STUB_VA` (for native `Mm`) or vDSO `__kernel_rt_sigreturn`, `pc = handler`.
+  For native `Mm`, `setup_frame` rejects `act.handler`, `restorer`, `frame`, or `frame_end`
+  `>= native::GUEST_VA_LIMIT` (`256 GiB`) with `EFAULT`.
 - Unwritable frame: restores any swapped `saved_sigmask`, leaves mask/handler unchanged, does not
   call `show_unhandled`, and forces `SIGSEGV` (`SI_KERNEL`) via `force_fatal` if `sig == SIGSEGV`
   else `force` (catchable on an altstack).
 - `rt_sigreturn` (nr 139, returning directly from `syscall::dispatch`): validates before mutating —
   16-byte-aligned SP, 4688 readable bytes, `pstate & (0x1f | 0x3c0) == 0` (EL0t AArch64 with DAIF
   clear), valid 16-byte-aligned `>= 16` `__reserved` records with exactly one 528-byte
-  `fpsimd_context`, at most one 16-byte `esr_context`, other magics `EINVAL`. Restores GPRs, SP,
+  `fpsimd_context`, at most one 16-byte `esr_context`, other magics `EINVAL` (and for native `Mm`,
+  `new_pc < native::GUEST_VA_LIMIT && new_sp < native::GUEST_VA_LIMIT`, else `EFAULT`). Restores GPRs, SP,
   PC, pstate (`NZCV`, plus `DIT` if advertised), FPSR, FPCR (masked with
   `appine_engine::fpcr_write_mask`), V0–V31, `sigmask`, and `altstack` (ignoring altstack errors).
   A bad frame leaves state intact, calls `show_unhandled` with `illegal memory access` (logging
@@ -244,12 +254,13 @@ construction (`kernel/vdso`).
   (`1`) unlink an existing name in cwd first. Creation always uses fixed mode `0600` ignoring the
   process `umask` (via a private `FsContext` with `umask: 0`) and `O_CREAT|O_EXCL|O_NOFOLLOW`;
   writes honour both `RLIMIT_CORE` and `RLIMIT_FSIZE`.
-- Writes 64-bit LE arm64 `ET_CORE` (supporting `PN_XNUM` overflow): `PT_NOTE` (`NT_PRSTATUS`,
-  `NT_PRPSINFO`, `NT_SIGINFO`, `NT_AUXV`, `NT_FILE`, `NT_PRFPREG`, `NT_ARM_TLS`,
-  `NT_ARM_HW_BREAK`, `NT_ARM_HW_WATCH`, `NT_ARM_SYSTEM_CALL`) and `PT_LOAD` filtered by
-  `/proc/<pid>/coredump_filter` (cold FUSE pages are filled before ELF checks and data copies;
-  `CoreWriter` caps non-hole bytes at `RLIMIT_CORE`). Creating the file sets `WCOREDUMP` (`0x80`)
-  and `CLD_DUMPED`.
+- Writes 64-bit LE arm64 `ET_CORE` (supporting `PN_XNUM` overflow) under an RAII
+  `Shared::ovl_mutation_guard` (`OvlMutationGuard`, keeping `OverlayStatCache` bypassed across
+  `unlocked_io` writes and invalidated on finish): `PT_NOTE` (`NT_PRSTATUS`, `NT_PRPSINFO`,
+  `NT_SIGINFO`, `NT_AUXV`, `NT_FILE`, `NT_PRFPREG`, `NT_ARM_TLS`, `NT_ARM_HW_BREAK`,
+  `NT_ARM_HW_WATCH`, `NT_ARM_SYSTEM_CALL`) and `PT_LOAD` filtered by `/proc/<pid>/coredump_filter`
+  (cold FUSE pages are filled before ELF checks and data copies; `CoreWriter` caps non-hole bytes
+  at `RLIMIT_CORE`). Creating the file sets `WCOREDUMP` (`0x80`) and `CLD_DUMPED`.
 
 ### Kernel log
 
@@ -315,6 +326,8 @@ construction (`kernel/vdso`).
 
 - `kernel/process`: `syscall::dispatch`, `exec_done`, `task::handle`, `task::exit`, `clone`/
   `unshare`/`execve`, `syscall::fast::Fast` (`debug::tracing`).
+- `kernel/native`: `native::run_loop` (`deliver`, `force`, `show_unhandled`, `SigInfo::fault`,
+  `MIN_SIGSTKSZ`).
 - Signal/klog/stub callers across the kernel: `kernel/time`, `kernel/tty`, `kernel/cred`
   (seccomp), `kernel/oom`, `kernel/bug` (`stub::top`, `klog::lines_from`, `watchdog`),
   `kernel/cgroup`, `kernel/net`, `kernel/files`, `kernel/mm`, `kernel/futex`, `kernel/loop`,
@@ -328,7 +341,8 @@ construction (`kernel/vdso`).
   `dump_regions`/`dump_page`/`residency`/`auxv`/`args`.
 - `kernel/ptrace`: `traced`, `group_stop`, `trap`, `signal_stop`, `handler_entered`,
   `syscall_exit`, `exit`, `pstate_of`/`set_pstate`, `encode_regset`.
-- `kernel/vdso`: `vdso::sigreturn_offset()`.
+- `kernel/vdso`: `vdso::sigreturn_offset()`; `kernel/native`: `SIGRET_STUB_VA`, `GUEST_VA_LIMIT`,
+  `NativeThread::has_pending_action`, `TaskSync::kick_native`.
 - `kernel/vfs`/`kernel/files`/`kernel/cred`/`kernel/sysctl`/`kernel/procfs`/`hal`/`engine`:
   `create_exclusive`/`unlink_path`/`write_at`, `Cred::may_signal`/`capable`/`uid_out`,
   `recorded_value`/`mark_deleted`/`comm_str`, `appine_hal::{clock_gettime, adjtimex_query}`,

@@ -99,9 +99,31 @@ class TerminalServiceLifecycleTest {
             checkNotNull(posted).invoke()
 
             assertFalse(f.lifecycle.exiting)
+            assertTrue(f.lifecycle.isIdle)
             assertFalse(f.held)
             assertEquals(listOf("stop 42", "wake lock false"), f.events)
         }
+    }
+
+    @Test
+    fun isIdleTracksActiveLifecycleTransitions() {
+        val f = Fixture()
+        assertTrue(f.lifecycle.isIdle)
+
+        f.lifecycle.starting = true
+        assertFalse(f.lifecycle.isIdle)
+        f.lifecycle.starting = false
+        assertTrue(f.lifecycle.isIdle)
+
+        f.lifecycle.transitioning = true
+        assertFalse(f.lifecycle.isIdle)
+        f.lifecycle.transitioning = false
+        assertTrue(f.lifecycle.isIdle)
+
+        f.lifecycle.exiting = true
+        assertFalse(f.lifecycle.isIdle)
+        f.completeExit(hasRestore = false, hasListeners = false)
+        assertTrue(f.lifecycle.isIdle)
     }
 
     @Test
@@ -202,5 +224,74 @@ class TerminalServiceLifecycleTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun downloadProgressScalesLargeTotalsWithoutIntOverflow() {
+        assertEquals(null, TerminalService.downloadProgress(done = 0L, total = 0L))
+        assertEquals(null, TerminalService.downloadProgress(done = 50L, total = -1L))
+        assertEquals(100 to 50, TerminalService.downloadProgress(done = 50L, total = 100L))
+        assertEquals(100 to 0, TerminalService.downloadProgress(done = -10L, total = 100L))
+        assertEquals(100 to 100, TerminalService.downloadProgress(done = 150L, total = 100L))
+        assertEquals(
+            Int.MAX_VALUE to Int.MAX_VALUE,
+            TerminalService.downloadProgress(done = Int.MAX_VALUE.toLong(), total = Int.MAX_VALUE.toLong()),
+        )
+
+        val twoGiB = 2L * 1024L * 1024L * 1024L
+        assertEquals(
+            (twoGiB ushr 1).toInt() to (twoGiB ushr 2).toInt(),
+            TerminalService.downloadProgress(done = twoGiB / 2, total = twoGiB),
+        )
+
+        val tenGiB = 10L * 1024L * 1024L * 1024L
+        val (scaledMax, scaledCur) = checkNotNull(TerminalService.downloadProgress(done = tenGiB / 2, total = tenGiB))
+        assertTrue("scaled max must be positive", scaledMax > 0)
+        assertEquals(scaledMax / 2, scaledCur)
+
+        assertEquals(
+            Int.MAX_VALUE to Int.MAX_VALUE,
+            TerminalService.downloadProgress(done = Long.MAX_VALUE, total = Long.MAX_VALUE),
+        )
+        assertEquals(
+            Int.MAX_VALUE to 0,
+            TerminalService.downloadProgress(done = 0L, total = Long.MAX_VALUE),
+        )
+    }
+
+    @Test
+    fun noticeQueuePreservesFifoOrderAndBoundsSize() {
+        val queue = NoticeQueue(maxSize = 3)
+        assertTrue(queue.isEmpty)
+        assertEquals(null, queue.take())
+
+        val first = TerminalService.Notice("Backup imported", toast = true)
+        val second = TerminalService.Notice("Setup error", toast = false)
+        queue.add(first)
+        queue.add(second)
+        assertFalse(queue.isEmpty)
+        assertEquals(first, queue.take())
+        assertEquals(second, queue.take())
+        assertEquals(null, queue.take())
+        assertTrue(queue.isEmpty)
+
+        // Exceeding maxSize drops the oldest unconsumed notices while keeping the newest in FIFO order.
+        val n1 = TerminalService.Notice("n1")
+        val n2 = TerminalService.Notice("n2", toast = true)
+        val n3 = TerminalService.Notice("n3")
+        val n4 = TerminalService.Notice("n4", toast = true)
+        queue.add(n1)
+        queue.add(n2)
+        queue.add(n3)
+        queue.add(n4)
+        assertEquals(n2, queue.take())
+        assertEquals(n3, queue.take())
+        assertEquals(n4, queue.take())
+        assertEquals(null, queue.take())
+
+        queue.add(n1)
+        queue.clear()
+        assertTrue(queue.isEmpty)
+        assertEquals(null, queue.take())
     }
 }

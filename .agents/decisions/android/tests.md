@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tests"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on android/tests made before it was split from android/native keep their `android/native` tags and live in `.agents/decisions/android/native.md`: D5, D8, the test portions of D9, D12–D14, D16, D19 and D23–D32.
 
@@ -186,11 +186,11 @@
 
 ### D23: `DisplayTest` verifies Wayland rendering, input/IME, clipboard, scaling, privacy, and rootful Xwayland end to end
 
-- **What**: `DisplayTest` checks default-off state, lazy `appine-gles` lifecycle, `profile.sh`/`appine-x11` setup, `SettingsActivity` toggles, `PixelCopy` rendering of `weston-simple-shm` and `foot` on Alpine (`network=true`) and Debian (`guiDebian=true`), live `foot` hardware keys/`zwp_text_input_v3` IME/extra keys/touchpad/Direct Touch, bidirectional clipboard/manual scaling/multi-window switcher/Privacy Mode, rootful `Xwayland`, and teardown waiting for `machine == 0L` and thread reclamation.
+- **What**: `DisplayTest` checks default-off state, lazy `appine-gles` lifecycle, `profile.sh`/`appine-x11` setup, `SettingsActivity` toggles, `PixelCopy` rendering of `weston-simple-shm` and `foot` on Alpine (`network=true`) and Debian (`guiDebian=true`), live `foot` hardware keys/`zwp_text_input_v3` IME/extra keys/touchpad/Direct Touch, bidirectional clipboard/manual scaling/multi-window switcher/Privacy Mode, rootful `Xwayland`, and teardown waiting for `TerminalService.isIdle` (D28) and thread reclamation.
 - **Why**: Real Wayland client rendering, input/IME routing, clipboard/privacy hardening, rootful X11 integration, and 4 KiB/16 KiB-page behavior cannot be established solely by headless Rust or JVM unit tests.
 - **Tradeoffs**: Network-gated cases install Alpine/Debian packages on first run, share the app store for live `TerminalService` flows, and drive synthetic Android input events rather than physical peripherals or Gboard UI.
 - **Watch out**: `debianFootAndWestonRenderPixels` switches the real app store to Debian (requiring Alpine switch-back afterward), mirror slowness or Alpine `Xwayland` package splits can disrupt runs, and physical mobile GPU drivers remain untested until real-device runs.
-- **Source**: de5bb148, 9de424ff, 23a6ba8d
+- **Source**: de5bb148, 9de424ff, 23a6ba8d, 984a1f99
 
 ### D24: Heavy desktop `DisplayTest` cases run under `guiHeavy=true` with optional `guestProxy` and `axis_stop` coverage
 
@@ -207,3 +207,49 @@
 - **Tradeoffs**: Defers full end-to-end Chromium rendering checks (`DisplayTest#alpineChromiumWayland`) to a later phase rather than bundling them into this config change.
 - **Watch out**: The updated `DisplayTest` was compile-checked only (`:app:compileDebugAndroidTestKotlin`) without an attached emulator or device, so runtime execution remains pending.
 - **Source**: 0dec6ca9
+
+### D26: `AudioTest` verifies ALSA capture nodes and `RECORD_AUDIO` open gating
+
+- **What**: Extend `AudioTest.audioDevicesAndCleanShutdown` to assert `/dev/snd/pcmC0D0c`, `116:24`, `/proc/asound/card0/pcm0c/*`, and open results (`EACCES` vs. success) matching `MicrophonePermission.granted(context)`, and add `arecord -l` to `alpineAlsaPlaybackMixerConcurrentAndKill`.
+- **Why**: Capture device nodes, sysfs/procfs entries, and live `RECORD_AUDIO` open gating require regression coverage alongside playback in `AudioTest`.
+- **Tradeoffs**: Offline `AudioTest` adapts to the device's current grant state rather than toggling permissions via shell instrumentation, so end-to-end `arecord` capture still requires a `pm grant` run.
+- **Watch out**: The updated `AudioTest` was compile- and lint-checked only (`compileDebugAndroidTestKotlin`, `lintDebug`) and still needs physical-device execution.
+- **Source**: 4a106a98
+
+### D27: `NativeExecTest` and `TierSettingsTest` verify Tier 3 in-APK native execution, 16 KiB `AT_PAGESZ`, and Tier 1 isolation
+
+- **What**: `NativeExecTest` (using shared `checkedExec` and `NATIVE_ET_DYN_BASE_PREFIX` helpers with `try/finally` console cleanup and `Locale.ROOT` hex formatting) verifies zero extracted `.so` files in `nativeLibraryDir`, Tier 3 direct `Native.spawn` and shell execution (`APPINE_NATIVE_EXEC=1`/`0`/`auto`, Fast-SVC and `SIGSYS`), `< 256 GiB` `ET_DYN` mappings hiding `linker64`/APK/stub, strict forked child PID/PPID/mapping checks, host-matching native `AT_PAGESZ` versus DBT 4 KiB, an allocating `busybox awk` stress workload, and Tier 1 staying in DBT even with `APPINE_NATIVE_EXEC=1`, while `TierSettingsTest` covers Tier 3 normalization, UI helpers, and diagnostics formatting.
+- **Why**: Seamless DBT fallback would let ordinary tests pass if in-APK `linker64` launch, 16 KiB page sizing, native `fork`, or Tier 1/Tier 3 separation regressed.
+- **Tradeoffs**: Adds an isolated-store Alpine instrumentation test (~1 s on device) with two `Native.start`/`stop` cycles and depends on `busybox od` and `awk` remaining in the bundled Alpine rootfs fixture.
+- **Watch out**: Hardened `NativeExecTest` passed on both a 4 KiB Android 16 phone (`SM-S9110`) and a 16 KiB Android 17 emulator (`Qenix_16K_API_37`), though the `9702ecdc` helper refactor was compile- and lint-checked only.
+- **Source**: b06dc000, f3f7aafe, d6b72c7a, 5fbcb237, 9702ecdc
+
+### D28: Live-service instrumentation teardown waits for `TerminalService.isIdle` before unbinding
+
+- **What**: `DisplayTest.withBoundService` and `GpuTest.toggleRestartsKernel` poll `s.isIdle` for up to 35 s (above `SHUTDOWN_TIMEOUT = 30 s`) after `s.exitAll()` before calling `unbindService`.
+- **Why**: `exitAll()` zeroes `machine` synchronously before asynchronous OpenRC shutdown finishes on `appine-worker`, causing early unbinds to overlap teardown with subsequent tests.
+- **Tradeoffs**: Teardown blocks until full guest shutdown completes (~1–2 s normally) rather than returning immediately after `detach()`.
+- **Watch out**: Back-to-back `DisplayTest` cases passed 3/3 on Samsung `SM-S9110`, while `GpuTest.toggleRestartsKernel` was compile- and lint-checked without on-device execution in that pass.
+- **Source**: 984a1f99
+
+### D29: `MachineTest` parameterizes core runs via `supportedTiers()` and adds five Tier 2 Direct Arena cases
+
+- **What**: `MachineTest.kt` parameterizes `busyboxRunsUnderBothTiers`, `guestCpuTimeTracksRunningAndExitedThreads`, `bugsKillOnlyTheGuestProcess`, and `trimMemoryKeepsTheMachineWorking` over `supportedTiers()` and adds five `assumeTrue(Settings.isTier2Supported())`-gated tests covering Tier 2 Direct Arena layout, fork promotion, `trimMemory` wake-up, ART `libsigchain` isolation, and `.dbt` v4 persistence.
+- **Why**: Previously `MachineTest.kt` exercised only Tier 0 and Tier 1, leaving Tier 2 Direct Arena behavior and ART signal-chaining isolation uncovered in Android instrumentation.
+- **Tradeoffs**: Newly added Tier 2 instrumentation cases were initially compile- and unit-test checked locally (`compileDebugAndroidTestKotlin testDebugUnitTest`) pending physical 4 KiB ARM64 device runs.
+- **Watch out**: Tier 2 cases are gated by `Settings.isTier2Supported()`, so 16 KiB hosts skip them cleanly while Tier 0/1 coverage remains unaffected.
+- **Source**: 7e1ac748
+
+### D30: `MachineTest` flushes the global `DbtSpace` pool and tests explicit `dbtCacheDir` persistence in `cacheDir`
+
+- **What**: `MachineTest.withMachine` accepts an optional `dbtCacheDir: String? = null` parameter, and `tier2DbtCachePersistsAndReloadsAcrossRestarts` calls `Native.trimMemory` before both cold (`m1`) and warm (`m2`) runs while persisting and reloading v4 `.dbt` files in `File(context.cacheDir, "dbt-cache-tier2-test")` and asserting `<store>/dbt-cache` is not created.
+- **Why**: Lingering pooled `busybox` `DbtSpace` entries from earlier Tier 2 tests in the same process previously prevented cold `.dbt` export, and Android instrumentation needed end-to-end verification of the explicit `Native.start(..., dbtCacheDir)` override.
+- **Tradeoffs**: Adds two millisecond-scale `Native.trimMemory` calls inside the test and leaves the default `<store>/dbt-cache` JNI fallback covered only implicitly by other `MachineTest` cases.
+- **Watch out**: `Native.trimMemory` clears the process-global `DbtSpace` pool for subsequent test methods, and the `cacheDir` override assertions were compiled and linted rather than run on physical ARM64 hardware in `768ab333`.
+- **Source**: 424dafa8, 768ab333
+
+## Superseded
+
+- ~~Running `NativeExecTest` native checks under Tier 1 before Tier 3 existed (b06dc000)~~ → replaced by **D27** in d6b72c7a (2026-12-26, implicit refinement)
+- ~~Waiting only for `machine == 0L` in `DisplayTest.withBoundService` teardown (D23 in part, de5bb148) and unbinding without an idle wait in `GpuTest.toggleRestartsKernel` (D4 in part, b605a0a3)~~ → replaced by **D28** in 984a1f99 (2026-12-26, implicit refinement)
+- ~~Testing `MachineTest#tier2DbtCachePersistsAndReloadsAcrossRestarts` against `<store>/dbt-cache` without flushing the process-global `DbtSpace` pool (D29 in part, 7e1ac748)~~ → replaced by **D30** in 424dafa8 and 768ab333 (2026-12-29, implicit refinement)

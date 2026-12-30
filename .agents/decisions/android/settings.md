@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/settings"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on android/settings made before it was split from android/setup keep their `android/setup` tags and live in `.agents/decisions/android/setup.md`: D10–D12, D21–D23, D25, D26, D28, D31–D33, D35, D36, D38, D41, and the Settings halves of D1, D3, D9, D14 and D15.
 
@@ -72,6 +72,41 @@
 - **Watch out**: CJK and Korean label wrapping at large font scales still needs visual review on physical devices, while `DisplayTest` and `GpuTest` look up preferences by key rather than row index.
 - **Source**: de5bb148, 15cc0def
 
+### D9: Settings exposes a `Vulkan GPU`-gated `GPU dma-buf` toggle in Debugging
+
+- **What**: Place `settings_gpu_dmabuf` below `settings_gpu` in the Debugging category, disable it with `gpu_dmabuf_requires_gpu` when `!s.gpu` while keeping its checked state visible, and confirm changes with a `showPrivate()` restart dialog before calling `service.setGpuDmabuf`.
+- **Why**: Users need an in-app dma-buf toggle whose dependency on `Vulkan GPU` is clear without hiding the saved preference.
+- **Tradeoffs**: Adds a permanent row to Debugging even while `Vulkan GPU` is turned off.
+- **Watch out**: Label wrapping and TalkBack behavior across all five locales have not been verified on physical devices.
+- **Source**: 9a7d20f6
+
+### D10: Restart-gated Settings toggles share `restartToggle` and `confirmRestart` helpers
+
+- **What**: Extract `SettingsFragment.restartToggle` and `confirmRestart` to centralize restart-gated switch wiring and confirmation dialogs across `tier`, `gui`, `gpu`, and `gpu_dmabuf` (re-reading `this.service` at click time and preserving `.showPrivate()` and `return false`), while trimming `FakeSharedPreferences` boilerplate and asserting `gpuDmabufSummary` in `GpuDmabufSettingsTest`.
+- **Why**: Removing duplicated inline switch listeners and `MaterialAlertDialogBuilder` blocks keeps restart confirmation behavior consistent across Debugging preferences and simplifies unit tests.
+- **Tradeoffs**: Introduces small fragment-private helper indirection while leaving `gpuDmabufEnabled` and `gpuDmabufSummary` test seams unchanged.
+- **Watch out**: The refactor was verified with `compileDebugKotlin` and `testDebugUnitTest` only, leaving `lintDebug` and on-device UI checks pending.
+- **Source**: 9c63d02b
+
+### D11: Execution mode picker orders all four tiers descending, disables unsupported tiers, and shares `restart_message`
+
+- **What**: `SettingsFragment.tierOptions` returns `List<SettingsFragment.TierOption>` ordered `3, 2, 1, 0` (falling back to Tier 1 in `onTier()`), `tierLabelRes` selects unavailable reason labels when unsupported, `confirmRestart` accepts `CharSequence` using formatted `restart_message` without `tierRestartMessageRes`, and when any option is disabled `onTier()` wraps `dialog.listView.adapter` in a `BaseAdapter` disabling unavailable rows while preserving Material 3 layout, selection, and `showPrivate()` protection (`TierSettingsTest`).
+- **Why**: Presenting tiers monotonically from fastest to slowest with disabled unsupported entries and one parameterized restart confirmation avoids numbering gaps, explains device limitations, and removes per-tier confirmation branching.
+- **Tradeoffs**: Unsupported hosts always display four picker rows (wrapping `dialog.listView.adapter` after `showPrivate()`), and switching to Tier 2 or Tier 3 relies on the Debugging section rather than a separate compatibility warning dialog.
+- **Watch out**: Disabled radio styling, contrast, and multi-line label wrapping across all five locales have been verified by JVM unit tests and Android Lint rather than visual inspection on physical 16 KB hardware.
+- **Source**: 2ef5f4ed, d6b72c7a, 5fbcb237, f19e1939, 5b6f7e5a
+
+### D12: `SettingsFragment.onNotice()` drains queued service notices sequentially and cleans up `noticeDialog`
+
+- **What**: `SettingsFragment.onNotice()` checks `context`, `!Privacy.locked`, and `noticeDialog?.isShowing != true`, drains `service?.takeNotice()` in FIFO order showing `Toast.LENGTH_LONG` for toast notices and chaining one `showPrivate()` `noticeDialog` at a time via `setOnDismissListener`, and clears the dismiss listener and dismisses `noticeDialog` in `onDestroyView()`.
+- **Why**: Consuming only one notice per callback without tracking an active dialog could strand queued notices or stack dialogs when returning to Settings after multiple background notices.
+- **Tradeoffs**: Adds a fragment-scoped `noticeDialog` field and an `onDestroyView()` override in `SettingsFragment`.
+- **Watch out**: Chained dismissal while `SettingsActivity` finishes on `onRestarting`/`onExitAll` depends on `onDestroyView()` detaching the dismiss listener first and has been verified by compilation and Lint rather than physical-device UI testing.
+- **Source**: 913a36aa
+
 ## Superseded
 
 - ~~Ordering `settings_gui` after `gpu` (`tier, gpu, gui, export`) in Debugging (de5bb148)~~ → replaced by **D8** in 15cc0def (2026-12-14, implicit refinement)
+- ~~Showing Tier 3 unconditionally in `SettingsFragment.tierOptions` regardless of `Settings.isTier3Supported()` (d6b72c7a)~~ → replaced by **D11** in 5fbcb237 (2026-12-26, implicit refinement)
+- ~~Per-tier experimental restart messages (`tierRestartMessageRes`) and `1, 2, 3, 0` option order in D11 (2ef5f4ed, d6b72c7a, 5fbcb237)~~ → replaced by **D11** in f19e1939 (2026-12-27)
+- ~~Hiding unsupported Tier 2 and Tier 3 options in `SettingsFragment.tierOptions` (2ef5f4ed, 5fbcb237, f19e1939)~~ → replaced by **D11** in 5b6f7e5a (2026-12-27)

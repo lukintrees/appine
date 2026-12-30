@@ -75,6 +75,79 @@ struct WatchSlot {
     reserved: u32,
 }
 
+/// Log2 size of one Direct Arena Layer 2 sparse high-VA segment (`128 MiB`).
+pub const ARENA_SEG_SHIFT: u32 = 27;
+/// Size in bytes of one Direct Arena Layer 2 sparse high-VA segment (`128 MiB`).
+pub const ARENA_SEG_SIZE: u64 = 1u64 << ARENA_SEG_SHIFT;
+/// Log2 slot count of the Direct Arena Layer 2 sparse segment table (`256` entries).
+pub const ARENA_SEG_BITS: u32 = 8;
+/// Number of direct-mapped slots in [`ArenaSegTable`] (`256`).
+pub const ARENA_SEG_SLOTS: usize = 1usize << ARENA_SEG_BITS;
+/// XOR fold shift for [`ArenaSegTable::hash_index`] (`(seg ^ (seg >> 5)) & 255`).
+pub const ARENA_SEG_HASH_SHIFT: u32 = 5;
+
+/// C's `struct appine_arena_seg`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaSeg {
+    /// Expected `guest_va >> ARENA_SEG_SHIFT` (`0` means empty slot; valid tags are `>= 32`).
+    pub tag: u64,
+    /// `host_seg_base.wrapping_sub(guest_seg_base)` so `host_va = guest_va.wrapping_add(delta)`.
+    pub delta: u64,
+}
+
+/// C's `struct appine_arena_seg_rev`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaSegRev {
+    /// Host start address of `[host_base, host_base + ARENA_SEG_SIZE)`.
+    pub host_base: u64,
+    /// `host_base.wrapping_sub(guest_seg_base)`.
+    pub delta: u64,
+}
+
+/// C's `struct appine_arena_seg_table`: 256 x 128 MiB XOR-hashed sparse high-VA segment table
+/// plus a sorted reverse table for async-signal-safe `guard.c` recovery.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct ArenaSegTable {
+    /// Direct-mapped JIT lookup slots (`[ptr + idx * 16]`).
+    pub slots: [ArenaSeg; ARENA_SEG_SLOTS],
+    /// Number of active entries in `rev[..active as usize]`, sorted ascending by `host_base`.
+    pub active: u32,
+    /// Reserved padding (must stay zero).
+    pub reserved: u32,
+    /// Active segment reverse entries sorted ascending by `host_base`.
+    pub rev: [ArenaSegRev; ARENA_SEG_SLOTS],
+}
+
+impl ArenaSegTable {
+    /// Creates an empty zeroed sparse segment table.
+    pub const fn new() -> Self {
+        Self {
+            slots: [ArenaSeg { tag: 0, delta: 0 }; ARENA_SEG_SLOTS],
+            active: 0,
+            reserved: 0,
+            rev: [ArenaSegRev {
+                host_base: 0,
+                delta: 0,
+            }; ARENA_SEG_SLOTS],
+        }
+    }
+
+    /// Computes the direct-mapped slot index in `0..ARENA_SEG_SLOTS` for `seg_tag = guest_va >> 27`.
+    #[inline]
+    pub const fn hash_index(seg_tag: u64) -> usize {
+        ((seg_tag ^ (seg_tag >> ARENA_SEG_HASH_SHIFT)) as usize) & (ARENA_SEG_SLOTS - 1)
+    }
+}
+
+impl Default for ArenaSegTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Guest CPU state, mirroring C's `struct appine_cpu` field by field.
 #[repr(C)]
 pub struct CpuState {
@@ -92,8 +165,7 @@ pub struct CpuState {
     pub fpsr: u64,
     /// User-mode thread pointer.
     pub tpidr_el0: u64,
-    /// The original X0 restored when a syscall restarts, maintained by the kernel layer.
-    pub orig_x0: u64,
+    dbt_arena_segs: *const ArenaSegTable,
     fault_addr: u64,
     fault_access: u32,
     fault_kind: u32,
@@ -127,6 +199,8 @@ pub struct CpuState {
     watch: [WatchSlot; HW_SLOTS],
     stlb_used: [u64; STLB_ENTRIES / 64],
     itlb_used: [u64; ITLB_ENTRIES / 64],
+    /// The original X0 restored when a syscall restarts, maintained by the kernel layer.
+    pub orig_x0: u64,
     stlb: Stlb,
 }
 
@@ -205,12 +279,15 @@ unsafe extern "C" {
         off_x: usize,
         off_pc: usize,
         off_tpidr: usize,
+        off_arena_segs: usize,
         off_pending: usize,
         off_mmu: usize,
         off_jump_cache: usize,
         off_tlb: usize,
         off_v: usize,
+        off_orig_x0: usize,
         off_stlb: usize,
+        seg_table_size: usize,
     ) -> c_int;
 
     fn appine_fault_guard_install();
@@ -353,6 +430,8 @@ unsafe extern "C" {
     fn appine_dbt_attach(dbt: *mut RawDbt, tag: c_uint) -> *mut RawDbtThread;
     fn appine_dbt_attach_private(dbt: *mut RawDbt, tag: c_uint) -> *mut RawDbtThread;
     fn appine_dbt_detach(t: *mut RawDbtThread);
+    fn appine_dbt_set_arena(t: *mut RawDbtThread, arena_base: u64, arena_size: u64) -> bool;
+    fn appine_dbt_set_arena_segs(t: *mut RawDbtThread, segs: *const ArenaSegTable) -> bool;
     fn appine_dbt_flush(t: *mut RawDbtThread);
     fn appine_dbt_invalidate(t: *mut RawDbtThread, cpu: *const CpuState, start: u64, len: u64);
     fn appine_dbt_run(t: *mut RawDbtThread, cpu: *mut CpuState) -> c_int;
@@ -929,6 +1008,27 @@ pub enum DbtRegs {
     /// x21–x25: Go programs use x16 and x26–x28 heavily (stack checks, closure context, the
     /// assembler's temporary register, the current goroutine) and these hardly at all.
     Go,
+    /// Default stolen registers plus `x25` (`ARENA_BASE`) and `x24` (`ARENA_MASK`) for
+    /// position-independent Direct Arena execution.
+    DefaultArena,
+    /// Go stolen registers plus `x20` (`ARENA_BASE`) and `x19` (`ARENA_MASK`) for
+    /// position-independent Direct Arena execution.
+    GoArena,
+}
+
+impl DbtRegs {
+    /// Whether this register profile emits Direct Arena code using `ARENA_BASE` + `ARENA_MASK`.
+    pub const fn uses_arena(self) -> bool {
+        matches!(self, Self::DefaultArena | Self::GoArena)
+    }
+
+    /// Returns the Direct Arena counterpart of this register profile.
+    pub const fn with_arena(self) -> Self {
+        match self {
+            Self::Default | Self::DefaultArena => Self::DefaultArena,
+            Self::Go | Self::GoArena => Self::GoArena,
+        }
+    }
 }
 
 /// A known libc memory primitive entry PC registered with [`DbtSpace::set_memops`].
@@ -1458,6 +1558,16 @@ impl DbtSpace {
             .map(|raw| Arc::new(DbtSpace { raw, key, regs }))
     }
 
+    /// Register profile of this space (`Default`/`Go` for Tier 1, `DefaultArena`/`GoArena` for Tier 2).
+    pub const fn regs(&self) -> DbtRegs {
+        self.regs
+    }
+
+    /// Whether this space uses a Direct Arena register profile.
+    pub const fn uses_arena(&self) -> bool {
+        self.regs.uses_arena()
+    }
+
     /// Before translations taken from the pool first run in a new address space: blocks in
     /// mappings of the new address space that are exactly the same as the recorded ones
     /// ([`Self::set_sources`]) need not be checked block by block.
@@ -1665,6 +1775,36 @@ impl Dbt {
         )
     }
 
+    /// Binds or live-relocates this thread's Direct Arena host VA window
+    /// `[arena_base, arena_base + arena_size)` without detaching or invalidating translated code.
+    /// Passing `(0, 0)` unbinds the window. Returns `false` if the attached space does not use an
+    /// arena register profile or if `(arena_base, arena_size)` is invalid.
+    ///
+    /// # Safety
+    ///
+    /// When `arena_base != 0`, the caller must keep
+    /// `[arena_base - 64 KiB, arena_base + arena_size + 64 KiB)` reserved with 64 KiB `PROT_NONE`
+    /// guard bands outside `[arena_base, arena_base + arena_size)` for the lifetime of Tier 1
+    /// execution against this window (until rebound via another `set_arena` call or dropped).
+    pub unsafe fn set_arena(&mut self, arena_base: u64, arena_size: u64) -> bool {
+        unsafe { appine_dbt_set_arena(self.raw.as_ptr(), arena_base, arena_size) }
+    }
+
+    /// Binds or clears this thread's Direct Arena Layer 2 sparse high-VA segment table without
+    /// detaching or invalidating translated code. Passing `std::ptr::null()` disables sparse
+    /// segment lookups.
+    ///
+    /// # Safety
+    ///
+    /// When `segs` is non-null, it must be 16-byte aligned and remain valid and unmutated while
+    /// this thread executes guest code against it (until rebound via another `set_arena_segs` /
+    /// `set_arena(0, 0)` call or dropped), and every active segment in `segs` must keep
+    /// `[host_base - 64 KiB, host_base + ARENA_SEG_SIZE + 64 KiB)` reserved with `±64 KiB`
+    /// `PROT_NONE` guard bands.
+    pub unsafe fn set_arena_segs(&mut self, segs: *const ArenaSegTable) -> bool {
+        unsafe { appine_dbt_set_arena_segs(self.raw.as_ptr(), segs) }
+    }
+
     /// Same semantics as [`Cpu::run`], but executes in translated code.
     pub fn run(&mut self, cpu: &mut Cpu) -> Exit {
         let rc = unsafe { appine_dbt_run(self.raw.as_ptr(), cpu.state.as_ptr()) };
@@ -1856,12 +1996,15 @@ pub fn layout_matches() -> bool {
             offset_of!(CpuState, x),
             offset_of!(CpuState, pc),
             offset_of!(CpuState, tpidr_el0),
+            offset_of!(CpuState, dbt_arena_segs),
             offset_of!(CpuState, pending),
             offset_of!(CpuState, mmu),
             offset_of!(CpuState, dbt_jump_cache),
             offset_of!(CpuState, tlb),
             offset_of!(CpuState, v),
+            offset_of!(CpuState, orig_x0),
             offset_of!(CpuState, stlb),
+            size_of::<ArenaSegTable>(),
         ) == 1
     }
 }

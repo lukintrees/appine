@@ -258,7 +258,9 @@ fn find_alpine_tarball() -> Option<PathBuf> {
 fn machine_options(store: &Path, tier: Tier) -> MachineOptions {
     MachineOptions {
         tier,
+        native_guest: None,
         rootfs: Some(store.to_path_buf()),
+        dbt_cache_dir: None,
         memory_limit: None,
         low_port_offset: None,
         always_map_low_ports: false,
@@ -559,7 +561,23 @@ fn type_ascii_keys(comp: &Compositor, text: &str, ts: &mut u32) {
     }
 }
 
-// ---- Test 1: weston-simple-shm (Tier 0 + Tier 1) ----
+fn tiers() -> &'static [Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[Tier::Interpreter, Tier::Dbt, Tier::DirectArena]
+    } else {
+        &[Tier::Interpreter, Tier::Dbt]
+    }
+}
+
+fn dbt_tiers() -> &'static [Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[Tier::Dbt, Tier::DirectArena]
+    } else {
+        &[Tier::Dbt]
+    }
+}
+
+// ---- Test 1: weston-simple-shm (Tier 0 + Tier 1 + Tier 2) ----
 
 #[test]
 fn weston_simple_shm_renders_and_animates() {
@@ -567,7 +585,7 @@ fn weston_simple_shm_renders_and_animates() {
         return;
     };
 
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in tiers() {
         let session = WaylandSession::start(store, tier, OutputConfig::new(400, 300, 120));
         let proc = session.spawn_guiuser("exec weston-simple-shm");
 
@@ -637,7 +655,7 @@ fn weston_simple_shm_renders_and_animates() {
     }
 }
 
-// ---- Test 2: wl-copy + wl-paste clipboard round-trip (Tier 0 + Tier 1) ----
+// ---- Test 2: wl-copy + wl-paste clipboard round-trip (Tier 0 + Tier 1 + Tier 2) ----
 
 #[test]
 fn wl_clipboard_round_trip() {
@@ -645,7 +663,7 @@ fn wl_clipboard_round_trip() {
         return;
     };
 
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in tiers() {
         let session = WaylandSession::start(store, tier, OutputConfig::new(400, 300, 120));
 
         // 1. Host -> Guest.
@@ -700,7 +718,7 @@ fn wl_clipboard_round_trip() {
     }
 }
 
-// ---- Test 3: foot terminal (xdg-shell, SSD, fractional scale, XKB keyboard + IME, close) ----
+// ---- Test 3: foot terminal (xdg-shell, SSD, fractional scale, XKB keyboard + IME, close; Tier 1 + Tier 2) ----
 
 #[test]
 fn foot_terminal_input_rendering_and_close() {
@@ -708,9 +726,10 @@ fn foot_terminal_input_rendering_and_close() {
         return;
     };
 
-    // 960x600 physical @ 2.0x (scale_120=240) -> 480x300 logical, exercising wp_fractional_scale_v1.
-    let session = WaylandSession::start(store, Tier::Dbt, OutputConfig::new(960, 600, 240));
-    let script = r#"
+    for &tier in dbt_tiers() {
+        // 960x600 physical @ 2.0x (scale_120=240) -> 480x300 logical, exercising wp_fractional_scale_v1.
+        let session = WaylandSession::start(store, tier, OutputConfig::new(960, 600, 240));
+        let script = r#"
 set -eu
 rm -f /tmp/foot-ev.fifo
 mkfifo /tmp/foot-ev.fifo
@@ -742,83 +761,88 @@ wait "$ev_pid" 2>/dev/null || true
 exit "$rc"
 "#;
 
-    let proc = session.spawn_guiuser(script);
-    assert!(
-        session.sink.wait_for(Duration::from_secs(30), |s| {
-            s.windows.len() == 1
-                && s.windows[0].app_id == "foot"
-                && s.windows[0].title == "Headless Foot"
-        }),
-        "timed out waiting for foot window map\nwindows={:?}\noutput:\n{}",
-        session.comp.windows(),
-        proc.output()
-    );
-    assert!(
-        proc.wait_output("FOOT_READY", Duration::from_secs(20)),
-        "timed out waiting for foot inner shell ready\noutput:\n{}",
-        proc.output()
-    );
-    assert!(
-        session
-            .sink
-            .wait_for(Duration::from_secs(10), |s| s.ime_active),
-        "expected foot to enable zwp_text_input_v3\noutput:\n{}",
-        proc.output()
-    );
+        let proc = session.spawn_guiuser(script);
+        assert!(
+            session.sink.wait_for(Duration::from_secs(30), |s| {
+                s.windows.len() == 1
+                    && s.windows[0].app_id == "foot"
+                    && s.windows[0].title == "Headless Foot"
+            }),
+            "tier {tier:?}: timed out waiting for foot window map\nwindows={:?}\noutput:\n{}",
+            session.comp.windows(),
+            proc.output()
+        );
+        assert!(
+            proc.wait_output("FOOT_READY", Duration::from_secs(20)),
+            "tier {tier:?}: timed out waiting for foot inner shell ready\noutput:\n{}",
+            proc.output()
+        );
+        assert!(
+            session
+                .sink
+                .wait_for(Duration::from_secs(10), |s| s.ime_active),
+            "tier {tier:?}: expected foot to enable zwp_text_input_v3\noutput:\n{}",
+            proc.output()
+        );
 
-    let snap1 = session.comp.snapshot();
-    assert_eq!(snap1.layers.len(), 1);
-    let gen1 = snap1.layers[0].buffer_generation;
-    let frame1 = snap1.render_rgba().expect("render initial foot frame");
-    assert_eq!((frame1.width, frame1.height), (480, 300));
-    let win_id = session.comp.windows()[0].id;
-    session.comp.release_snapshot_buffers(&snap1);
-    session.comp.on_vsync(1000);
+        let snap1 = session.comp.snapshot();
+        assert_eq!(snap1.layers.len(), 1, "tier {tier:?}: expected 1 layer");
+        let gen1 = snap1.layers[0].buffer_generation;
+        let frame1 = snap1.render_rgba().expect("render initial foot frame");
+        assert_eq!(
+            (frame1.width, frame1.height),
+            (480, 300),
+            "tier {tier:?}: unexpected initial foot frame dimensions"
+        );
+        let win_id = session.comp.windows()[0].id;
+        session.comp.release_snapshot_buffers(&snap1);
+        session.comp.on_vsync(1000);
 
-    // Send ASCII via wl_keyboard (XKB evdev) + UTF-8 via zwp_text_input_v3 IME + Enter.
-    let mut ts = 2000u32;
-    type_ascii_keys(&session.comp, "Hi Appine ", &mut ts);
-    assert!(
-        session.comp.ime_commit("你好"),
-        "expected zwp_text_input_v3 ime_commit to succeed on focused foot"
-    );
-    ts += 10;
-    press_key(&session.comp, KEY_ENTER, &mut ts);
+        // Send ASCII via wl_keyboard (XKB evdev) + UTF-8 via zwp_text_input_v3 IME + Enter.
+        let mut ts = 2000u32;
+        type_ascii_keys(&session.comp, "Hi Appine ", &mut ts);
+        assert!(
+            session.comp.ime_commit("你好"),
+            "tier {tier:?}: expected zwp_text_input_v3 ime_commit to succeed on focused foot"
+        );
+        ts += 10;
+        press_key(&session.comp, KEY_ENTER, &mut ts);
 
-    assert!(
-        proc.wait_output("FOOT_GOT:Hi Appine 你好", Duration::from_secs(15)),
-        "foot did not receive expected keyboard + IME input\noutput:\n{}",
-        proc.output()
-    );
+        assert!(
+            proc.wait_output("FOOT_GOT:Hi Appine 你好", Duration::from_secs(15)),
+            "tier {tier:?}: foot did not receive expected keyboard + IME input\noutput:\n{}",
+            proc.output()
+        );
 
-    let updated = session.poll_vsync(&mut ts, Duration::from_secs(15), |snap| {
-        if snap.layers.len() == 1 && snap.layers[0].buffer_generation > gen1 {
-            let f = snap.render_rgba().expect("render updated foot frame");
-            if frame_diff_pixels(&frame1, &f) > 500 && count_blue_dominant_pixels(&f) > 500 {
-                return Some(());
+        let updated = session.poll_vsync(&mut ts, Duration::from_secs(15), |snap| {
+            if snap.layers.len() == 1 && snap.layers[0].buffer_generation > gen1 {
+                let f = snap.render_rgba().expect("render updated foot frame");
+                if frame_diff_pixels(&frame1, &f) > 500 && count_blue_dominant_pixels(&f) > 500 {
+                    return Some(());
+                }
             }
-        }
-        None
-    });
-    assert!(
-        updated.is_some(),
-        "foot screen pixels did not update with colored banner after input\noutput:\n{}",
-        proc.output()
-    );
+            None
+        });
+        assert!(
+            updated.is_some(),
+            "tier {tier:?}: foot screen pixels did not update with colored banner after input\noutput:\n{}",
+            proc.output()
+        );
 
-    session.comp.close_window(win_id);
-    assert!(
-        session
-            .sink
-            .wait_for(Duration::from_secs(15), |s| s.windows.is_empty()),
-        "foot did not exit cleanly after xdg_toplevel.close\noutput:\n{}",
-        proc.output()
-    );
-    let out = proc.wait_ok("foot");
-    session.finish_and_assert_clean("foot", &out);
+        session.comp.close_window(win_id);
+        assert!(
+            session
+                .sink
+                .wait_for(Duration::from_secs(15), |s| s.windows.is_empty()),
+            "tier {tier:?}: foot did not exit cleanly after xdg_toplevel.close\noutput:\n{}",
+            proc.output()
+        );
+        let out = proc.wait_ok(&format!("tier {tier:?}: foot"));
+        session.finish_and_assert_clean(&format!("foot ({tier:?})"), &out);
+    }
 }
 
-// ---- Test 4: rootful Xwayland + xsetroot + dynamic set_output resize ----
+// ---- Test 4: rootful Xwayland + xsetroot + dynamic set_output resize (Tier 1 + Tier 2) ----
 
 #[test]
 fn xwayland_rootful_xsetroot_and_resize() {
@@ -826,8 +850,9 @@ fn xwayland_rootful_xsetroot_and_resize() {
         return;
     };
 
-    let session = WaylandSession::start(store, Tier::Dbt, OutputConfig::new(400, 300, 120));
-    let script = r##"
+    for &tier in dbt_tiers() {
+        let session = WaylandSession::start(store, tier, OutputConfig::new(400, 300, 120));
+        let script = r##"
 set -eu
 exec /usr/local/bin/appine-x11 /bin/sh -c '
     set -eu
@@ -840,80 +865,81 @@ exec /usr/local/bin/appine-x11 /bin/sh -c '
 '
 "##;
 
-    let proc = session.spawn_guiuser(script);
-    assert!(
-        session
-            .sink
-            .wait_for(Duration::from_secs(30), |s| s.windows.len() == 1),
-        "timed out waiting for rootful Xwayland window\noutput:\n{}",
-        proc.output()
-    );
-    assert!(
-        proc.wait_output("X11_RES1:", Duration::from_secs(20)),
-        "timed out waiting for X11_RES1\noutput:\n{}",
-        proc.output()
-    );
+        let proc = session.spawn_guiuser(script);
+        assert!(
+            session
+                .sink
+                .wait_for(Duration::from_secs(30), |s| s.windows.len() == 1),
+            "tier {tier:?}: timed out waiting for rootful Xwayland window\noutput:\n{}",
+            proc.output()
+        );
+        assert!(
+            proc.wait_output("X11_RES1:", Duration::from_secs(20)),
+            "tier {tier:?}: timed out waiting for X11_RES1\noutput:\n{}",
+            proc.output()
+        );
 
-    let mut ts = 1000u32;
-    assert!(
-        session.poll_solid_frame(
-            &mut ts,
-            (400, 300),
-            [0x1e, 0x64, 0xff, 0xff],
-            &[(50, 50), (200, 150), (350, 250)],
-        ),
-        "Xwayland did not render solid #1e64ff blue at 400x300\noutput:\n{}",
-        proc.output()
-    );
-    let out_before = proc.output();
-    assert!(
-        out_before.contains("current 400 x 300"),
-        "expected initial xrandr resolution 400 x 300, got:\n{out_before}"
-    );
+        let mut ts = 1000u32;
+        assert!(
+            session.poll_solid_frame(
+                &mut ts,
+                (400, 300),
+                [0x1e, 0x64, 0xff, 0xff],
+                &[(50, 50), (200, 150), (350, 250)],
+            ),
+            "tier {tier:?}: Xwayland did not render solid #1e64ff blue at 400x300\noutput:\n{}",
+            proc.output()
+        );
+        let out_before = proc.output();
+        assert!(
+            out_before.contains("current 400 x 300"),
+            "tier {tier:?}: expected initial xrandr resolution 400 x 300, got:\n{out_before}"
+        );
 
-    session.comp.set_output(OutputConfig::new(560, 360, 120));
-    let resized = session.poll_vsync(&mut ts, Duration::from_secs(15), |snap| {
-        (snap.layers.len() == 1
-            && snap.layers[0].buffer.width() == 560
-            && snap.layers[0].buffer.height() == 360)
-            .then_some(())
-    });
-    assert!(
-        resized.is_some(),
-        "Xwayland did not commit a resized 560x360 buffer after set_output\noutput:\n{}",
-        proc.output()
-    );
+        session.comp.set_output(OutputConfig::new(560, 360, 120));
+        let resized = session.poll_vsync(&mut ts, Duration::from_secs(15), |snap| {
+            (snap.layers.len() == 1
+                && snap.layers[0].buffer.width() == 560
+                && snap.layers[0].buffer.height() == 360)
+                .then_some(())
+        });
+        assert!(
+            resized.is_some(),
+            "tier {tier:?}: Xwayland did not commit a resized 560x360 buffer after set_output\noutput:\n{}",
+            proc.output()
+        );
 
-    proc.write(b"go\n");
-    assert!(
-        proc.wait_output("X11_RES2:", Duration::from_secs(15)),
-        "timed out waiting for X11_RES2\noutput:\n{}",
-        proc.output()
-    );
+        proc.write(b"go\n");
+        assert!(
+            proc.wait_output("X11_RES2:", Duration::from_secs(15)),
+            "tier {tier:?}: timed out waiting for X11_RES2\noutput:\n{}",
+            proc.output()
+        );
 
-    assert!(
-        session.poll_solid_frame(
-            &mut ts,
-            (560, 360),
-            [0x22, 0xcc, 0x44, 0xff],
-            &[(50, 50), (280, 180), (500, 310)],
-        ),
-        "Xwayland did not render solid #22cc44 green at resized 560x360\noutput:\n{}",
-        proc.output()
-    );
-    let out_after = proc.output();
-    assert!(
-        out_after.contains("current 560 x 360"),
-        "expected resized xrandr resolution 560 x 360, got:\n{out_after}"
-    );
+        assert!(
+            session.poll_solid_frame(
+                &mut ts,
+                (560, 360),
+                [0x22, 0xcc, 0x44, 0xff],
+                &[(50, 50), (280, 180), (500, 310)],
+            ),
+            "tier {tier:?}: Xwayland did not render solid #22cc44 green at resized 560x360\noutput:\n{}",
+            proc.output()
+        );
+        let out_after = proc.output();
+        assert!(
+            out_after.contains("current 560 x 360"),
+            "tier {tier:?}: expected resized xrandr resolution 560 x 360, got:\n{out_after}"
+        );
 
-    proc.write(b"exit\n");
-    let out = proc.wait_ok("appine-x11 Xwayland");
-    assert!(
-        session
-            .sink
-            .wait_for(Duration::from_secs(10), |s| s.windows.is_empty()),
-        "expected Xwayland window removed after exit\noutput:\n{out}"
-    );
-    session.finish_and_assert_clean("xwayland", &out);
+        proc.write(b"exit\n");
+        let out = proc.wait_ok(&format!("tier {tier:?}: appine-x11 Xwayland"));
+        assert!(
+            session
+                .sink
+                .wait_for(Duration::from_secs(10), |s| s.windows.is_empty()),
+            "tier {tier:?}: expected Xwayland window removed after exit\noutput:\n{out}"
+        );
+        session.finish_and_assert_clean(&format!("xwayland ({tier:?})"), &out);
+    }
 }

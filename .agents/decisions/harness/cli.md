@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: harness/cli"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on harness/cli made before it was split from harness keep their `harness` tags and live in `.agents/decisions/harness.md`: D5, D6, D9, D11, D15, D20, D21, D25, D28, D32, D35 and the guest-test portions of D36, D40 and D41.
 
@@ -10,11 +10,11 @@
 
 ### D1: CLI and cargo integration are separate from shared tooling
 
-- **What**: `harness/cli` owns the host CLI and cargo integration checks (full-refreshed in `.agents/maps/harness/cli.md` on `2026-12-16` with 10 claims verified: 9 confirmed, 1 partial patched, `13,030 B` → `5,457 B`), while shared development tooling remains in `harness`.
-- **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries, and its `2026-11-15` split-only baseline had drifted across 14 commits covering test renames, ALSA, backup, and Wayland E2E/WLCS suites.
-- **Tradeoffs**: Pre-split decisions remain in the parent snapshot, related changes may require several maps, and the refreshed map trims redundant test-case descriptions while retaining CLI flag, terminal bridge, and test-harness contracts.
-- **Watch out**: Keep CLI flag, terminal bridge, and test-harness contracts aligned across `hosts/cli/` and `tests/guest/` (no newly identified source bugs).
-- **Source**: 60790c14; 39e55b4b; f4140be4
+- **What**: `harness/cli` owns the host CLI and cargo integration checks (full-refreshed in `.agents/maps/harness/cli.md` on `2026-12-27` with 12 claims verified: 11 confirmed, 1 partial patched, `9,023 B`, `65` lines covering Tier 2/3 CLI options, `guest` `tier3_*` tests, and static `rootfs.rs` direct compilation), while shared development tooling remains in `harness`.
+- **Why**: The extracted subsystem needs a focused architecture reference with explicit integration boundaries, and Tier 2/3 CLI options (`--tier 0|1|2|3`, `--native-guest`, `--stats`) and integration test counts across `hosts/cli/tests/` had shifted since the `2026-12-16` snapshot.
+- **Tradeoffs**: Pre-split decisions remain in the parent snapshot, related changes may require several maps, and the refreshed map records point-in-time test counts that shift as new integration tests are added.
+- **Watch out**: Keep CLI flag, terminal bridge, test-harness contracts, and documented test counts aligned across `hosts/cli/` and `tests/guest/` as suites or CLI flags evolve.
+- **Source**: 60790c14; 39e55b4b; f4140be4; a1dc6e27
 
 ### D2: Interactive Android CLI shells preload DNS on a joined background thread
 
@@ -160,7 +160,65 @@
 - **Watch out**: Upstream Alpine repository outages or package renames in the pinned release can break cold store builds, while changes to `appine-x11.sh` or `wayland_apps.rs` auto-invalidate the cache stamp.
 - **Source**: ac392ed7
 
+### D20: Virtual ALSA capture, `EPOLLET`, and permission denial are covered in `hosts/cli/tests/audio.rs` and `tests/guest/audio.c`
+
+- **What**: Extend `PacedNullAudioBackend` with `capture_access`, `open_capture`, and a 440 Hz capture pacer, add `test_discovery`, `test_pcm_capture`, and `capture_denied` to `tests/guest/audio.c` plus `audio_capture_permission_denied` in `hosts/cli/tests/audio.rs`, and cover `arecord -l` and `snd_pcm_readi` in the networked Alpine check.
+- **Why**: Virtual ALSA capture, `EPOLLET` arrivals, pause/drain/drop, and permission denial need end-to-end Tier 0 and Tier 1 verification in compiled aarch64 guest binaries beyond kernel unit tests.
+- **Tradeoffs**: Adds roughly 0.5 s to the offline `audio` test target and depends on wall-clock 2 ms pacing for the guest `EPOLLET` check (mitigated with `avail_min = period / 2` and draining prior edges).
+- **Watch out**: Severe host CPU starvation could delay the 2 ms capture pacer past the 1 s poll timeout in `test_pcm_capture`.
+- **Source**: 4a106a98
+
+### D21: `Drop for Memory` in `hosts/cli/tests/gpu.rs` documents its safety precondition against `FakeContext::create`
+
+- **What**: Update the `SAFETY` comment on `Drop for Memory` in `hosts/cli/tests/gpu.rs` to reference `FakeContext::create` instead of a non-existent `Memory::new`.
+- **Why**: A copied safety comment on `Memory::drop` named an outdated constructor absent from the test harness.
+- **Tradeoffs**: None.
+- **Watch out**: None.
+- **Source**: 9c63d02b
+
+### D22: `appine-run --tier 2` exposes Direct Arena (`Tier::DirectArena`) with tier-labeled `--stats` output
+
+- **What**: Accept `--tier 2` mapping to `Tier::DirectArena` in `hosts/cli/src/main.rs` and label `--stats` stderr output as `tier 1` or `tier 2`.
+- **Why**: `appine-run`, `scripts/ltp`, and `scripts/survey` already select execution modes via `--tier`, providing one uniform flag for Direct Arena testing and benchmarks.
+- **Tradeoffs**: Scripts hardcoding `0..=1` must opt in explicitly to exercise `--tier 2`.
+- **Watch out**: Log parsers grepping specifically for `appine-run: tier 1 statistics` will see `appine-run: tier 2 statistics` under `--tier 2`.
+- **Source**: 2ef5f4ed
+
+### D23: `appine-run --tier 3` and `--native-guest <path>` expose Tier 3 native execution with strict flag validation
+
+- **What**: Add `--tier 3` and `--native-guest <path>` to `hosts/cli/src/main.rs` (rejecting `--native-guest` on non-Tier-3 runs or empty paths with exit code 2, printing `tier 3 (dbt fallback)` in `--stats`, and documenting host requirements and `RunError::TierUnavailable` context) and verify all invalid flag forms and stderr output in `options_without_a_value_refuse_one`.
+- **Why**: Running Tier 3 from the CLI required an explicit tier selector, helper binary flag, accurate `--stats`/error diagnostics, and `MachineOptions::native_guest` test coverage.
+- **Tradeoffs**: Passing `--native-guest` without `--tier 3` fails immediately instead of auto-selecting Tier 3.
+- **Watch out**: Keep CLI help text, `--stats` labels, and option-validation assertions aligned as execution tiers evolve.
+- **Source**: d6b72c7a, 5fbcb237, 9702ecdc
+
+### D24: Live Tier 3 native-guest integration tests in `hosts/cli/tests/guest.rs` share `-Wall -Wextra -Werror` helper builds and freestanding PIE fixtures
+
+- **What**: Add `tier3_native_exec_runs_below_256gib_with_getpid_and_fork`, `tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps`, and `tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent` to `hosts/cli/tests/guest.rs`, sharing `TempPaths`, `compile_freestanding_pie`, `build_native_guest_helper` (`-Wall -Wextra -Werror`), and `create_empty_rootfs_tar` with `run_guest_in_empty_rootfs`.
+- **Why**: Rust unit tests alone cannot catch live C-helper (`libappine_native_guest.so`) regressions across fork/unmap `/proc/self/maps` races, `SA_NODEFER` `SIGSEGV` fault exits with invalid `clear_child_tid`, and `< 256 GiB` execution or DBT fallback.
+- **Tradeoffs**: Compiling the native helper and freestanding PIE guests adds roughly 1.8 s to `cargo test -p appine-run --test guest` on aarch64 Linux hosts and couples all Tier 3 tests to the production helper warning flags.
+- **Watch out**: All `tier3_*` tests require a host C compiler (`cc`/`clang`, present in `scripts/dev`) and skip gracefully when none is installed.
+- **Source**: 5fbcb237, 9702ecdc, d5d4ff0a, 86095e2b, 254f0694
+
+### D25: `thread_churn_keeps_the_host_heap_intact` runs `churn` inside an empty rootfs store to exercise `Rc<Vfs>` teardown
+
+- **What**: Delegate `thread_churn_keeps_the_host_heap_intact` in `hosts/cli/tests/guest.rs` to `run_guest_in_empty_rootfs("churn")`, keeping `Rc<Vfs>` active during the 5 s multi-process thread churn across Tier 0 and Tier 1 while asserting zero internal errors on stderr.
+- **Why**: Running `tests/guest/churn.c` without `--rootfs` left `TaskState::vfs` as `None` and missed the `Rc<Vfs>` off-BKL drop race in `task::exit`.
+- **Tradeoffs**: Adds ~0.1 s per tier to import an empty rootfs tarball instead of duplicating a second 10 s churn test.
+- **Watch out**: Keep `thread_churn_keeps_the_host_heap_intact` rootfs-backed so host-heap `Rc` teardown coverage stays a strict superset of rootfs-free churn.
+- **Source**: eb21c3fe
+
+### D26: All eight CLI cargo integration suites exercise Tier 2 Direct Arena when supported
+
+- **What**: Gate Tier 2 (`Tier::DirectArena`) runs across all eight `hosts/cli/tests/` suites via `appine_kernel::direct_arena_supported()` (`tiers()`/`machine_tiers()`, plus `dbt_tiers()` in `wayland_apps.rs` for `foot_terminal_input_rendering_and_close` and `xwayland_rootful_xsetroot_and_resize`), update `checksums_agree_between_tiers` and `low_ports_bind_the_real_port_or_elsewhere` for three tiers, and validate `[vvar]`+`[vdso]` at `VDSO_TOP_DIRECT` or fallback `[vdso]` below `stack_top` alongside Tier 2's 4 GiB compact layout in `rootfs.rs::rlimit_stack_at_execve_sets_the_stack_and_layout`.
+- **Why**: None of the eight CLI integration suites previously exercised Tier 2 in PR or nightly CI, `wayland_apps.rs` left `foot` and `Xwayland` on Tier 1 only, and `rootfs.rs` needed updating after `loader.rs` moved host `[vvar]`+`[vdso]` to `VDSO_TOP_DIRECT`.
+- **Tradeoffs**: Adds roughly 30–40% runtime to `cargo test -p appine-run` on 4 KiB-page ARM64 hosts, while `foot` and `Xwayland` skip Tier 0 (`Tier::Interpreter`) to avoid interpreter timeouts.
+- **Watch out**: Future tests in `hosts/cli/tests/` assuming 47-bit guest virtual addresses must account for Tier 2's 4 GiB compact layout and `VDSO_TOP_DIRECT` placement.
+- **Source**: 5fea3e7d, 7e1ac748
+
 ## Superseded
 
 - ~~Detached Android DNS preload thread and host `on_tty` shell check in 86d7523c~~ → replaced by **D2** in 73394ffd (2026-11-21, implicit refinement).
 - ~~Relying on the inherited `2026-11-15` split-only verification baseline in D1 (60790c14, 39e55b4b)~~ → replaced by **D1**'s full source-verified refresh in f4140be4 (2026-12-16, implicit refinement).
+- ~~Relying on the `2026-12-16` map verification baseline in D1 (f4140be4)~~ → replaced by **D1**'s full source-verified refresh in a1dc6e27 (2026-12-27, implicit refinement).
+- ~~Asserting legacy `< 4 GiB` `[vdso]` placement on Tier 2 in `rootfs.rs::rlimit_stack_at_execve_sets_the_stack_and_layout` (5fea3e7d)~~ → replaced by **D26** in 7e1ac748 (2026-12-29, implicit refinement).

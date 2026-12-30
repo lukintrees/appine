@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/setup"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D8 were seeded by hand from the retired design doc
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D8 were seeded by hand from the retired design doc
 > §11.1 and §11.4 and the round records in `docs/rounds/`, so their sources cite rounds; later
 > entries cite commits.
 
@@ -48,14 +48,26 @@
 - **D39** — `appine-gpu` sets `VK_DRIVER_FILES` to the packaged Venus manifest and execs the opt-in command, requiring launcher updates if a distribution renames its Venus manifest (9cafc90b)
 - **D41** — Debugging exposes a nonpersistent Vulkan GPU switch between Execution mode and Export diagnostic logs, enabled only while a kernel runs without a distro switch, confirming enable and disable with `showPrivate` restart dialogs and showing "Unavailable on this device" without a probed renderer, with non-English/Chinese layout and TalkBack unverified (b605a0a3)
 
-## Active (full detail)
+> Full text of D2, D5, D13, D17–D19, D24, D27, D29, D30, D34, D37, D40, D43–D45: `git show 839fb8065ef8b0c81dc127c77a9bee392669f4e5:.agents/decisions/android/setup.md`
 
-### D2: Tarballs are trusted by pinned digests, whatever the source
-- **What**: Pinned version, length and sha256 validate tarballs from ordered sources; resume continues on 206, restarts on 200 and fails the source without resetting on other statuses, while a failed attempt already at the full length proceeds to verification.
-- **Why**: With the digest fixed in the app, every source is equally trustworthy; a Debian signature would add no trust beyond the digest the app already carries.
-- **Tradeoffs**: Distro updates require new pins, transient resume errors can exhaust Debian’s sole source, and partial files do not survive the download call.
-- **Watch out**: A non-200 reply to an unsupported Range ends the source, and only the final hash checks the 206 payload’s correctness.
-- **Source**: round 99 (`99-choose-rootfs`); design doc §11.4; 30d0fab3; 20137e4c; d053be24; 39e55b4b
+- **D2** — Tarballs are trusted solely by pinned version, length, and sha256 across ordered sources; resume continues on 206, restarts on 200, fails the source on other statuses (only the final hash validates 206 payloads), and verifies already-complete downloads without keeping partial files across calls (round 99 (`99-choose-rootfs`); design doc §11.4; 30d0fab3; 20137e4c; d053be24; 39e55b4b)
+- **D5** — Default login is `"auto"` (lowest-UID regular account, else root); first regular-user login adds the user to `wheel`/offline `doas` (Alpine) or `sudo` (Debian) and writes NOPASSWD rules only while the shadow field shows no password (skipped by `su -`/ssh) (rounds 193 (`193-login-account`), 206 (`206-debian-sudo-progress`); design doc §11.1)
+- **D13** — NOPASSWD rules refresh on every login (root included) and require an empty or `*` shadow field after any leading `!`, admin matching uses `grep -F` recorded only once `id -nG` confirms group membership, import-only mirror writes preserve edited sources (D4), and downloads fail immediately past pinned length (non-Alpine/Debian shadow formats and Debian sudo remain untested in containers) (711b034; d03c9b6 (the refresh, D19); a1367531; 20137e4c; d053be24; 39e55b4b)
+- **D17** — `prepare` commits `KEY_DISTRO` before importing and deletes the tarball only after rename and dir sync so `Rootfs.importing` (defaulting to Alpine) resumes interrupted imports (fallback prepare records Alpine first, while a kill before `prepare` still resumes the prior distro) (237d663; 5d506bfb (recorded correction); a1367531; 20137e4c; d053be24; 39e55b4b)
+- **D18** — `Rootfs.ensureContainersConfig` writes `containers.rootless.conf.d/appine.conf` (`netns = "host"`) only when missing, leaving podman/docker on their default overlayfs storage (legacy vfs/native stores are not migrated; future overlay features Appine lacks would fail) (0eb9e19, 869de68)
+- **D19** — Login-rule refresh samples input metadata on first poll and subsequent changes, reads accounts and publishes rules under one lock, and acknowledges only successful refreshes so failed samples never become the baseline (d03c9b6, d5b808e8)
+- **D24** — New Alpine imports cache four pinned bash packages, select bash for root, and install offline under `/run/appine-install.lock` while waiting for apk/apt locks and keeping network Debian sudo outside the bundled lock (preserving fallback/retry cache on failure and existing systems) (7aa817af; 20137e4c; d053be24; 39e55b4b)
+- **D27** — New Alpine imports stage an independent offline `procps-ng` bundle installed before account selection under `/run/appine-install.lock`, re-add `procps-ng` by name, keep failed caches for retry, and respect later user removal (existing stores are not migrated) (410ef192; 20137e4c; d053be24; 39e55b4b)
+- **D29** — New Alpine imports stage an independent SHA-256-pinned `bubblewrap` 0.12.0-r0 / `libcap2` 2.78-r0 bundle installed before account selection under the shared lock, re-add `bubblewrap` by name, preserve failed caches without blocking login, and respect later removal (0815b3e4; d053be24; 39e55b4b)
+- **D30** — Every kernel start refreshes the static guest browser client and endpoint config, replacing only Appine's OSC prototype while preserving custom launchers/symlinks, and stock profiles export `/usr/local/bin/xdg-open` when `BROWSER` is unset (edited profiles and non-profile shells skip it; Android auth unverified) (8e211142; d053be24; 39e55b4b; b560bc31)
+- **D34** — Prompt hooks restore sanitized `PWD` via OSC 2 (`ash` after its visible prompt) while bash `PS0` (only when history advances) and deduplicated zsh `preexec` report submitted commands (ash has no command-title hook; custom profiles/prompt frameworks can interfere) (b04ebd4e, 9f9ba8d7; 39e55b4b)
+- **D37** — The import-time welcome template lists `apk`/`apt` package commands, three Codex install commands, and the issues URL (existing stores keep their old message; example was not run on either distro; `git` was added in `0f0cceab` and removed in `d565c954`, both without a `MODULE` Decision) (39ba9e3a, 0f0cceab; 39e55b4b; d565c954)
+- **D40** — Alpine stores run one-time offline OpenRC setup on both new imports and upgrades (sourcing missing packages from the APK, adding `openrc` to world, removing caches, and recording completion after verifying default runlevel and lock dir, preserving staged installers on failure; custom `inittab` or apk conflicts can block completion) (d0ff9a31, 7e85e8dc)
+- **D43** — Login bootstrap runs privileged setup only after `flock` succeeds, allows SIGINT interruption during cancellable installs while ignoring SIGINT in short setup steps, and must restore default SIGINT on every shell exec path (6f2776f3, 9b179de1)
+- **D44** — `scripts/fetch-rootfs` assets mode emits filenames, digests, and APK destinations while ordinary output keeps packages ahead of tarballs, requiring bundle destinations and shared dependencies to stay synchronized with pins (d10f2973)
+- **D45** — `Rootfs` advances its generation under the reset write lock and rechecks it under the same lock when publishing deferred file imports so a reset invalidates stale work (f495f2cc)
+
+## Active (full detail)
 
 ### D4: Imports choose a mirror automatically and users can switch presets on a running guest
 
@@ -65,47 +77,12 @@
 - **Watch out**: A guest editor can still change the file between the final fingerprint check and the rename.
 - **Source**: rounds 99 (`99-choose-rootfs`), 190 (`190-settings-default-alpine`), 203 (`203-mirror-keeps-lines`); a1367531; 20137e4c; d053be24; 39e55b4b, 568b6a48, b7f8f58f
 
-### D5: Tabs log in as the first regular user by default, who is set up to become root
-- **What**: The login setting defaults to "auto" (the regular account with the lowest UID, else root); the first time a regular user becomes the login account it is added to wheel with doas (Alpine, installed offline from the bundled package) or to sudo (Debian, installed online), and NOPASSWD rules are written only while the account has no password.
-- **Why**: The user wanted desktop-like behaviour where `adduser` makes new tabs log in as that user; Alpine's root is locked, so such a user could not `su` back or run `apk add`; the setup follows Alpine's own `setup-user -a`, and the user chose "ask only if a password is set".
-- **Tradeoffs**: Only tabs opened by the app run the setup (`su -` and ssh logins do not); "no password" is judged from the shadow field alone.
-- **Source**: rounds 193 (`193-login-account`), 206 (`206-debian-sudo-progress`); design doc §11.1
-
 ### D9: Distributions, first boot, logins and guest shell integration form android/setup
 - **What**: android/setup covers `Rootfs.kt`, guest login/OpenRC/shell-integration/browser-launcher/GPU-launcher assets and `scripts/fetch-rootfs` in one source-verified map tightened under 75% (2026-12-12 refresh), with `To verify` kept to unverified residuals, while `SettingsActivity.kt` belongs to `android/settings` and service lifecycle stays in `android/service`.
 - **Why**: `android/setup.md` reached 49,174 B (106.7% of one read) while mixing guest rootfs/shell setup with the Settings UI.
 - **Tradeoffs**: Changes spanning both rootfs/account logic and the Settings UI touch both `android/setup` and `android/settings`, pre-split Settings decisions remain here, and sibling concerns stay in `android/privacy`, `android/licenses`, `android/terminal`, `android/vtcore`, `android/vt` and `android/build`.
 - **Watch out**: Changes to `Distro` metadata or `regularAccounts` must check `android/settings` consumers, while in-place shadow edits can still delay NOPASSWD refresh and shell-hook/device checks remain open.
 - **Source**: 12c4afa (bug list since updated by 237d663, d03c9b6); 5d506bfb; a1367531; 7aa817af; f8822b8b; 20137e4c; 8e211142; 9c6c51a7; 81f60bef; d053be24; 60790c14; 39e55b4b; e4d7bbe5; 5980ca1d
-
-### D13: Login rules, admin setup, mirror choice and downloads fail closed
-- **What**: NOPASSWD rules are refreshed at every login, root's included, and granted only when the account's shadow field after any leading `!` is empty or `*`; an admin is matched with `grep -F` and recorded only once `id -nG` shows the group (else retried at the next login); an import-only mirror write leaves edited sources alone (D4); and a download fails as soon as a source sends more than the pinned length.
-- **Why**: Locked accounts with a password, missing shadow entries and a missing `/etc/shadow` counted as passwordless, root logins never rewrote the rules, failed group changes were recorded, names were matched as regexes, a mirror that failed to write was recorded and fetch had no cap.
-- **Tradeoffs**: A password set inside a running session keeps NOPASSWD until the refresh of D19 runs, or until the next login when nothing in `/etc` was renamed, and a locked account without a hash still counts as passwordless, as `adduser -D` accounts must.
-- **Watch out**: Shadow formats other than Alpine's and Debian's (`!`, `!!`, `*`, `!*`) are judged by the same rule, and the Debian sudo path was not run in a container, only shared with the Alpine path.
-- **Source**: 711b034; d03c9b6 (the refresh, D19); a1367531; 20137e4c; d053be24; 39e55b4b
-
-### D17: An import records its distro first and keeps the tarball until the store is in place
-- **What**: `prepare` commits `KEY_DISTRO` for the app's store before importing and deletes the tarball only after the rename and directory sync, and `Rootfs.importing` returns that record (Alpine when there is none) for a launch without a store (android/service D16).
-- **Why**: The distro was recorded only just before the store was renamed into place and the tarball was deleted right after importing, so a kill midway left nothing saying which distro was being imported and could lose the download.
-- **Tradeoffs**: A kill between deleting the old store and `prepare` starting still resumes the old distro; the cache holds the tarball a little longer during configure and sync.
-- **Watch out**: Fallback prepare records Alpine before importing it, so a failed Debian download is not retried at every later storeless launch; the pre-prepare deletion window still resumes the previously recorded distro.
-- **Source**: 237d663; 5d506bfb (recorded correction); a1367531; 20137e4c; d053be24; 39e55b4b
-
-### D18: Rootless podman uses the host network, and container storage keeps the packages' defaults
-- **What**: Before every start (android/service D17) `Rootfs.ensureContainersConfig` writes `containers.rootless.conf.d/appine.conf` (`netns = "host"`) when missing and nothing else, so podman's overlay driver and docker's overlayfs snapshotter, the packages' defaults, run on the kernel's overlayfs rootful and rootless.
-- **Why**: Without TUN, pasta and slirp4netns cannot start for an ordinary user, and users had to find and edit the right files themselves; once the kernel had overlayfs, forcing vfs and the native snapshotter only cost every container a full copy of its image.
-- **Tradeoffs**: Rootless containers share the host's network; a store set up by an earlier build keeps its vfs `storage.conf` and native `daemon.json` (no migration, as the user asked for an unreleased app), and on Alpine the package's own `storage.conf` then sits in `storage.conf.apk-new`.
-- **Watch out**: A distribution whose podman or docker package defaults to another driver, or a future default needing overlay features Appine lacks (redirects, metacopy, idmapped layers), would fail without the old fallback.
-- **Source**: 0eb9e19, 869de68
-
-### D19: Login-rule refresh tracks input metadata and retries failures
-
-- **What**: Sample the rule inputs on first poll and subsequent changes, then read accounts and publish rules under one lock, acknowledging only successful refreshes.
-- **Why**: Editing an account file in place may leave directory entries unchanged.
-- **Tradeoffs**: Failed refreshes run again.
-- **Watch out**: A failed sample must never become the acknowledged baseline.
-- **Source**: d03c9b6, d5b808e8
 
 ### D20: Profile migration installs companion prompt hooks without overwriting user edits
 - **What**: Recognized unmodified profiles migrate by text/hash, install bashrc/ashrc and zshrc companions before the profile, integrate bash through the profile and Alpine’s system bashrc, expose ash hooks through an unset ENV, and source /etc/profile.d/appine.zshrc to register precmd/preexec inside an anonymous function using emulate -L zsh, with sanitized title reporting in D34. Current hooks escape control characters and backslashes, integrate login and nested zsh and Debian bash, mark continuation prompts, and preserve ash's ENV through stock doas rules while respecting customized profiles.
@@ -114,62 +91,6 @@
 - **Watch out**: Record replaced profile hashes for upgrades and install nested zsh integration on a subsequent kernel start if the shell was added to a running store.
 - **Source**: 6c5f921, 2b04a43; a7d8c9f5; a809c5a8; 7aa817af; 20137e4c; d053be24; b04ebd4e; 9f9ba8d7; 39e55b4b; 4a10bc49, 4309ef58, acc5a7a0, 6e0c0f16
 
-### D24: New Alpine imports install bundled bash with serialized package setup
-
-- **What**: Alpine imports cache four pinned bash packages, select bash for root and install offline under `/run/appine-install.lock`, preserving existing systems and shell fallback while serializing bash/doas and waiting for apk/apt locks.
-- **Why**: New systems need full bash compatibility without network access or package contention breaking first login.
-- **Tradeoffs**: The APK gains about 0.86 MB and first-login work, existing users keep their shells, and apt update may wait until interrupted.
-- **Watch out**: Retain a usable fallback and retry cache on failure, refresh disappearing Alpine pins, and keep network sudo installation outside the bundled-install lock.
-- **Source**: 7aa817af; 20137e4c; d053be24; 39e55b4b
-
-### D27: New Alpine imports stage an independent offline procps-ng bundle
-
-- **What**: Imports cache pinned procps-ng dependencies separately from bash, install before account selection under the install lock using apk’s package database, re-add procps-ng by name and remove the cache only after success.
-- **Why**: New systems need procps tools offline regardless of the selected shell.
-- **Tradeoffs**: Existing stores are not migrated and first login performs another transaction.
-- **Watch out**: Failed bundles must survive for retry, later user removal must stay respected, and disappearing upstream packages require refreshed pins.
-- **Source**: 410ef192; 20137e4c; d053be24; 39e55b4b
-
-### D29: New Alpine imports stage an independent bubblewrap bundle
-
-- **What**: Imports cache SHA-256-pinned bubblewrap 0.12.0-r0 and libcap2 2.78-r0, install before account selection under the shared lock, check apk state, re-add bubblewrap by name and delete the cache only on success.
-- **Why**: New Alpine systems need offline sandbox tooling without depending on the bash or procps bundle.
-- **Tradeoffs**: Existing stores receive no automatic installation and first login gains another package transaction.
-- **Watch out**: Retain retry state without blocking usable login, respect later user removal and refresh pins when mirrors remove old builds.
-- **Source**: 0815b3e4; d053be24; 39e55b4b
-
-### D30: Every kernel start refreshes the guest browser client and configuration
-
-- **What**: Before each kernel start, setup installs the static client and current endpoint configuration, replacing only the known Appine OSC prototype while preserving custom launchers and symlinks, and a recognized stock profile exports /usr/local/bin/xdg-open when executable and BROWSER is empty or unset.
-- **Why**: Existing stores and long-lived shells need current browser connection information.
-- **Tradeoffs**: Guest users share the capability and preserved custom launchers keep responsibility for their own behavior.
-- **Watch out**: Migration needs a kernel restart and preserves edited profiles, shells bypassing the profile need their own setup, and Android authorization remains unverified.
-- **Source**: 8e211142; d053be24; 39e55b4b; b560bc31
-
-### D34: Prompt and execution hooks report sanitized shell titles
-
-- **What**: bash, ash and zsh restore sanitized PWD through OSC 2 at primary prompts, while bash PS0 and deduplicated zsh preexec report command text with bash history used only when its counter advances.
-- **Why**: Tabs need useful directory and command titles even when programs emit none.
-- **Tradeoffs**: Command titles describe submitted lines rather than live processes, history-excluded bash commands use bash, and ash has no command-title hook.
-- **Watch out**: Existing shells need reloading, custom profiles may not migrate, prompt/history frameworks can interfere, and ash must restore its sanitized title after its visible prompt.
-- **Source**: b04ebd4e, 9f9ba8d7; 39e55b4b
-
-### D37: New systems receive a concise package and Codex welcome guide
-
-- **What**: The import-time welcome template gives apk or apt update, search, install and help commands plus three plain Codex installation commands and the issues URL.
-- **Why**: The welcome message should provide a usable starting guide.
-- **Tradeoffs**: The guide takes more rows and existing systems retain their previous message.
-- **Watch out**: Package availability and Codex requirements can change and the example was not run on either distribution; git was added in 0f0cceab and removed from the example in d565c954, both without a MODULE Decision.
-- **Source**: 39ba9e3a, 0f0cceab; 39e55b4b; d565c954
-
-### D40: Alpine stores run one-time offline OpenRC setup on both new imports and upgrades
-
-- **What**: Offline OpenRC setup checks `apk`, resumes any staged installer or sources missing packages from the APK, adds `openrc` to world by name, removes the installer and cache and records per-store completion only after verifying the default runlevel and service lock directory (marking preinstalled OpenRC complete immediately).
-- **Why**: Services require OpenRC's runlevel state before first login, and existing upgraded Alpine stores can lack both OpenRC and the original import caches.
-- **Tradeoffs**: First launch adds a package transaction, and the first upgrade migration also installs OpenRC for users who removed it prior to upgrading.
-- **Watch out**: Preserve the staged installer across interrupted setup for retry; custom `inittab` entries or existing package constraints can prevent completion.
-- **Source**: d0ff9a31, 7e85e8dc
-
 ### D42: Alpine stores seed bash startup files once for `/etc/skel`, root and existing regular users
 
 - **What**: `Rootfs.ensureBashStartup` runs on new Alpine imports and once per existing Alpine store via `/var/lib/appine/bash-startup-done`, writing `/etc/skel/.bash_profile` and `.bashrc` (`overwrite = false`) and seeding missing `.bash_profile` (unless `.bash_profile`, `.bash_login` or `.profile` exists) and `.bashrc` owned by `uid:gid` for `root` and existing regular `/bin/bash` accounts (UID 1000–65533, non-negative GID) whose home already exists as a non-regular entry.
@@ -177,30 +98,6 @@
 - **Tradeoffs**: Missing or symlinked regular-user homes are skipped rather than created or dereferenced, intentional dotfile deletions are respected after the marker is written, and stores that wrote the marker before `125f3d00` are not re-run.
 - **Watch out**: A non-directory replacing `/etc/skel` fails fresh-import or direct-caller startup before boot (existing stores degrade under D47), non-directory home entries rely on `exists` failing with `ENOTDIR`, and live `TerminalService` upgrade cold starts and 16 KB-page devices remain unverified.
 - **Source**: 9f3e93ed, 125f3d00; 12ac97cf
-
-### D43: Login setup gates locked commands and restores SIGINT before exec
-
-- **What**: Run privileged setup only after flock succeeds, accept interruptions at cancellable installation waits, and restore default SIGINT before starting the shell.
-- **Why**: Ctrl-C during bootstrap could skip required work or leak ignored signals into the session.
-- **Tradeoffs**: Short setup steps run with SIGINT ignored.
-- **Watch out**: Every shell exec path must restore SIGINT.
-- **Source**: 6f2776f3, 9b179de1
-
-### D44: The download inventory also describes generated assets
-
-- **What**: The fetch script's assets mode emits filenames, digests and APK destinations while its ordinary output keeps packages ahead of tarballs.
-- **Why**: Packaging and downloads need the same pinned inputs.
-- **Tradeoffs**: Bundle destinations are maintained with the pins.
-- **Watch out**: Shared dependencies may need multiple offline destinations.
-- **Source**: d10f2973
-
-### D45: Rootfs generations guard deferred file publication
-
-- **What**: Advance the generation under the reset write lock and recheck it when publishing an import.
-- **Why**: A completed read can belong to a store that has since been replaced.
-- **Tradeoffs**: A reset can invalidate otherwise complete work.
-- **Watch out**: The generation check and publication need the same lock.
-- **Source**: f495f2cc
 
 ### D46: Login admin setup serializes under `/run/appine-rules.lock` and gates `bash`/`doas` completion on world registration
 
@@ -300,6 +197,14 @@
 - **Tradeoffs**: Disk holds every installed rootfs (removal is explicit); `store()` now reads prefs on each call (cached by SharedPreferences); the registry is a plain string, so a corrupt entry is skipped rather than repaired.
 - **Risks**: Migration and switching are unverified on device until an ARM64 run (the host has no JVM/SDK and guest binaries SIGILL on x86_64); a store deleted outside the app leaves a registry entry whose `isInstalled` is false until the next `prepare` re-registers or `remove` retires it.
 - **Source**: d3149d26
+
+### D56: `Rootfs.dbtCacheDir` stores `.dbt` caches in `cacheDir` and retires legacy and stale cache trees on store transitions
+
+- **What**: `Rootfs` adds `dbtCacheDir(context)` (`cacheDir/dbt-cache`), stages legacy `File(store, "dbt-cache")` into `store.parentFile` (`rootfs.trash-*`) and collects leftover `cacheDir/dbt-cache.trash-*` in `recoverSwap` for background deletion, retires `dbtCache` atomically on committed `swapStore` (preserving it on rollback) and `reset`, clears stale `dbtCache` on fresh default-store `prepare`, and shares private trash helpers (`dbtCacheFor`, `trashDirsFor`, `deleteTrashDirs`, `addUnique`).
+- **Why**: Moving Android's `.dbt` cache into `cacheDir` requires reclaiming legacy `filesDir/rootfs/dbt-cache` directories on upgrade and retiring `cacheDir/dbt-cache` whenever the default rootfs store is replaced or reset.
+- **Tradeoffs**: Upgrades discard pre-migration `.dbt` files in `filesDir/rootfs/dbt-cache` (triggering one cold rebuild if the engine fingerprint did not change) rather than risking moving fingerprint-mismatched files into `cacheDir`.
+- **Watch out**: Isolated test stores (`store != store(context)`) intentionally skip `dbtCacheDir(context)` cleanup, so any future non-default production store path would need explicit cache-dir plumbing.
+- **Source**: 768ab333
 
 ## Superseded
 

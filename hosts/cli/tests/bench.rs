@@ -1,5 +1,5 @@
-//! Correctness of the M2 benchmark programs: run natively, under Tier 0 and under Tier 1, the
-//! outputs must be identical byte for byte.
+//! Correctness of the M2 benchmark programs: run natively, under Tier 0, Tier 1, and (on 4 KiB-
+//! page hosts) Tier 2, the outputs must be identical byte for byte.
 //!
 //! Only very small round counts are used here, to check correctness; for timing comparisons see
 //! `appine-bench`. Needs a Linux aarch64 host.
@@ -21,7 +21,12 @@ fn benchmarks_agree_across_tiers() {
             Command::new(&exe).arg(&rounds).output().unwrap(),
             &format!("{} (native)", program.name),
         );
-        for tier in ["0", "1"] {
+        let tiers: &[&str] = if appine_kernel::direct_arena_supported() {
+            &["0", "1", "2"]
+        } else {
+            &["0", "1"]
+        };
+        for &tier in tiers {
             let output = Command::new(env!("CARGO_BIN_EXE_appine-run"))
                 .args(["--tier", tier])
                 .arg(&exe)

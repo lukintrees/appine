@@ -223,6 +223,9 @@ pub(crate) struct Kernel {
     held_reapers: Vec<HeldReaper>,
     /// Execution engine.
     pub tier: Tier,
+    /// Resolved Tier 3 native guest launch target for this machine (`None` outside
+    /// [`Tier::Native`]).
+    pub native_guest: Option<Arc<crate::native::HelperLaunch>>,
     /// Processes whose end the host is waiting for (started by [`crate::Machine::spawn`]): how each
     /// ended is recorded once it ends.
     pub watched: BTreeMap<Tid, Option<ExitStatus>>,
@@ -347,6 +350,7 @@ pub(crate) struct Kernel {
     pub dbt_cache: Option<Arc<crate::dbt_cache::DbtDiskCache>>,
     pub dbt_quiescent: crate::dbt_cache::QuiescentTracker,
     pub code_groups: crate::mm::CodeGroups,
+    pub direct_arenas: Rc<RefCell<crate::direct_arena::ArenaOwners>>,
     /// Load average ([`crate::loadavg`]).
     pub load: crate::loadavg::LoadAvg,
     /// Exits of traced threads not yet taken by the tracer's wait ([`crate::ptrace`]).
@@ -442,6 +446,8 @@ pub(crate) struct Kernel {
     /// Shared with [`Shared::shutting_down`]: mirrors `self.shutting_down` for lock-free host
     /// console readers.
     shutting_down_flag: Arc<AtomicBool>,
+    /// Shared with [`Shared::ovl_stat`]: generation-invalidated OverlayFS path-stat cache.
+    ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
 }
 
 // SAFETY: Kernel and the Rc/RefCell in it are accessed only while holding the BKL (the
@@ -460,6 +466,7 @@ impl Kernel {
             pid_nss: Default::default(),
             held_reapers: Vec::new(),
             tier,
+            native_guest: None,
             watched: BTreeMap::new(),
             gpu: None,
             audio: None,
@@ -525,6 +532,7 @@ impl Kernel {
             dbt_cache: None,
             dbt_quiescent: crate::dbt_cache::QuiescentTracker::new(),
             code_groups: Default::default(),
+            direct_arenas: Rc::default(),
             load: crate::loadavg::LoadAvg::new(Instant::now()),
             trace_exits: Vec::new(),
             next_tid: INIT + 1,
@@ -566,6 +574,7 @@ impl Kernel {
             consoles_out: Arc::new(RwLock::new(BTreeMap::new())),
             console_meta_epoch: Arc::new(AtomicU64::new(1)),
             shutting_down_flag: Arc::new(AtomicBool::new(false)),
+            ovl_stat: Arc::new(crate::syscall::fast::OverlayStatCache::new()),
         }
     }
 
@@ -574,6 +583,11 @@ impl Kernel {
     /// writes).
     pub fn fast_changed(&self) {
         self.fast.fetch_add(1, Ordering::Release);
+        self.ovl_stat.invalidate();
+    }
+
+    pub(crate) fn ovl_stat(&self) -> &crate::syscall::fast::OverlayStatCache {
+        &self.ovl_stat
     }
 
     /// Invalidates cached host-console `ConsoleRead` metadata (`password_input`, `fg_pgrp`,
@@ -1085,6 +1099,19 @@ pub(crate) struct Shared {
     /// The sharded futex wait queues. No-BKL futexes (`syscall::fast`) lock only the relevant
     /// bucket; bucket locks may also be taken while holding the BKL, but never the reverse.
     futexes: Futexes,
+    /// Generation-invalidated BKL-free cache for OverlayFS path-stat/readlink/access lookups
+    /// and read-only OverlayFS `fstat` inside container root filesystems.
+    ovl_stat: Arc<crate::syscall::fast::OverlayStatCache>,
+}
+
+/// RAII guard returned by [`Shared::ovl_mutation_guard`] pairing `enter_mutation` /
+/// `leave_mutation` on [`Shared::ovl_stat`].
+pub(crate) struct OvlMutationGuard<'a>(&'a Shared);
+
+impl Drop for OvlMutationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.ovl_stat.leave_mutation();
+    }
 }
 
 /// Borrowed handle to [`Shared::futexes`]. Implements `Drop` so callers written against the
@@ -1108,6 +1135,7 @@ impl Shared {
         let consoles_out = kernel.consoles_out.clone();
         let console_meta_epoch = kernel.console_meta_epoch.clone();
         let shutting_down = kernel.shutting_down_flag.clone();
+        let ovl_stat = kernel.ovl_stat.clone();
         Shared {
             kernel: Mutex::new(kernel),
             hold: Hold::default(),
@@ -1122,6 +1150,7 @@ impl Shared {
             console_meta_epoch,
             shutting_down,
             futexes: Futexes::new(),
+            ovl_stat,
         }
     }
 
@@ -1228,6 +1257,26 @@ impl Shared {
     /// Called while holding the BKL.
     pub fn fast_changed(&self) {
         self.fast.fetch_add(1, Ordering::Release);
+        self.ovl_stat.invalidate();
+    }
+
+    pub fn ovl_stat(&self) -> &crate::syscall::fast::OverlayStatCache {
+        &self.ovl_stat
+    }
+
+    pub fn ovl_stat_arc(&self) -> Arc<crate::syscall::fast::OverlayStatCache> {
+        self.ovl_stat.clone()
+    }
+
+    pub fn invalidate_ovl_stat(&self) {
+        self.ovl_stat.invalidate();
+    }
+
+    /// Marks an in-flight FS-mutating section (syscall or coredump write) for the lifetime of the
+    /// returned RAII guard so [`OverlayStatCache`] stays bypassed until mutation finishes.
+    pub(crate) fn ovl_mutation_guard(&self) -> OvlMutationGuard<'_> {
+        self.ovl_stat.enter_mutation();
+        OvlMutationGuard(self)
     }
 
     /// The number of [`Shared::fast_changed`] calls.
@@ -1643,6 +1692,9 @@ impl<'a> Cx<'a> {
     /// below a grows-down mapping grows it first, as Linux's fault handler does for kernel accesses
     /// ([`Mm::grow_for`]).
     pub fn read_user(&self, src: UserSlice, dst: &mut [u8]) -> Result<(), Errno> {
+        if self.task.native_inline_active.get() && self.try_inline_read(src.addr, dst)? {
+            return Ok(());
+        }
         let r = self.mm().read(src, dst);
         if r.is_err() && self.grow_for(src) {
             return self.mm().read(src, dst);
@@ -1653,11 +1705,172 @@ impl<'a> Cx<'a> {
     /// Writes guest memory as the kernel does (`copy_to_user`, [`Mm::write`]), growing grows-down
     /// mappings like [`Cx::read_user`].
     pub fn write_user(&self, dst: UserSlice, data: &[u8]) -> Result<(), Errno> {
+        if self.task.native_inline_active.get() && self.try_inline_write(dst.addr, data)? {
+            return Ok(());
+        }
         let r = self.mm().write(dst, data);
         if r.is_err() && self.grow_for(dst) {
             return self.mm().write(dst, data);
         }
         r
+    }
+
+    fn try_inline_read(&self, addr: u64, dst: &mut [u8]) -> Result<bool, Errno> {
+        let need_flush = {
+            let borrow = self.task.native_inline_io.borrow();
+            let Some(io) = borrow.as_deref() else {
+                return Ok(false);
+            };
+            if let Some(err) = io.flush_fault {
+                return Err(err);
+            }
+            if io.out_cnt == 0 && io.try_read(addr, dst) {
+                return Ok(true);
+            }
+            io.out_cnt > 0
+        };
+        if need_flush {
+            self.flush_native_inline_out()?;
+        }
+        Ok(false)
+    }
+
+    fn try_inline_write(&self, addr: u64, data: &[u8]) -> Result<bool, Errno> {
+        let need_flush = {
+            let mut borrow = self.task.native_inline_io.borrow_mut();
+            let Some(io) = borrow.as_deref_mut() else {
+                return Ok(false);
+            };
+            if let Some(err) = io.flush_fault {
+                return Err(err);
+            }
+            if data.is_empty() {
+                return Ok(false);
+            }
+            if io.try_stage_write(addr, data) {
+                return Ok(true);
+            }
+            io.out_cnt > 0
+        };
+        if need_flush {
+            self.flush_native_inline_out()?;
+        }
+        Ok(false)
+    }
+
+    /// Flushes any staged native inline output slices to guest memory in strict order and
+    /// invalidates cached inline input slices. Records any flush `Errno` as a sticky fault so
+    /// callers without a `Result` return (such as [`Cx::unlocked`]) still propagate `EFAULT`.
+    pub(crate) fn flush_native_inline_out(&self) -> Result<(), Errno> {
+        if !self.task.native_inline_active.get() {
+            return Ok(());
+        }
+        let has_staged = {
+            let mut borrow = self.task.native_inline_io.borrow_mut();
+            let Some(io) = borrow.as_deref_mut() else {
+                return Ok(());
+            };
+            io.in_cnt = 0;
+            if let Some(err) = io.flush_fault {
+                io.clear_staged();
+                return Err(err);
+            }
+            io.out_cnt > 0
+        };
+        if has_staged {
+            self.flush_staged_out_slices()?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn flush_staged_out_slices(&self) -> Result<(), Errno> {
+        let mut staged_buf = [0u8; crate::native::NATIVE_INLINE_OUT_MAX];
+        let (slices, cnt) = {
+            let mut borrow = self.task.native_inline_io.borrow_mut();
+            let Some(io) = borrow.as_deref_mut() else {
+                return Ok(());
+            };
+            let used = usize::from(io.out_used);
+            staged_buf[..used].copy_from_slice(&io.out_buf[..used]);
+            let out = (io.out_slices, io.out_cnt);
+            io.clear_staged();
+            out
+        };
+        let mm = self.mm();
+        for s in &slices[..usize::from(cnt)] {
+            let start = usize::from(s.off);
+            let end = start + usize::from(s.len);
+            if let Err(err) = mm.write(
+                UserSlice::new(s.va, usize::from(s.len)),
+                &staged_buf[start..end],
+            ) {
+                drop(mm);
+                if let Some(io) = self.task.native_inline_io.borrow_mut().as_deref_mut()
+                    && io.flush_fault.is_none()
+                {
+                    io.flush_fault = Some(err);
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes staged output and invalidates both inline input slices and output capabilities
+    /// (used before blocking waits or FUSE syscall retries).
+    pub(crate) fn invalidate_native_inline_io(&self) -> Result<(), Errno> {
+        if !self.task.native_inline_active.get() {
+            return Ok(());
+        }
+        let res = self.flush_native_inline_out();
+        if let Some(io) = self.task.native_inline_io.borrow_mut().as_deref_mut() {
+            io.in_cnt = 0;
+            io.out_cap_cnt = 0;
+        }
+        res
+    }
+
+    pub(crate) fn has_native_staged_out(&self) -> bool {
+        self.task.native_inline_active.get()
+            && self
+                .task
+                .native_inline_io
+                .borrow()
+                .as_deref()
+                .is_some_and(|io| io.out_cnt > 0)
+    }
+
+    pub(crate) fn native_flush_fault(&self) -> Option<Errno> {
+        if !self.task.native_inline_active.get() {
+            return None;
+        }
+        self.task
+            .native_inline_io
+            .borrow()
+            .as_deref()
+            .and_then(|io| io.flush_fault)
+    }
+
+    pub(crate) fn has_native_flush_fault(&self) -> bool {
+        self.native_flush_fault().is_some()
+    }
+
+    pub(crate) fn take_native_flush_fault(&self) -> Option<Errno> {
+        if !self.task.native_inline_active.get() {
+            return None;
+        }
+        self.task
+            .native_inline_io
+            .borrow_mut()
+            .as_deref_mut()
+            .and_then(|io| {
+                let err = io.flush_fault.take();
+                if err.is_some() {
+                    io.clear_staged();
+                }
+                err
+            })
     }
 
     /// Writes `data` to guest memory at `addr` and returns how much was written: like Linux's
@@ -1669,6 +1882,9 @@ impl<'a> Cx<'a> {
             .is_ok()
         {
             return data.len();
+        }
+        if self.has_native_flush_fault() {
+            return 0;
         }
         let mm = self.mm();
         let mut done = 0;
@@ -1964,6 +2180,7 @@ impl<'a> Cx<'a> {
         interest: u32,
         objects: Option<&[wake::Object]>,
     ) -> Result<(), Errno> {
+        self.invalidate_native_inline_io()?;
         let k = self.k.take().expect("BKL is held");
         self.task.sleeping.store(true, Ordering::SeqCst);
         let relock = Relock(self);
@@ -1976,7 +2193,28 @@ impl<'a> Cx<'a> {
 
     /// Runs `f` (host I/O that may block) with the BKL released. `f` must not access any kernel
     /// object: it is `Send`, so it cannot capture `Rc`, `RefCell` or references to them.
+    ///
+    /// Flushes any staged native inline writes beforehand (recording a sticky `flush_fault` if
+    /// flushing fails). Callers that must abort before running `f` when a prior user write cannot
+    /// be committed should call [`Cx::invalidate_native_inline_io`] first.
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R + Send) -> R {
+        // Flush any already-staged inline writes before releasing the BKL and invalidate cached
+        // inputs (recording any flush EFAULT on `NativeInlineIo::flush_fault` for propagation).
+        // When other threads share the native helper, also invalidate output capabilities across
+        // the BKL release so concurrent `mprotect`/`munmap` cannot race with later output staging.
+        if self.task.native_inline_active.get() {
+            let multi_threaded = self
+                .task
+                .native
+                .borrow()
+                .as_ref()
+                .is_some_and(|nt| nt.proc().is_multithreaded());
+            let _ = if multi_threaded {
+                self.invalidate_native_inline_io()
+            } else {
+                self.flush_native_inline_out()
+            };
+        }
         crate::cell::assert_none_held();
         self.task.sleeping.store(true, Ordering::SeqCst);
         drop(self.k.take());

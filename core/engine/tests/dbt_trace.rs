@@ -1174,8 +1174,8 @@ fn hoist_invariant_single_stolen_tbi_and_balanced_sp() {
 
     for_each_regs(|regs, dbt| {
         let stolen = match regs {
-            DbtRegs::Default => 16,
-            DbtRegs::Go => 21,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16,
+            DbtRegs::Go | DbtRegs::GoArena => 21,
         };
         let head_code = [
             // Single access on invariant x19 -> only hoisting can group this.
@@ -1961,8 +1961,8 @@ fn trace_hoist_tpidr_el0_and_msr_invalidation() {
 
     for_each_regs(|regs, dbt| {
         let stolen = match regs {
-            DbtRegs::Default => 16u32,
-            DbtRegs::Go => 21u32,
+            DbtRegs::Default | DbtRegs::DefaultArena => 16u32,
+            DbtRegs::Go | DbtRegs::GoArena => 21u32,
         };
         let head_code = [
             cbz_x(head, done, 0),
@@ -2064,8 +2064,8 @@ fn trace_hoist_loop_invariant_mreg() {
 
     for_each_regs(|regs, dbt| {
         let (s1, s2) = match regs {
-            DbtRegs::Default => (16u32, 17u32),
-            DbtRegs::Go => (21u32, 22u32),
+            DbtRegs::Default | DbtRegs::DefaultArena => (16u32, 17u32),
+            DbtRegs::Go | DbtRegs::GoArena => (21u32, 22u32),
         };
         let head_code = [cbz_x(head, done, 0), b_imm(head + 4, body)];
         let body_code = [
@@ -2486,5 +2486,450 @@ fn trace_hoisted_load_overwriting_adrp_kills_konst() {
             dbt.stats().traces > traces_before,
             "loop should compile to a trace ({regs:?})"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct TraceArenaReservation {
+    base: u64,
+    size: usize,
+    high_seg: *mut libc::c_void,
+    high_seg_size: usize,
+    segs: appine_engine::ArenaSegTable,
+}
+
+#[cfg(target_os = "linux")]
+impl TraceArenaReservation {
+    const WINDOW0_SIZE: usize = 4 << 30;
+    const GUARD_BYTES: usize = 64 << 10;
+    const HIGH_SEG_VA: u64 = 0x2_0000_0000;
+    const HIGH_SEG_SIZE: usize = 1usize << appine_engine::ARENA_SEG_SHIFT;
+
+    fn new() -> Self {
+        let total = Self::WINDOW0_SIZE + 2 * Self::GUARD_BYTES;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let high_seg = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                Self::HIGH_SEG_SIZE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(high_seg, libc::MAP_FAILED);
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    high_seg,
+                    PAGE_SIZE as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                )
+            },
+            0
+        );
+
+        let mut segs = appine_engine::ArenaSegTable::new();
+        let seg_tag = Self::HIGH_SEG_VA >> appine_engine::ARENA_SEG_SHIFT;
+        let delta = (high_seg as u64).wrapping_sub(Self::HIGH_SEG_VA);
+        let idx = appine_engine::ArenaSegTable::hash_index(seg_tag);
+        segs.slots[idx] = appine_engine::ArenaSeg {
+            tag: seg_tag,
+            delta,
+        };
+        segs.active = 1;
+        segs.rev[0] = appine_engine::ArenaSegRev {
+            host_base: high_seg as u64,
+            delta,
+        };
+
+        Self {
+            base: (ptr as u64) + Self::GUARD_BYTES as u64,
+            size: Self::WINDOW0_SIZE,
+            high_seg,
+            high_seg_size: Self::HIGH_SEG_SIZE,
+            segs,
+        }
+    }
+
+    fn high_page_slice_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.high_seg.cast::<u8>(), PAGE_SIZE as usize) }
+    }
+
+    fn map_high_into(&self, g: &mut Guest) {
+        let ptr = NonNull::new(self.high_seg.cast::<u8>()).unwrap();
+        unsafe {
+            g.mmu
+                .map(Self::HIGH_SEG_VA, ptr, PAGE_SIZE, prot::READ | prot::WRITE)
+                .unwrap();
+        }
+    }
+
+    fn bind(&self, dbt: &mut Dbt) {
+        assert!(unsafe { dbt.set_arena(self.base, self.size as u64) });
+        assert!(unsafe { dbt.set_arena_segs(&self.segs) });
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TraceArenaReservation {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(
+                (self.base - Self::GUARD_BYTES as u64) as *mut libc::c_void,
+                self.size + 2 * Self::GUARD_BYTES,
+            );
+            libc::munmap(self.high_seg, self.high_seg_size);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_tag_hoisted_loop_compiles_in_arena_only_and_invalidates() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    install_fault_guard();
+
+    const HIGH_DATA: u64 = TraceArenaReservation::HIGH_SEG_VA;
+    // Top-tested loop layout (`head` -> `mid` -> `latch` -> `head`) so `head` is already
+    // in `d->blocks` (`from_table`) when `latch` links its backward edge in `install_batch`
+    // via `dbt_link_block` + `staged_profs` even when `d->nthreads > 1`.
+    let head = CODE;
+    let mid = CODE + 0x40;
+    let latch = CODE + 0x80;
+
+    // Multi-block private loop (tag != 0) touching high-VA memory via invariant x19
+    // so `hoist.ngroups > 0` without relying on single-block `dbt_loop.c`.
+    let head_code = [
+        ldr_x(5, 19, 0),
+        cmp_imm(5, 0),
+        b_cond(head + 8, mid, COND_NE),
+        add_imm(1, 1, 1),
+        b_imm(head + 16, latch),
+    ];
+    let mid_code = [add_imm(1, 1, 5), str_x(1, 19, 8), b_imm(mid + 8, latch)];
+    let latch_code = [subs_imm(0, 0, 1), cbnz_x(latch + 4, head, 0), SVC];
+
+    // Pure-ALU multi-block loop (`hoist.ngroups == 0`) must NOT compile a tag != 0 trace.
+    let alu_head = CODE + 0x200;
+    let alu_mid = CODE + 0x240;
+    let alu_head_code = [cmp_imm(0, 0), b_cond(alu_head + 4, alu_mid, COND_NE), SVC];
+    let alu_mid_code = [
+        add_imm(1, 1, 3),
+        subs_imm(0, 0, 1),
+        cbnz_x(alu_mid + 8, alu_head, 0),
+        SVC,
+    ];
+
+    let mut arena = TraceArenaReservation::new();
+    let setup_high_page = |arena: &mut TraceArenaReservation, g: &mut Guest, seed: u64| {
+        let page = arena.high_page_slice_mut();
+        page[0..8].copy_from_slice(&seed.to_le_bytes());
+        page[8..16].copy_from_slice(&0u64.to_le_bytes());
+        arena.map_high_into(g);
+    };
+
+    // Tier 1 (Default / Go) must still keep tag != 0 traces disabled.
+    for regs in [DbtRegs::Default, DbtRegs::Go] {
+        let Some(space) = DbtSpace::new(0, regs) else {
+            return;
+        };
+        let mut dbt = Dbt::attach(&space, 1).unwrap();
+        let mut g = build_guest(&[(head, &head_code), (mid, &mid_code), (latch, &latch_code)]);
+        setup_high_page(&mut arena, &mut g, 42);
+        {
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+            st.x[19] = HIGH_DATA;
+        }
+        assert!(matches!(dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g.cpu.state().x[1], HOT_ITERS * 5, "{regs:?}");
+        assert_eq!(
+            dbt.stats().traces,
+            0,
+            "Tier 1 must not compile private tag != 0 traces ({regs:?})"
+        );
+    }
+
+    // Tier 2 (DefaultArena / GoArena) must allow hoisted !private_only tag != 0 traces
+    // even when !sole_tag (peer thread attached to same tag), isolate sibling tags,
+    // invalidate cleanly on dbt.invalidate + retire_tag, and keep negative gates closed.
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let Some(space) = DbtSpace::new(0, regs) else {
+            return;
+        };
+
+        // 1. Negative gate: private_only thread (`attach_private`) must never trace
+        //    (use distinct tag=3 so its private blocks do not pre-chain tag=1 below).
+        {
+            let mut priv_dbt = Dbt::attach_private(&space, 3).unwrap();
+            arena.bind(&mut priv_dbt);
+            let mut g = build_guest(&[(head, &head_code), (mid, &mid_code), (latch, &latch_code)]);
+            setup_high_page(&mut arena, &mut g, 42);
+            let st = g.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+            st.x[19] = HIGH_DATA;
+            assert!(matches!(priv_dbt.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+            assert_eq!(g.cpu.state().x[1], HOT_ITERS * 5, "{regs:?}");
+            assert_eq!(
+                priv_dbt.stats().traces,
+                0,
+                "private_only thread must not compile traces ({regs:?})"
+            );
+        }
+
+        // 2. Negative gate: tag != 0 loop with hoist.ngroups == 0 must not trace.
+        {
+            let mut dbt_alu = Dbt::attach(&space, 1).unwrap();
+            arena.bind(&mut dbt_alu);
+            let mut g = build_guest(&[(alu_head, &alu_head_code), (alu_mid, &alu_mid_code)]);
+            let st = g.cpu.state_mut();
+            st.pc = alu_head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+            assert!(matches!(dbt_alu.run(&mut g.cpu), Exit::Svc { imm: 0 }));
+            assert_eq!(g.cpu.state().x[1], HOT_ITERS * 3, "{regs:?}");
+            assert_eq!(
+                dbt_alu.stats().traces,
+                0,
+                "tag != 0 loop with hoist.ngroups == 0 must not trace ({regs:?})"
+            );
+        }
+
+        // 3. Positive case with shared tag (d->nthreads == 2, !sole_tag), invalidation,
+        //    sibling tag=2 isolation, and retire_tag cleanup.
+        let mut t1 = Dbt::attach(&space, 1).unwrap();
+        let mut t2 = Dbt::attach(&space, 1).unwrap();
+        arena.bind(&mut t1);
+        arena.bind(&mut t2);
+
+        let mut g1 = build_guest(&[(head, &head_code), (mid, &mid_code), (latch, &latch_code)]);
+        setup_high_page(&mut arena, &mut g1, 42);
+        {
+            let st = g1.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+            st.x[19] = HIGH_DATA;
+        }
+        assert!(matches!(t1.run(&mut g1.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g1.cpu.state().x[1], HOT_ITERS * 5, "{regs:?}");
+        assert_eq!(
+            u64::from_le_bytes(arena.high_page_slice_mut()[8..16].try_into().unwrap()),
+            HOT_ITERS * 5,
+            "{regs:?}"
+        );
+        assert!(
+            t1.stats().traces > 0,
+            "Tier 2 hoisted tag != 0 private loop should compile a trace even when !sole_tag ({regs:?})"
+        );
+
+        // Sibling tag=2 at the exact same CODE VA with different code must not hit tag=1's trace.
+        let mut t_sib = Dbt::attach(&space, 2).unwrap();
+        arena.bind(&mut t_sib);
+        let sib_mid_code = [add_imm(1, 1, 11), str_x(1, 19, 8), b_imm(mid + 8, latch)];
+        let mut g_sib = build_guest(&[
+            (head, &head_code),
+            (mid, &sib_mid_code),
+            (latch, &latch_code),
+        ]);
+        setup_high_page(&mut arena, &mut g_sib, 7);
+        {
+            let st = g_sib.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+            st.x[19] = HIGH_DATA;
+        }
+        assert!(matches!(t_sib.run(&mut g_sib.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g_sib.cpu.state().x[1], HOT_ITERS * 11, "{regs:?}");
+        assert!(t_sib.stats().traces > 0, "{regs:?}");
+
+        // Patch tag=1's mid block and invalidate via dbt.invalidate: both t1 and t2 must observe
+        // the updated code (no stale tag=1 trace).
+        let patched_mid_code = [add_imm(1, 1, 9), str_x(1, 19, 8), b_imm(mid + 8, latch)];
+        g1.code(mid, &patched_mid_code);
+        t1.invalidate(&g1.cpu, CODE, PAGE_SIZE);
+        setup_high_page(&mut arena, &mut g1, 42);
+        {
+            let st = g1.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+        }
+        assert!(matches!(t1.run(&mut g1.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g1.cpu.state().x[1], HOT_ITERS * 9, "{regs:?}");
+
+        let mut g2 = build_guest(&[
+            (head, &head_code),
+            (mid, &patched_mid_code),
+            (latch, &latch_code),
+        ]);
+        setup_high_page(&mut arena, &mut g2, 42);
+        {
+            let st = g2.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = HOT_ITERS;
+            st.x[1] = 0;
+            st.x[19] = HIGH_DATA;
+        }
+        assert!(matches!(t2.run(&mut g2.cpu), Exit::Svc { imm: 0 }));
+        assert_eq!(g2.cpu.state().x[1], HOT_ITERS * 9, "{regs:?}");
+
+        drop(t1);
+        drop(t2);
+        drop(t_sib);
+        space.retire_tag(1);
+        space.retire_tag(2);
+        space.retire_tag(3);
+
+        // Fresh tag=1 reuse after retire_tag must not execute retired code.
+        let mut t_reused = Dbt::attach(&space, 1).unwrap();
+        arena.bind(&mut t_reused);
+        let reused_mid_code = [add_imm(1, 1, 13), str_x(1, 19, 8), b_imm(mid + 8, latch)];
+        let mut g_reused = build_guest(&[
+            (head, &head_code),
+            (mid, &reused_mid_code),
+            (latch, &latch_code),
+        ]);
+        setup_high_page(&mut arena, &mut g_reused, 42);
+        {
+            let st = g_reused.cpu.state_mut();
+            st.pc = head;
+            st.x[0] = 64;
+            st.x[1] = 0;
+            st.x[19] = HIGH_DATA;
+        }
+        assert!(matches!(
+            t_reused.run(&mut g_reused.cpu),
+            Exit::Svc { imm: 0 }
+        ));
+        assert_eq!(g_reused.cpu.state().x[1], 64 * 13, "{regs:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_tag_concurrent_threads_coherent_during_compile_and_invalidation() {
+    if !Dbt::is_supported() {
+        return;
+    }
+    install_fault_guard();
+
+    const HIGH_DATA: u64 = TraceArenaReservation::HIGH_SEG_VA;
+    let head = CODE;
+    let mid = CODE + 0x40;
+    let latch = CODE + 0x80;
+
+    let head_code = [
+        ldr_x(5, 19, 0),
+        cmp_imm(5, 0),
+        b_cond(head + 8, mid, COND_NE),
+        add_imm(1, 1, 1),
+        b_imm(head + 16, latch),
+    ];
+    let mid_v1 = [add_imm(1, 1, 7), str_x(1, 19, 8), b_imm(mid + 8, latch)];
+    let mid_v2 = [add_imm(1, 1, 15), str_x(1, 19, 8), b_imm(mid + 8, latch)];
+    let latch_code = [subs_imm(0, 0, 1), cbnz_x(latch + 4, head, 0), SVC];
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        let Some(space) = DbtSpace::new(0, regs) else {
+            return;
+        };
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for tid in 0..2 {
+            let space = Arc::clone(&space);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let mut arena = TraceArenaReservation::new();
+                arena.high_page_slice_mut()[0..8].copy_from_slice(&1u64.to_le_bytes());
+                let mut dbt = Dbt::attach(&space, 1).unwrap();
+                arena.bind(&mut dbt);
+                let mut g =
+                    build_guest(&[(head, &head_code), (mid, &mid_v1), (latch, &latch_code)]);
+                arena.map_high_into(&mut g);
+
+                barrier.wait();
+                for round in 0..3u64 {
+                    let iters = HOT_ITERS + tid * 17 + round;
+                    let st = g.cpu.state_mut();
+                    st.pc = head;
+                    st.x[0] = iters;
+                    st.x[1] = 0;
+                    st.x[19] = HIGH_DATA;
+                    loop {
+                        match dbt.run(&mut g.cpu) {
+                            Exit::Svc { imm: 0 } => break,
+                            Exit::Kick => continue,
+                            other => panic!("unexpected exit {other:?} ({regs:?})"),
+                        }
+                    }
+                    assert_eq!(g.cpu.state().x[1], iters * 7, "{regs:?} round={round}");
+                    assert_eq!(
+                        u64::from_le_bytes(arena.high_page_slice_mut()[8..16].try_into().unwrap()),
+                        iters * 7,
+                        "{regs:?} round={round}"
+                    );
+                }
+
+                // Both guests represent the same shared tag=1 code image: wait for Phase 1
+                // to finish, patch both to mid_v2 before invalidating once, then resume
+                // concurrently in Phase 2.
+                barrier.wait();
+                g.code(mid, &mid_v2);
+                barrier.wait();
+                if tid == 0 {
+                    dbt.invalidate(&g.cpu, CODE, PAGE_SIZE);
+                }
+                barrier.wait();
+
+                for round in 3..6u64 {
+                    let iters = HOT_ITERS + tid * 17 + round;
+                    let st = g.cpu.state_mut();
+                    st.pc = head;
+                    st.x[0] = iters;
+                    st.x[1] = 0;
+                    st.x[19] = HIGH_DATA;
+                    loop {
+                        match dbt.run(&mut g.cpu) {
+                            Exit::Svc { imm: 0 } => break,
+                            Exit::Kick => continue,
+                            other => panic!("unexpected exit {other:?} ({regs:?})"),
+                        }
+                    }
+                    assert_eq!(g.cpu.state().x[1], iters * 15, "{regs:?} round={round}");
+                    assert_eq!(
+                        u64::from_le_bytes(arena.high_page_slice_mut()[8..16].try_into().unwrap()),
+                        iters * 15,
+                        "{regs:?} round={round}"
+                    );
+                }
+                dbt.stats().traces
+            }));
+        }
+        let total_traces: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(
+            total_traces > 0,
+            "concurrent shared-tag threads should compile private traces ({regs:?})"
+        );
+        space.retire_tag(1);
     }
 }

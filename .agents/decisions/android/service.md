@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/service"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D6 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D6 were seeded by hand from the retired design
 > doc §11.2 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -193,6 +193,46 @@
 - **Watch out**: Two confirmed bugs remain unfixed in `android/service`, and `TerminalService.kt` growth should be watched if more subsystems attach to the service.
 - **Source**: f4140be4
 
+### D49: `GPU dma-buf` is persisted in `Settings` and gated on `Vulkan GPU` through `TerminalService`
+
+- **What**: Persist default-off `KEY_GPU_DMABUF` (`gpu_dmabuf`) in `Settings`, expose `TerminalService.{gpuDmabuf, setGpuDmabuf}` restarting the kernel on change only while `gpu` is enabled (otherwise notifying listeners), and pass `gpu && gpuDmabuf` through `startKernel` aligned to `Native.start`'s `(gpu, gui, dmabuf)` order with named arguments.
+- **Why**: The dma-buf emulation toggle needs shared preference persistence, clean restart handling matching `tier`, `gpu`, and `gui`, and unambiguous boolean argument order between `startKernel` and `Native.start`.
+- **Tradeoffs**: Disabling `Vulkan GPU` retains the stored `gpu_dmabuf` preference rather than clearing it so re-enabling `Vulkan GPU` restores the prior choice.
+- **Watch out**: Toggling `gpu_dmabuf` while `Vulkan GPU` is enabled shares the same kernel restart lifecycle and session teardown as `setGpu` and `setGui`.
+- **Source**: 9a7d20f6, 9c63d02b
+
+### D50: `Settings.normalizeTier` gates experimental Tier 2 on 4 KiB pages and Tier 3 on `Native.isNativeSupported()`
+
+- **What**: Extend `KEY_TIER` (default `1`) with `tier2SupportedForPageSize` (`pageSize == 4096L`), `isTier2Supported()`, lazy `LinkageError`-safe `isTier3Supported()` (via `Native.isNativeSupported()`), and `normalizeTier(value, tier2Supported, tier3Supported = true)` threaded through `tier` and `setTier` with pure `SharedPreferences` overloads tested in `TierSettingsTest`.
+- **Why**: Persisted preferences must default to Tier 1 and normalize unsupported or stale Tier 2 (on 16 KiB/64 KiB hosts) and Tier 3 values cleanly without advertising unavailable modes.
+- **Tradeoffs**: Restored Tier 2 or Tier 3 preferences on unsupported hardware silently normalize to Tier 1 without a migration banner, and defaulting `tier3Supported = true` on overloads preserves source compatibility for existing callers.
+- **Watch out**: New callers invoking `normalizeTier` without passing `isTier3Supported()` omit the Tier 3 capability check (as noted for `TerminalService.tierChangeTarget` in the service map), while `Native.start` still falls back to Tier 1 DBT if unsupported.
+- **Source**: 2ef5f4ed, d6b72c7a, 5fbcb237
+
+### D51: `ServiceLifecycle.isIdle` and `TerminalService.isIdle` expose asynchronous teardown completion
+
+- **What**: Add `ServiceLifecycle.isIdle` (reused by `canExport`/`canImport`) and `internal val TerminalService.isIdle` (`machine == 0L && lifecycle.isIdle`), covered by `TerminalServiceLifecycleTest.isIdleTracksActiveLifecycleTransitions`.
+- **Why**: `TerminalService.exitAll()` zeroes `machine` synchronously in `detach()` before `Native.shutdown()` completes on `appine-worker`, leaving callers no way to observe when shutdown has finished.
+- **Tradeoffs**: Adds a small internal read-only getter on `TerminalService` for same-module and instrumentation lifecycle checks.
+- **Watch out**: Keep `isIdle` aligned with the transition flags used by backup gating whenever new asynchronous service states are added.
+- **Source**: 984a1f99
+
+### D52: `TerminalService` scales download progress safely, queues pending notices FIFO, and requires `tier3Supported` on `tierChangeTarget`
+
+- **What**: `TerminalService` adds `downloadProgress(done, total)` right-shifting byte totals until `max <= Int.MAX_VALUE`, replaces single-slot `notice` with bounded FIFO `NoticeQueue(MAX_SIZE = 16)` behind `takeNotice(): Notice?`, and requires explicit `tier3Supported: Boolean` on `tierChangeTarget` (with `setTier()` passing `Settings.isTier3Supported()`), covered by `TerminalServiceLifecycleTest` and `TierSettingsTest`.
+- **Why**: Casting large `Switch` byte totals to `Int` overflowed `setProgress`, single-slot `notice` dropped earlier unconsumed notices, and omitting `tier3Supported` in `tierChangeTarget` triggered redundant restarts on unsupported hosts.
+- **Tradeoffs**: More than 16 unconsumed notices while detached still drop the oldest entries, and callers of `tierChangeTarget` must pass both tier capability flags explicitly.
+- **Watch out**: `BackupTest` and real-device multi-notice flows were verified by JVM unit tests and Android Lint rather than re-run on physical hardware.
+- **Source**: 913a36aa
+
+### D53: `TerminalService.startKernel` stores production `.dbt` caches in `Rootfs.dbtCacheDir`
+
+- **What**: `TerminalService.startKernel` passes `dbtCacheDir = Rootfs.dbtCacheDir(this).path` to `Native.start` under `Rootfs.access.write`.
+- **Why**: Production Android kernel launches should keep `.dbt` files in `cacheDir` so Android reports them as clearable cache rather than user data.
+- **Tradeoffs**: Decouples the live `.dbt` cache path from `filesDir/rootfs`, relying on `Rootfs` lifecycle methods to retire it on reset and backup import.
+- **Watch out**: If Android clears `cacheDir` while the app is running, new writes recreate `dbt-cache` lazily while `PendingQueue::persisted` may briefly overstate on-disk counts until restart or eviction.
+- **Source**: 768ab333
+
 ## Superseded
 
 - ~~A `Session` interface in the service, with `createSession` building a `TermuxSession` or a `VtSession` by `VtNative.available` (6ffb912)~~ → narrowed to `VtSession` only by android/terminal **D8** in b38d29c (2026-11-04)
@@ -219,3 +259,5 @@
 - ~~Unconditional foreground `compressAll()` on `onTrimMemory` and undelayed minute `periodicSave` (D40 in 2f321b12)~~ → replaced by **D40** in 870c9810 (2026-12-05)
 - ~~Reporting 0–100% streaming progress without a finalizing phase and placing `ACTION_CANCEL_BACKUP` after Exit all on ongoing notification id 1 (7c8c57c9)~~ → replaced by **D44** in 0e8b2b24 (2026-12-09, implicit refinement)
 - ~~Per-field 2 s JNI polling without `pollInFlight`, unconditional `changed_dirs` tracking, and resolving `"auto"` tab login at first save (D5 in part)~~ → replaced by **D5** and **D46** in 0dbe5b03 (2026-12-12, implicit refinement)
+- ~~Accepting Tier 3 unconditionally in `Settings.normalizeTier` regardless of host support (d6b72c7a)~~ → replaced by **D50** in 5fbcb237 (2026-12-26, implicit refinement)
+- ~~Single-slot pending notice deferral in D45 (`8ec2095f`)~~ → replaced by **D52** in 913a36aa (2026-12-27)

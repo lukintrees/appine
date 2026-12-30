@@ -369,6 +369,85 @@ static inline bool mem_write(struct appine_cpu *cpu, uint64_t va, const void *in
 
 /* ---- Host fault guard (guard.c) ---- */
 
+/* Direct Arena fault-recovery metadata: one 16-byte record per faulting native
+ * load/store/atomic instruction in a direct-arena Tier 1 code cache, stored sorted by
+ * `host_word_off` for lock-free, async-signal-safe O(log N) lookup inside guard.c's SIGSEGV
+ * handler. */
+#define APPINE_DIRECT_ARENA_MIN_SIZE (UINT64_C(4) << 30)
+#define APPINE_DIRECT_ARENA_GUARD (UINT64_C(64) << 10)
+_Static_assert(APPINE_DIRECT_ARENA_MIN_SIZE > APPINE_DIRECT_ARENA_GUARD &&
+                   APPINE_DIRECT_ARENA_MIN_SIZE <= (UINT64_C(1) << APPINE_VA_BITS) &&
+                   (APPINE_DIRECT_ARENA_MIN_SIZE & (APPINE_DIRECT_ARENA_MIN_SIZE - 1)) == 0,
+               "APPINE_DIRECT_ARENA_MIN_SIZE must be a power of two within guest VA range");
+#define ARENA_FAULT_WRITE (1u << 0)
+#define ARENA_FAULT_FAST_LOOP (1u << 1)
+#define ARENA_FAST_FIXUP_MAX_PINS 6u
+#define ARENA_FAST_FIXUP_MAX_SLOTS 7u /* matches FAST_LOOP_MAX_PTRS (cpu->dbt_groups[0..6]) */
+#define ARENA_FAST_FIXUP_SHIFT_BYTES 16u /* 32 guest regs (x0..x30 + SP) * 4-bit slot */
+
+enum appine_arena_recover {
+    APPINE_ARENA_RECOVER_NONE = 0,
+    APPINE_ARENA_RECOVER_FAULT = 1,      /* fault fields populated on cpu; returns APPINE_EXIT_FAULT */
+    APPINE_ARENA_RECOVER_STEP_TIER0 = 2, /* guard-band / SIGBUS: step one insn in Tier 0 at cpu->pc */
+};
+
+struct appine_arena_fault_entry {
+    uint32_t host_word_off; /* word offset from d->cache */
+    uint16_t borrow_mask;   /* bits 0..15 borrowed regs, or fast_fixups index when ARENA_FAULT_FAST_LOOP */
+    uint8_t flags;          /* ARENA_FAULT_* */
+    uint8_t pad;
+    uint64_t guest_pc;
+};
+
+struct appine_arena_fast_fixup {
+    uint32_t borrow_mask;  /* host x0..x30 borrowed by fast_loop (skip u->regs[r]) */
+    uint32_t shifted_mask; /* guest x0..x30 (bit 31 = SP) shifted by +dbt_groups[slot] at fault site */
+    uint8_t npin;          /* 0..6 pinned stolen guest regs */
+    uint8_t pin_reg[ARENA_FAST_FIXUP_MAX_PINS];
+    uint8_t pin_host[ARENA_FAST_FIXUP_MAX_PINS];
+    uint8_t pad[3];
+    uint8_t shift_slot[ARENA_FAST_FIXUP_SHIFT_BYTES]; /* 4-bit dbt_groups[0..6] slot per reg 0..31 (0 when unshifted) */
+};
+
+static inline unsigned arena_fast_fixup_slot(const struct appine_arena_fast_fixup *fx,
+                                             unsigned reg)
+{
+    return (unsigned)((fx->shift_slot[reg >> 1] >> ((reg & 1u) * 4u)) & 0xfu);
+}
+
+static inline void arena_fast_fixup_set_slot(uint8_t shift_slot[ARENA_FAST_FIXUP_SHIFT_BYTES],
+                                             unsigned reg, unsigned slot)
+{
+    unsigned sh = (reg & 1u) * 4u;
+    shift_slot[reg >> 1] =
+        (uint8_t)((shift_slot[reg >> 1] & ~(0xfu << sh)) | ((slot & 0xfu) << sh));
+}
+
+#define ARENA_MEMOP_MAX_RANGES 8u
+
+struct appine_arena_memop_range {
+    uint32_t start_word;
+    uint32_t end_word;
+    uint16_t borrow_mask;
+    uint16_t pad;
+};
+
+struct appine_arena_guard_ctx {
+    uint64_t guard_bytes;
+    uintptr_t cache_start;
+    uintptr_t cache_end;
+    const struct appine_arena_fault_entry *faults;
+    const _Atomic size_t *fault_count;
+    const struct appine_arena_fast_fixup *fast_fixups;
+    const _Atomic size_t *fast_fixup_count;
+    struct appine_arena_memop_range memop_ranges[ARENA_MEMOP_MAX_RANGES];
+    uint32_t memop_min_word;
+    uint32_t memop_max_word;
+    uint32_t stolen_mask;
+    uint8_t sp_host_reg;
+    uint8_t nmemop_ranges;
+};
+
 /*
  * Run fn(ctx, cpu) under the guard: meanwhile a host SIGSEGV, SIGBUS or SIGILL makes it return
  * APPINE_EXIT_HOST_FAULT (effective only after appine_fault_guard_install()). fn must not call
@@ -376,6 +455,21 @@ static inline bool mem_write(struct appine_cpu *cpu, uint64_t va, const void *in
  */
 enum appine_exit appine_guard_run(enum appine_exit (*fn)(void *, struct appine_cpu *), void *ctx,
                                   struct appine_cpu *cpu);
+/* Same as appine_guard_run(), additionally enabling precise architectural SIGSEGV recovery for
+ * Direct Arena loads/stores (`arena != NULL`) against this thread's `[arena_base, arena_base +
+ * arena_size)` window. Only written on a recovered direct-arena fault (returning
+ * `APPINE_EXIT_FAULT`), where `*out_arena_status` is set to `APPINE_ARENA_RECOVER_FAULT` (fault
+ * fields populated on `cpu`) or `APPINE_ARENA_RECOVER_STEP_TIER0` (guard-band / SIGBUS: Tier 0
+ * single-step required at `cpu->pc`); callers should initialize `*out_arena_status` or check the
+ * return value before reading it. */
+enum appine_exit appine_guard_run_arena(enum appine_exit (*fn)(void *, struct appine_cpu *),
+                                        void *ctx, struct appine_cpu *cpu,
+                                        const struct appine_arena_guard_ctx *arena,
+                                        uint64_t arena_base, uint64_t arena_size,
+                                        const struct appine_arena_seg_table *arena_segs,
+                                        enum appine_arena_recover *out_arena_status);
+/* Clears any cached Direct Arena guard binding for `arena` on the calling thread. */
+void appine_guard_unbind_arena(const struct appine_arena_guard_ctx *arena);
 /* Whether the current thread is executing inside an armed fault guard. */
 bool appine_guard_armed(void);
 

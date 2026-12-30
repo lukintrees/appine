@@ -2,18 +2,18 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/exec"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on execve and the ELF loader made before kernel/exec was split from kernel/process keep their `kernel/process` tags and live in `.agents/decisions/kernel/process.md`: D7, D17, D31, D41, D43, D46 and D51.
 
 ## Active
 
 ### D1: kernel/exec is split out of kernel/process
-- **What**: kernel/exec owns `loader.rs` and the execve section of `syscall/proc.rs`: arguments, targets, `#!` scripts, `ETXTBSY`, the effects of set-id bits and file capabilities, the ELF loader with doomed images, the point of no return, `exe_file`, the executable cache and the names of the program's mappings, verified against current source in `.agents/maps/kernel/exec.md`; exec credential computation reads the executing task's `no_new_privs` flag.
-- **Why**: execve and the ELF loader are a self-contained path (6.1's `fs/exec.c` and `binfmt_elf.c`) changed often on their own, and the map needed independent verification after accumulating drift off its split-only baseline.
+- **What**: kernel/exec owns `loader.rs` and the execve section of `syscall/proc.rs`: arguments, targets, `#!` scripts, `ETXTBSY`, the effects of set-id bits and file capabilities, the ELF loader with doomed images, `NativeElfPlan`/`build_native_stack`, Direct Arena loader bounds, the point of no return, `exe_file`, the executable cache and the names of the program's mappings, verified against current source in `.agents/maps/kernel/exec.md` (`f4140be4`, `a1dc6e27`); exec credential computation reads the executing task's `no_new_privs` flag.
+- **Why**: execve and the ELF loader are a self-contained path (6.1's `fs/exec.c` and `binfmt_elf.c`) changed often on their own, and the map needed full source-verified refreshes after accumulating drift and Direct Arena / Tier 3 loader additions.
 - **Tradeoffs**: Execution spans task teardown in kernel/process, host spawn in kernel/boot and timer clearing in kernel/time, alongside credentials, namespaces, memory, signals and file-related modules; tracing implementation and vDSO construction belong to kernel/ptrace and kernel/vdso.
 - **Watch out**: A step added to the point of no return without updating its ordered list in the map, or ELF loader, auxv and `exe_file` drift against `kernel/mm`, `kernel/cred` and `kernel/vdso`.
-- **Source**: b320f8e; 8a17e4a9; d053be24; 60790c14; 39e55b4b, 71790fde, f4140be4
+- **Source**: b320f8e; 8a17e4a9; d053be24; 60790c14; 39e55b4b, 71790fde, f4140be4, a1dc6e27
 
 ### D2: Automatic Tier 1 memop discovery is restricted to SHA-256-verified bundled Alpine musl
 
@@ -135,8 +135,89 @@
 - **Watch out**: Non-standard linkers whose alignment slack differs from `+ max_align` or `+ max_align - PAGE_SIZE` miss `canonical_library_reserve_key` and fall back to `find_free`.
 - **Source**: 06556564
 
+### D17: Production ELF loaders accept explicit `direct_arena: bool` from the kernel's selected `Tier`
+
+- **What**: Pass `direct_arena: bool` into `loader::load_prepared` from `execve` and host spawns (gating `loader::load` and later `loader::load_with_arena` under `#[cfg(test)]` per D20) instead of checking `enabled_for_envp` globally.
+- **Why**: Enabling Direct Arena layouts unconditionally via `enabled_for_envp` altered address-space layouts even when the kernel was configured for Tier 0 or Tier 1.
+- **Tradeoffs**: Test callers continue using `load` with `direct_arena = false` while every production loader call must explicitly forward `tier.uses_direct_arena()`.
+- **Watch out**: Ensure any new loader entry point forwards `tier.uses_direct_arena()` rather than defaulting to `false`.
+- **Source**: 2ef5f4ed
+
+### D18: Uncompressed APK native helpers launch via `/system/bin/linker64` and sanitize inherited state at startup
+
+- **What**: Resolve `<apk>!/...` helper paths in `native.rs` as `HelperLaunch::AndroidLinker` (verifying APK `R_OK` and `/system/bin/linker64` `X_OK`) alongside `HelperLaunch::Direct`, and make `guest.c` close FDs `>= 5`, reset signals `1..64` to `SIG_DFL`, clear signal masks, and unmap `[64 KiB, 256 GiB)` at startup.
+- **Why**: With `jniLibs.useLegacyPackaging = false`, `dladdr` resolves `<apk>!/lib/<abi>/libappine.so` rather than an extracted file, and `/system/bin/linker64` installs `debuggerd` handlers and opens `ZipArchiveCache` FDs before `_start`.
+- **Tradeoffs**: Adds `/system/bin/linker64` startup overhead per native helper spawn and maintains both `AndroidLinker` and `Direct` launch variants.
+- **Watch out**: Monitor Android Bionic `linker64` CLI and SELinux `system_linker_exec` changes across OS releases, relying on `spawn_and_load`'s DBT fallback on launch failure.
+- **Source**: b06dc000
+
+### D19: Native execution detects host `AT_PAGESZ` dynamically and rejects incompatible 4 KiB-only ELFs before spawn
+
+- **What**: Read host `AT_PAGESZ` dynamically in `guest.c` (keeping `THREAD_CTX_HEADER_SIZE = 4096` distinct from `g_page_size`), propagate `native::host_page_size()` through `ShmMapping::create`, guest `AT_PAGESZ`, and `/proc/<pid>/maps` `SIGRET_STUB_VA` filtering, and validate `(vaddr ^ offset) % host_page == 0`, non-overlapping differing-protection segments, and `PT_GNU_RELRO` alignment in `Prepared::plan_native_with_page_size`.
+- **Why**: Hardcoding 4 KiB pages broke 64 KiB-aligned ELFs on `mmap`/`mprotect`/`brk` and leaked `SIGRET_STUB_VA` on 16 KiB Android kernels.
+- **Tradeoffs**: Native guests on 16 KiB hosts observe `AT_PAGESZ = 16384` (unlike DBT's 4096), and 4 KiB-only main/interpreter ELFs fall back to DBT before helper spawn.
+- **Watch out**: A 64 KiB-aligned native binary that later `dlopen`s a 4 KiB-aligned third-party `.so` cannot fall back to DBT after `execve`.
+- **Source**: f3f7aafe
+
+### D20: Tier 3 helper discovery uses explicit `resolve_helper_launch` gated on `Tier::Native` instead of `APPINE_NATIVE_HELPER`
+
+- **What**: Remove the `APPINE_NATIVE_HELPER` environment variable and process-wide `OnceLock`, resolve explicit `override_path` without `dladdr` fallback in `resolve_helper_launch`, export `native_supported()`, gate `reserve_for_exec` on `Tier::Native`, and mark unused `loader::{ReadInterp, load_with_arena}` `#[cfg(test)]`.
+- **Why**: Process-wide `APPINE_NATIVE_HELPER` caching silently fell back to DBT on bad paths and ignored the machine's selected `Tier`.
+- **Tradeoffs**: Host tooling must pass `--native-guest` rather than injecting a helper path via `APPINE_NATIVE_HELPER`.
+- **Watch out**: External scripts previously relying on `APPINE_NATIVE_HELPER` must migrate to `--tier 3 --native-guest <path>`.
+- **Source**: d6b72c7a
+
+### D21: `NativeElfPlan` validates full 16 KiB/overlap/bounds invariants up front and `execve` refreshes IDs and drops `NativeProc` unlocked
+
+- **What**: Harden `NativeElfPlan` checks in `loader.rs` (`relro_start`/`relro_end` allowing standard AArch64 RELRO at `PT_LOAD` start, `ET_EXEC` interpreter overlap, `main_end <= MMAP_FLOOR`, and `checked_add`), and update `syscall/proc.rs::exec` to seed IDs from `new_cred`, refresh all six IDs under BKL post-spawn, kick if interrupted, and drop old/failed `NativeProc` inside `cx.unlocked`.
+- **Why**: Earlier validation missed misaligned `relro_start`, overflow, overlapping same-protection segments, `ET_EXEC` interpreter overlap, and `MMAP_FLOOR` `brk` bounds, while `execve` seeded stale credentials and dropped `NativeProc` under the BKL.
+- **Tradeoffs**: Rejects marginal or non-16 KiB-compatible ELF layouts earlier (falling back to Tier 1 DBT) rather than attempting best-effort native mapping.
+- **Watch out**: Monitor `loader::tests` for exotic linker scripts with unusual `PT_GNU_RELRO` or overlapping `PT_LOAD` layouts that may fall back to DBT.
+- **Source**: 5fbcb237
+
+### D22: `NativeLoadSeg` carries an explicit `is_interp` flag for Fast-SVC segment filtering
+
+- **What**: Add `is_interp: bool` to `NativeLoadSeg` in `loader.rs` and populate it in `Prepared::plan_native_with_page_size`.
+- **Why**: `native::spawn_and_load` needs to distinguish `PT_INTERP` dynamic-linker segments from main executable segments when deciding which segments undergo load-time Fast-SVC scanning.
+- **Tradeoffs**: Adds one boolean field to the internal `NativeLoadSeg` plan struct.
+- **Watch out**: Keep future segment-push sites in `plan_native_with_page_size` tagging `is_interp` accurately.
+- **Source**: 7bc39396
+
+### D23: `loader::build_stack` shares `build_native_stack` serialization and `exec`/`check_native_page_size` factor repeated helpers
+
+- **What**: Have `loader::build_stack` delegate `argv`/`envp`/`auxv` serialization to `build_native_stack` (writing the serialized image in one `mm.write_kernel` call after `map_stack`), precompute `Vec<SegRange>` once in `Elf::check_native_page_size`, share test ELF helpers, and extract `native_ids_for`, `drop_spawned_unlocked`, and `label_range` in `syscall/proc.rs`.
+- **Why**: `build_stack` duplicated ~65 lines of stack layout logic from `build_native_stack`, `check_native_page_size` recomputed biased ranges inside nested loops, and `exec`/`label_image` repeated native ID, unlocked-drop, and labeling boilerplate.
+- **Tradeoffs**: `build_stack` writes up to 46 B of zero alignment padding onto already-zeroed stack pages in its single `write_kernel` call.
+- **Watch out**: Keep `build_native_stack` alignment and auxv invariants valid for both DBT and native execution paths.
+- **Source**: 9702ecdc
+
+### D24: Direct Arena initial ELF loads anchor at the `4 GiB` buddy baseline and fall back to 47-bit layout above it
+
+- **What**: `loader::fits_direct_arena` checks executables against `STACK_TOP_DIRECT - STACK_SIZE` (`4 GiB - 64 KiB - 8 MiB`) with `ET_DYN_BASE_DIRECT = 256 MiB`, falling back to the 47-bit layout for binaries exceeding that baseline span.
+- **Why**: Ordinary Direct Arena processes need to start inside a `4 GiB` buddy block and expand elastically on demand rather than reserving a larger initial window at `execve`.
+- **Tradeoffs**: Rare binaries with an `ET_EXEC` segment or static span exceeding `4 GiB - 64 KiB - 8 MiB` fall back to Tier 1 47-bit layout instead of starting in an 8–32 GiB arena.
+- **Watch out**: An `ET_DYN` interpreter pushed above `4 GiB` during loading hits `Elf::map`'s `stack_top() - STACK_SIZE` check and becomes `Image::doomed`.
+- **Source**: 8351a7f3
+
+### D25: Direct Arena `execve` maps native host `[vvar]`/`[vdso]` at high VA `VDSO_TOP_DIRECT` using `!vdso::host()`
+
+- **What**: `loader::load_prepared` sets `use_svc_vdso = !crate::vdso::host()`, places `[vvar]` and native host `vdso::image()` via `mm.find_high_vdso_base` under `VDSO_TOP_DIRECT = (1 << 47) - 16 MiB` for Direct Arena loads, and assigns `mm.vdso` before `map_anonymous` so `insert_vma` recognizes the high-VA vDSO without sparse-high-VA locking or `memfd` allocation.
+- **Why**: Foreign host `[vvar]` pages could not be mirrored into the arena, and the interim `vdso::svc_image()` workaround (`9fcb60d5`) caused 2.8x–5.5x `exits_svc` on clock-heavy workloads and needed fragile post-demotion patching, whereas Hybrid Tier 2 resolves high-VA `[vvar]` loads through `STUB_ARENA_TLB`.
+- **Tradeoffs**: Direct Arena processes place `[vdso]` near `128 TiB` instead of below `4 GiB`, matching standard 48-bit Linux layout while remaining canonical across `CodeGroup` peers.
+- **Watch out**: Placement relies on `VDSO_TOP_DIRECT` staying free below `1 << 47` at `execve` time and falls back to `find_free` if occupied.
+- **Source**: 9fcb60d5, 74c92379
+
+### D26: Non-`vfork` `execve` records `Mm::note_fork_exec()` to disable parent Tier 2 fork fast-tracking
+
+- **What**: `syscall/proc.rs::exec` invokes `cx.mm().note_fork_exec()` immediately after `g.sample_rss_at_exec(&cx.mm())` whenever `!cx.task.vfork.get()`.
+- **Why**: `ForkArenaStats` needs an immediate signal on `fork + exec` parents like `sh` and `make` so short-lived exec children are never fast-tracked into Tier 2 Direct Arenas.
+- **Tradeoffs**: `vfork + exec` children intentionally skip incrementing `execed` because they borrow the parent's `Mm` rather than creating a forked `Mm`.
+- **Watch out**: Preserve the `!cx.task.vfork.get()` guard so a `vfork` child never marks its parent's own `parent_fork_stats`.
+- **Source**: 19cfdd87
+
 ## Superseded
 
 - ~~`(st_dev, st_ino)` `st_value` symbol cache and duplicated ELF scanners in f2690b02, dc43dc57 and fd91c633~~ → replaced by **D2** in 9b3b6860 (2026-11-21).
 - ~~Scanning arbitrary executables/shared libraries and matching glibc internal IFUNC memop names in f2690b02, dc43dc57 and 9b3b6860~~ → narrowed by **D2** in 6b59a1b4 and c8f01dbf (2026-11-21, implicit refinement).
 - ~~Adding the `sha2` crate dependency for bundled musl verification in 6b59a1b4 and c8f01dbf~~ → replaced by **D3** in 189c6c98 (2026-11-21).
+- ~~Mapping `vdso::svc_image()` with `mm.vdso_svc = true` for Direct Arena loads in `loader::load_prepared` (9fcb60d5)~~ → replaced by **D25** in 74c92379 (2026-12-28, no SUPERSEDES declared).

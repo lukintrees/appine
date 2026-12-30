@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on engine/dbt made before it was split from engine keep their `engine` tags and live in `.agents/decisions/engine.md`: D6–D10, D13–D16, D18, D23, D25, D27–D29, and the Tier 1 halves of D2, D5, D17, D20, D22 and D24.
 
@@ -13,6 +13,10 @@
 > Full text of D21–D30: `git show 89ba8a770027e4ed9a8ee508d3a42604139b5add:.agents/decisions/engine/dbt.md`
 >
 > Full text of D31–D41: `git show 601d0be052855ac7cf115825a567163592046106:.agents/decisions/engine/dbt.md`
+>
+> Full text of D42–D52: `git show e70850fcbe70e380541152d6ca6f6abebe823347:.agents/decisions/engine/dbt.md`
+>
+> Full text of D53–D57: `git show 988c6c0c92fe344f1fe9938d526e735b2bb1b5e5:.agents/decisions/engine/dbt.md`
 
 - **D2** — `docs/dbt-memop-extensions.md` tracks the Tier 1 memop baseline, prioritized directions and profiling checklist and must be re-verified against `.agents/maps/engine/dbt.md` and `loader.rs` before implementing deferred directions (30e42030)
 - **D3** — `emit_routines` provides shared in-cache same-page helpers for `memset`, overlap-safe `memcpy`/`memmove` (`n >= 32`), 8-byte `memcmp` (`n >= 8`) and SWAR `memchr` (`n >= 1`, including `SIZE_MAX`) while `exec_memop` scans up to 64 MiB and verifies read/write access before no-copy shortcuts, requiring `emit_routines < MAX_BLOCK_WORDS` and synchronized 4-bit `TO_*` tags and `X0`–`X9` scratch slots across Default and Go register sets (7438389e, 849bf98a)
@@ -54,120 +58,112 @@
 - **D39** — `dbt_group.c` widens `GROUP_MAX`, centers `g->anchor`, and caches three LRU base registers (`grp_reg[3]` over `{T2, T1, T0}`, disjoint from `tmp_guest[0..1]`), while immutable `.rodata` loads fold via `appine_dbt_set_ro_sources` (`APPINE_DBT_RO_SOURCES = 512`), `try_fold_rodata`, and `RECORD_FLAG_RO_FOLDED` with surgical `retire_dropped_ro_locked`; always reset `.rodata` state on `xlate`/`prep` reuse and enforce the `nwatch` guard word (80b4f0bd)
 - **D40** — Large mapped `.dbt` images sort into 4 startup-priority tiers using 1-bit `block::startup` (later bounded by `engine/dbt-cache` D13), refcount `templates.mapped[]`, and run 4-phase `appine_dbt_prewarm_mapped` under a cumulative `bg_prewarm_words <= max_host_bytes / 4` budget with 16 MiB headroom and `bg_prewarm_rewind_locked()` rewind; keep refcounts, collision-forwarding/retirement order, and `bg_prewarm_active` balanced across abort paths (809b9d41, 82706a4d)
 - **D41** — Tier 1 raises `MAX_BLOCK_INSNS` to 1023 (`256` fwd branches / `128` joins / `256` groups), places `dbt_fp_loaded` at `code[0..1]` with `LINK_FP_LIVE` (`code+2`/`code+4` entry skipping), inlines budgeted same-file `HEADER_FLAG_RO_SELF` leaf `BL`s (`callee_has_nogroup`, `STUB_RET_MISS`, enclosing-caller `dbt_ungroup`), and elides straight-line dead `ADRP`s; clear `fp_live` across external exits and reject faulting/branching ops in `adrp_is_dead_rodata` (1e4bc467)
+- **D42** — `scan_block`/`try_inline_leaf_bl` gate decoding on single-mask A64 predicates, bounded `(len + 63) / 64` `block_bits_clear`, reused `exec_span_view`, deferred `callee_writes_x30`, and a demand-zero 8 KiB per-thread epoch-tagged `leaf_reject` cache; never record unmapped or non-exec page misses in `leaf_reject` because `fault_in` does not bump `inval_seq` (a8cbed52)
+- **D43** — `collect_prep_batch` (`LIVE_BATCH_HEADROOM_WORDS = 16 MiB`, Bloom-filtered) batches strictly along `PREP_FOLLOW_UNCOND` unconditional chains (no live linear fallthrough) and marks untainted immutable live blocks `verified_immutable = true` to elide `memcmp`; keep `inval_seq` bumps, `!alone` `exec_pages_valid`, and `t->scratch` slice-1 bounds enforced (6d037eff)
+- **D44** — Keeping flat sibling C TUs (D8), Tier 1 adds `stolen_mask` (bit 31 clear), `<= 32 B` `struct memop`, `static inline` decoders, `x->last_mem_idx` early-out pruning in `dbt_plan_group`, fused ARMv8.0 whitelist/decode/lowering/`konst`/`affine` in `dbt_translate_insn`, and a straight-line `!has_fwd && !inline_len` `prepare_block` loop; keep fused whitelist guards, atomic-overlap checks, and `x->last_mem_idx` initialization synced (5598d893)
+- **D45** — `dbt_run` invokes `dbt_prefault_cache_unlocked(d)` before taking `d->lock`, and `appine_dbt_free` trims unused cache/`blocks`/`words`/`table_used` prefault tails on `keep` while resetting all four prefault watermarks (`release_prefaulted`, `high_words`) on `!keep` so pooled reuse never leaks or misaligns prefault tails (51707385)
+- **D46** — Wave 4b demand-driven background frontier pre-translation is reverted and closed as Pareto-negative in `docs/dbt-cold-translation-perf.md`; avoid re-attempting live speculative pre-translation into `templates.arena` or `d->cache` unless cache-size or offline-oracle constraints change (a60d888f)
+- **D47** — `docs/dbt-cold-start-directions.md` closes cold-start directions D1, D2, D3, D5 (D5-lite later shipped in D49), and D8-a as Pareto-negative and marks D10 (`32 GiB` direct arena) as deferred while retaining its PoC spec; revisit closed directions only if workload profiles or hardware costs shift materially (80151607, 3a33a3cd, 6c3bb156, 28a29098, e67c9515, 1b1eb80e)
+- **D48** — Tier 1 emits routines at `ROUTINE_BASE_WORDS` (`126 MiB`), adds `enc_adrp`, routes installs/reclaims through `dbt_cache_alloc_words`/`dbt_sync_cache_span` (never syncing across the center island), and keeps lock-free `R_CHAIN` patching only when `dbt_in_b_range` holds, taking `d->lock` + `dbt_branch_target_locked` for cross-half links (8d81f738)
+- **D49** — Tier 1 emits 1-word `R_CHAIN`/`R_CHAIN_FWD` sites backed by 6-word NZCV-safe `d->exit_cold` (`TO_EXIT_COLD` slot 14, never serialized in `.dbt`), validates `LINK_AT_ENTRY` CAS targets via acquire loads of `cold_{a,b}_words`, and adds D5-lite fast paths (`resolve_fwd_branches` early-out, `last_const_gen`, join-free `has_fwd` affine scan, `always_inline` `update_memop_aliases`) (3e4d903f)
+- **D50** — Tests in `core/engine/tests/dbt.rs` asserting exact process-wide `written_code_bytes()` values must call `run_isolated_in_subprocess()` (`APPINE_TEST_WRITTEN_CODE_CHILD`) so lock-free `note_written()` across sibling tests cannot race (fabeedc9)
+- **D51** — `try_fold_rodata` folds content-hashed `GNU_RELRO` (`APPINE_DBT_RO_RELRO_FLAG`), joins meet `konst`/`affine` via `dbt_ka_{copy,meet}`, `appine_dbt_attach_private`/`TAG_PRIVATE_BIT`/bounded `[tagged_block_lo, tagged_block_hi)` isolate relocating members, and every register-writing path must clear `adrp_elided`/`konst` (`prepare_block` aborts on `ro_taint_abort || adrp_elided != 0`) (37862f12)
+- **D52** — `struct appine_dbt` tracks `startup_shared_words` and `_Atomic bool startup_sealed` (reset in `appine_dbt_new`), exposes `appine_dbt_seal_startup` (`DbtSpace::seal_startup`), and passes `nhost` into `dbt_table_insert` so all pool reuses clear startup state cleanly (0881a88b)
+- **D53** — `appine_dbt_invalidate` (non-`private_only`) and `dbt_code_changed` pass caller `t->tag` into `dbt_invalidate_locked` (keeping `invalidate_private_only_locked` separate), so future direct callers must pass `t->tag` and reserve `0` for whole-space invalidations (a29abb26)
+- **D54** — `prepare_block` skips anonymous `templates.arena` fetch and store on `APPINE_PROT_WRITE` page 0 or cross-page page 1 (`src1_writable`) so ephemeral `rwxp` JIT code does not bloat `RssAnon` or poison `QuiescentTracker`, leaving W^X `r-xp` JITs unaffected (d1c3c68a)
+- **D55** — `direct_arena_fast_loop_and_fault_recovery` in `core/engine/tests/dbt.rs` reuses RAII `DirectArenaReservation`/`SharedMemfd` helpers and exercises stolen GPRs (`x26`–`x28` / `x21`–`x23`), shifted aliases, `SP` unshifting, live `FL_CMP_INC` `NZCV`, page-crossing `LDP Rt == Rn` rejection, and two-space guard switching on Linux 4 KiB ARM64 hosts (bb7d4665, 850529e1)
+- **D56** — Direct Arena T2 base-cache joins gate on `!= ARENA_T2_NONE` / `== ARENA_T2_CONST` and `join_seen` (omitting `join_arena_ok`/`join_t2_reg` zeroing in `dbt_fwd_reset`), share `dbt_arena_t2_*` helpers, delegate `kill_rd_state` to `kill_gpr_state`, and require any future reader of `join_arena_ok`/`join_t2_reg` to check `join_seen` first (e6d04f1f, f010d700)
+- **D57** — Direct Arena stages aliasing hoisted `LDP Rt/Rt2 == Rn` via `member_stage_reg`, chunks `emit_memop_da_strcmp_common` on 4 KiB page boundaries (borrowing `x8` alongside `x7`), shares memop body/SWAR helpers, and populates `d->arena_ctx.memop_ranges` directly in `dbt_emit_routines` (preserving `arena_ctx.memop_ranges` across `dbt_refresh_arena_ctx` within `ROUTINE_MAX_WORDS`) (e15b0232, 512cbbaa)
 
 ## Active (full detail)
 
 ### D1: Tier 1 dynamic binary translation core has a dedicated module excluding cache/disk and high-level optimizers
 
-- **What**: `engine/dbt` owns the Tier 1 single-block translator core, lowering/folding, inline soft-TLB/grouping, chaining, jump cache/return stack, dispatcher, memops, and pool/code-group lifecycle (`dbt.c`, `dbt_translate.c`, `dbt_group.c`, `dbt_routines.c`, `emit.h`, and `core/engine/tests/dbt{,/guest}.rs`, clearing the local exclusive reservation on kick and SVC exits and preserving it on code-invalidation exits), while the W^X code cache, lock-free jump table, templates, `"APPDBTC1"` disk images, and `tests/dbt/disk.rs` belong to `engine/dbt-cache`, strip-mined fast loops and hot traces to `engine/dbt-opt`, Tier 0/CPU state/fault guard to `engine`, and the soft-MMU to `engine/mmu`.
-- **Why**: `engine/dbt.md` grew to 49,312 B (107.0% of one read) across 13 Tier 1 performance commits after its 2026-12-12 in-place condense, requiring splitting `dbt_cache.c`, `dbt_disk.c`, and `tests/dbt/disk.rs` into `engine/dbt-cache` to restore single-read headroom (`26,949 B` / `58.5%`).
+- **What**: `engine/dbt` owns the Tier 1 single-block translator core, lowering/folding, inline soft-TLB/grouping, Direct Arena lowering, chaining, jump cache/return stack, dispatcher, memops, and pool/code-group lifecycle (`dbt.c`, `dbt_translate.c`, `dbt_group.c`, `dbt_routines.c`, `emit.h`, and `core/engine/tests/dbt{,/guest}.rs`, clearing the local exclusive reservation on kick and SVC exits and preserving it on code-invalidation exits), while the W^X code cache, lock-free jump table, templates, `"APPDBTC1"` disk images, and `tests/dbt/disk.rs` belong to `engine/dbt-cache`, strip-mined fast loops and hot traces to `engine/dbt-opt`, Tier 0/CPU state/fault guard to `engine`, and the soft-MMU to `engine/mmu`.
+- **Why**: `engine/dbt.md` grew to 49,312 B (107.0% of one read) across 13 Tier 1 performance commits after its 2026-12-12 in-place condense, requiring splitting `dbt_cache.c`, `dbt_disk.c`, and `tests/dbt/disk.rs` into `engine/dbt-cache` to restore single-read headroom (`26,949 B` / `58.5%`), followed by a 2026-12-27 full refresh condensed in place to `21,432 B` (`46.51%`) covering Direct Arena lowering and fixing `DbtMemop` (`kind: u32`).
 - **Tradeoffs**: Pre-split Tier 1 decisions remain in `.agents/decisions/engine.md`, pre-split `engine/dbt-opt` and `engine/dbt-cache` decisions remain here, and shared `dbt_internal.h` declarations plus cache-emission and `dbt_try_fast_loop`/`dbt_trace_*` hook contracts span `engine/dbt`, `engine/dbt-cache`, and `engine/dbt-opt`.
-- **Watch out**: High co-change between translation and cache/table code during DBT perf waves means cache-touching translation changes load both `engine/dbt` and `engine/dbt-cache` maps, keep `struct appine_cpu`/TLB/fault-guard contracts synced with `engine` and `engine/mmu`, and track the remaining confirmed source bug in `engine/dbt.md` (`sync_code_ranges` lacking a peer ISB/CMODX protocol for live `dbt_retire_flush`/`dbt_revive` rewrites).
-- **Source**: e4d7bbe5, d1fc9715, f89d75eb, 5980ca1d, f4140be4
+- **Watch out**: High co-change between translation and cache/table code during DBT perf waves means cache-touching translation changes load both `engine/dbt` and `engine/dbt-cache` maps, keep `struct appine_cpu`/TLB/fault-guard contracts synced with `engine` and `engine/mmu`, watch the `34,560 B` map soft cap before splitting further, and track the remaining confirmed source bug in `engine/dbt.md` (`sync_code_ranges` lacking a peer ISB/CMODX protocol for live `dbt_retire_flush`/`dbt_revive` rewrites).
+- **Source**: e4d7bbe5, d1fc9715, f89d75eb, 5980ca1d, f4140be4, a1dc6e27
 
-### D42: Cold block scanning uses single-mask predicates, bounded bitset clears, and an epoch-tagged `leaf_reject` cache
+### D58: `appine_dbt_run` probes soft-MMU translation on Direct Arena faults and clears `excl_size` only on architectural misses
 
-- **What**: `scan_block` and `try_inline_leaf_bl` gate instruction decoding behind single-mask A64 predicates (`dbt_insn_is_branch_or_sys`, `dbt_insn_is_simd_fp`, `dbt_insn_is_load_store`, `dbt_insn_is_fpsr_sys`), lazy-zero `targeted`, clear bitsets to `(len + 63) / 64` words via `block_bits_clear`, reuse the caller's `exec_span_view` via `dbt_exec_span_at`, defer `callee_writes_x30` past eligibility checks, and memoize rejected leaf callees in a demand-zero 8 KiB per-thread `leaf_reject` cache invalidated via 16-bit epoch bump on space, `inval_seq`, or generation changes without caching unmapped or non-exec page misses.
-- **Why**: Cold Firefox startup spent ~318 ms in `scan_block`, `try_inline_leaf_bl`, and bitset clearing due to per-instruction multi-mask decoders and repeated scans of ineligible leaf callees across callers.
-- **Tradeoffs**: Reserves 8 KiB of demand-zero virtual memory per attached thread (touched only on rejected immutable leaf-BL scans) and adds a second short scan over `inline_words` for `callee_writes_x30` on accepted callees.
-- **Watch out**: Never record unmapped or non-exec page failures in `leaf_reject` because demand-paged `fault_in` does not bump `inval_seq` and would break bit-identical codegen.
-- **Source**: a8cbed52
+- **What**: On `APPINE_ARENA_RECOVER_FAULT` exits, `appine_dbt_run` (`core/engine/src/c/dbt.c`) calls `appine_mmu_translate(c->mmu, c->fault_addr, need)` and invokes `clear_exclusive(c)` only when translation returns `NULL`, backed by an unmirrored `LDAXR`/`STLXR` loop regression test in `core/engine/tests/dbt.rs`.
+- **Why**: Architectural Direct Arena page faults must still clear `excl_size` to match ARM64 `ERET` semantics, whereas non-architectural unmirrorable or lazy-mirror faults must preserve active exclusive reservations for Tier 0 single-step replay.
+- **Tradeoffs**: Adds one lock-free radix walk on Direct Arena `APPINE_ARENA_RECOVER_FAULT` exits (already on the slow `SIGSEGV` recovery path).
+- **Watch out**: A concurrent unmap racing between `appine_mmu_translate` and BKL acquisition still clears `excl_size` during `signal::deliver`, while standalone engine callers without signal delivery observe `appine_mmu_translate` at recovery time.
+- **Source**: b3dfd8dd
 
-### D43: Cold immutable blocks batch strictly unconditional chains and skip redundant `memcmp` via `verified_immutable`
+### D59: Dynamic Direct Arena uses dual stolen `ARENA_BASE`/`ARENA_MASK` registers on explicit `*Arena` profiles with per-thread `Dbt::set_arena`
 
-- **What**: `collect_prep_batch` unifies template and live batching (`LIVE_BATCH_HEADROOM_WORDS = 16 MiB`, Bloom-filtered `filter_batch_candidates` with hoisted `batch_filter_ctx`, 64 B stack `batch_pcs`, peer packing into `t->batch_scratch` via `prepare_batch_peer`) strictly along precomputed `PREP_FOLLOW_UNCOND` unconditional chains (including pure folded `if/else` diamonds), while marking shared live blocks inside an untainted `immutable_sources` range `verified_immutable = true` (saving `text_source` and rechecking `find_memop_in(d->memops, pc)` under `d->lock` in `valid_prep`) to elide `memcmp`.
-- **Why**: Cold single-block installs previously paid a full `dsb ish`/`isb` barrier in `sync_written` and redundant `memcmp` in `valid_prep` on every immutable block, whereas live linear-fallthrough batching caused mid-startup 128 MiB cache flushes and net slowdowns.
-- **Tradeoffs**: Declining live linear-fallthrough batching limits cold `exits_chain` reduction to ~32% to prevent wasted translation CPU and cache flushes, and adds `text_source` and `follow_kind` fields to `struct prep`.
-- **Watch out**: `verified_immutable` depends on `taint_immutable_locked`/`set_immutable_sources` advancing `inval_seq` plus `!alone` `exec_pages_valid` checks, and oversized live peers must stop batch expansion before overwriting `t->scratch` slice 1.
-- **Source**: 6d037eff
+- **What**: `engine/dbt` adds `APPINE_DBT_REGS_{DEFAULT,GO}_ARENA` (`DbtRegs::{DefaultArena,GoArena}`, stealing `x25`/`x24` or `x20`/`x19`), `appine_dbt_set_arena` (`Dbt::set_arena`), `dbt_valid_regs`, and `dbt_uses_arena(d)`, converts `emit_arena_addr` and `emit_memop_da_*` to `bic ..., ARENA_MASK; cbnz` + `add ..., ARENA_BASE`, tightens compile-time `arena_ok_mask` / unchecked `M_LITERAL` checks to `4 GiB` (`APPINE_DIRECT_ARENA_MIN_SIZE`), removes transitional `appine_dbt_new_arena` / `appine_dbt_arena_base` / `default_arena_*` wrappers, and binds worker windows explicitly via `DirectArenaReservation::attach` in `tests/dbt.rs`.
+- **Why**: Baking fixed 32 GiB `H_BASE` immediates into Direct Arena JIT code prevented sharing a `DbtSpace` across processes, resizing windows dynamically, and pooling spaces across different host bases, while keeping the transitional Phase 1 compatibility wrapper left dead C/Rust API surface and stale space-default state.
+- **Tradeoffs**: Stealing two extra callee-saved GPRs in Tier 2 profiles slightly increases remapping when guest code touches those registers, `M_LITERAL`/`ADR` addresses `>= 4 GiB` pay a runtime `bic` check, and callers/tests must select `*Arena` and call `Dbt::set_arena` on every attached thread (Tier 1 pays zero cost).
+- **Watch out**: Any thread attached to an `*Arena` space without `Dbt::set_arena` silently falls back to Tier 0 (`appine_cpu_run`) so `ARENA_BASE == 0` is never dereferenced; monitor register-heavy workloads (`llama.cpp`, `cc1`, `go build`, Speedometer) on device.
+- **Source**: 3b4f86a3, 030a946d
 
-### D44: Group planning and instruction translation use `stolen_mask`, `static inline` decoders, `last_mem_idx` pruning, and fused single-pass lowering
+### D60: Tier 2 Direct Arena enables template caching and zero-copy mapped staging in `dbt.c` and exposes `DbtSpace::regs()`
 
-- **What**: Keeping flat sibling C TUs (D8) over a rejected `dbt_unity.c` unity build, Tier 1 adds `uint32_t stolen_mask` (bit 31 `_Static_assert`-clear) to `struct regs`, compacts `struct memop` to `<= 32 B`, moves hot decoders to `static inline` in `dbt_internal.h`, records `x->last_mem_idx` in `scan_block`/`try_inline_leaf_bl` (and `trace_compile`), accelerates `dbt_plan_group` with O(1) `last_mem_idx` early-outs, `dbt_member_fits` stolen-pair fast paths, `need_t2`-gated `uses_t2`, `always_inline` affine helpers, memop-before-atomic decoding, `has_fwd`-guarded `jst` zeroing, a straight-line affine loop, and `noinline` cold helpers, fuses ARMv8.0 whitelist checks (`dbt_tier0_probe` fallback), decode, lowering, and `konst`/`affine` updates in `dbt_translate_insn` with `emit_operands`'s inline verbatim fast path, and adds a straight-line `!has_fwd && !inline_len` loop with hoisted `inline_st` in `prepare_block`.
-- **Why**: Cold Tier 1 translation spent 487 ms all-threads / 313 ms Parent across `dbt_plan_group`, `dbt_translate_insn`, `emit_operands`, `prepare_block`, and out-of-line cross-TU decoders due to redundant decode passes, unpruned lookahead, multi-compare `stolen_in`, and per-instruction stack zeroing.
-- **Tradeoffs**: Duplicates ARMv8.0 integer memop validity/decode arms between `dbt_translate_insn` and `dbt_decode_memop`/`dbt_tier0_base_defined` and maintains straight-line fast loops alongside the general `has_fwd`/inline/trace loops.
-- **Watch out**: Any drift in fused whitelist guards or `konst`/`affine` updates, any new memop overlapping `dbt_is_atomic`, or any uninitialized `x->last_mem_idx` outside `scan_block` would break Tier 0/1 parity or bit-identical codegen.
-- **Source**: 5598d893
+- **What**: `core/engine/src/c/dbt.c` removes the four `!dbt_uses_arena(d)` / `!uses_arena` bypass guards in `prepare_block` and `dbt_run`, and `core/engine/src/lib.rs` adds `pub const fn regs(&self) -> DbtRegs` on `DbtSpace`.
+- **Why**: Tier 2 block preparation, zero-copy mapped staging, and kernel callers previously skipped templates/mapped staging for Direct Arena spaces and lacked a direct `DbtSpace::regs()` accessor.
+- **Tradeoffs**: Leaves Tier 1 paths unchanged and reads an existing field on `DbtSpace`.
+- **Watch out**: `dbt_run`'s mapped fast path relies on `install_mapped_direct` enforcing `ARENA_FAULT_MAX` and `ARENA_FAST_FIXUP_MAX` and appending fault entries under `d->lock` before publishing each block.
+- **Source**: 96e96267
 
-### D45: `dbt_run` triggers unlocked code-cache prefaulting before locking and `appine_dbt_free` trims or releases all prefault tails
+### D61: Hybrid Tier 2 out-of-arena translation layers `t2_tlb_*` coalescing, inline 256-slot Layer 2 segment probes, and center-island Layer 1 Soft-TLB
 
-- **What**: `dbt_run` invokes `dbt_prefault_cache_unlocked(d)` when `fetched` before taking `d->lock`, and `appine_dbt_free` trims unused `d->cache` (`MADV_REMOVE`/`MADV_FREE`) and `blocks`/`words`/`table_used` (`trim_prefault_tail`) prefault tails on `keep` while releasing all four prefault watermarks (`release_prefaulted`, `high_words`) on `!keep`.
-- **Why**: Running code-cache prefaulting under `d->lock` serialized sibling threads during `madvise` syscalls, and pooling or clearing a `DbtSpace` must not retain prefaulted tail pages past live data.
-- **Tradeoffs**: Adds four watermark fields (`prefault_words`, `blocks_prefault`, `words_prefault`, `table_used_prefault`) to `struct appine_dbt` and tail-trim `madvise` calls when returning large spaces to the warm pool.
-- **Watch out**: Returning a space to the pool without resetting or trimming all four prefault watermarks would leak resident tail pages or misalign subsequent prefaults after `!keep` reuse.
-- **Source**: 51707385
+- **What**: `dbt.c`, `dbt_translate.c`, `dbt_routines.c`, `dbt_internal.h`, and `lib.rs` add `arena_scan_t2_span` lookahead and `t2_tlb_{lo,hi,write}` / `dbt_arena_t2_meet` envelope coalescing with per-stub `x->stub_words` tracking, inline the 8-word NZCV-free Layer 2 sparse-segment probe (`dbt_emit_arena_seg_probe`, verified across upper-half `[128..256)` slots via `ARENA_SEG_SLOTS == 256`) over `appine_dbt_set_arena_segs`/`Dbt::set_arena_segs` (defaulting to read-only `empty_arena_seg_table`) ahead of shared center-island Layer 1 Soft-TLB (`TO_ARENA_TLB = 15`, `emit_arena_tlb_slow`), extend all 7 Direct Arena memops via `emit_da_memop_resolve`, and double `ARENA_FAULT_MAX` to `2^22` (`64 MiB` virtual).
+- **Why**: Out-of-arena (`>= arena_size`) accesses previously bailed to Tier 0 (`R_INTERP`), fully inline Layer 2 + Layer 1 stubs bloated Chromium `.dbt` to `332 MiB`, full outlining regressed V8 `+19%`, and VS Code's 18-process `CodeGroup` exhausted `ARENA_FAULT_MAX = 2^21`.
+- **Tradeoffs**: Reserves `32 MiB` more demand-paged virtual address space per Direct Arena `DbtSpace` for `arena_faults` (`0 B` physical until touched) and keeps the Layer 2 probe inline at the cost of larger `.dbt` images than full outlining.
+- **Watch out**: `TO_ARENA_TLB = 15` consumes the last slot in the 4-bit `TO_*` reloc tag (`TO_COUNT = 16`), `t2_hit` soundness depends on `arena_scan_t2_span` stopping on `rn_idx`/`T2` clobbers and `dbt_arena_t2_meet` intersecting forward joins, and future `APPINE_ARENA_SEG_HASH_SHIFT` changes must keep testing both table halves.
+- **Source**: 74c92379, ac68970a, e81b64de
 
-### D46: Demand-driven background frontier pre-translation (Wave 4b) is closed as Pareto-negative
+### D62: Direct Arena emits slim `SP` stubs skipping Layer 2 probes and routes interleaved `[sp, #imm]` accesses through `T1`
 
-- **What**: The ~1,950-line Wave 4b demand-driven background frontier pre-translation prototype is reverted, its empirical ceiling across 9 profiled variants (`templates.arena`-only and 4-phase direct `d->cache` install) plus the warm-`libxul` oracle comparison are recorded in `docs/dbt-cold-translation-perf.md`, and 2 clippy warnings in `core/engine/tests/dbt.rs` are fixed.
-- **Why**: Neither speculative background architecture cleared the `>= 80–100 ms` / `0-flush` / `<= +20–30 MiB RssAnon` empty-`.dbt` Pareto bar due to `dbt_template_fetch`/shared-L2 contention and `d->cache`'s 128 MiB capacity ceiling.
-- **Tradeoffs**: Leaves the remaining ~545 ms empty-vs-warm startup gap after Phase 1 (Waves 1–4a) unaddressed by live multi-core speculation in favor of pre-seeded or shared `.dbt` cache distribution.
-- **Watch out**: Avoid re-attempting speculative background pre-translation into `templates.arena` or the 128 MiB `d->cache` unless the underlying cache-size or offline-oracle constraints change first.
-- **Source**: a60d888f
+- **What**: `dbt.c` and `dbt_translate.c` emit slim `is_sp` `STUB_ARENA_TLB` stubs routing rare `>= 4 GiB` stacks straight to center-island `TO_ARENA_TLB` (saving/restoring `T2` via `cpu->dbt_groups[7]` when `dst_t1` holds), execute interleaved plain `[sp, #imm]` accesses (`arena_can_use_sp_t1`) off `host_base = T1` to preserve live non-`SP` `T2`, and scan past them in `arena_scan_t2_span` unless a stack load overwrites `rn_idx`.
+- **Why**: `SP` accesses are 100% `< 4 GiB` in compact layouts yet previously emitted dead 10-word inline sparse-segment probes (bloating `code.dbt` by +57%) and evicted live high-VA heap bases from `T2`.
+- **Tradeoffs**: Rare `>= 4 GiB` guest stacks bypass Layer 2 sparse-segment acceleration and take the center-island Layer 1 Soft-TLB path, and `emit_arena_tlb_stub` maintains two stub layouts.
+- **Watch out**: `cpu->dbt_groups[7]` must stay unused by `dbt_trace.c` (`TRACE_HOIST_MAX = 6`, slots `0..5`) and `emit_memop_direct_arena`, and `emit_arena_addr_tlb` must call `dbt_tmp_kill(x, T1)` whenever `dst_t1` holds so hoisted bases in `grp_reg[1]` are never clobbered.
+- **Source**: 19cfdd87
 
-### D47: Cold-start directions D1, D2, D3, D5, and D8-a are closed as Pareto-negative and D10 is deferred in `docs/dbt-cold-start-directions.md`
+### D63: Tier 2 Direct Arena enables multi-base `dbt_groups[]` caching with `±32 KiB` guard-band anchoring
 
-- **What**: Without altering `engine/dbt` code, `docs/dbt-cold-start-directions.md` closes D1 (Tier 0.5 + 2-hit promotion + idle-core `.dbt` oracle), D2 (concolic trace-burst super-batching, keeping `K <= 8` `PREP_FOLLOW_UNCOND` static batching), D3 (`TO_CHAIN` assembly self-linker), D5 (NEON `vtbl4_u8` scanner + single-pass `O(N)` grouping; D5-lite micro-cleanups later shipped in D49), and D8-a (`ld-musl` `DbtMemop` intrinsics, plus a correction note in `docs/firefox-gui-perf.md`), and marks D10 (`32 GiB` hardware-sandboxed zero-soft-TLB direct arena) as deferred while retaining its PoC specification.
-- **Why**: Falsifiable Firefox 160.0 profiling showed each closed direction fell well short of its complexity or regression bar (e.g., `29.1%` one-shot blocks for D1, `96.5%` immediate `d->table` hits causing `+42.9` to `+54.7 ms` regressions for D2, `< 1 ms` cold / `~2–4 ms` warm for D3, `0.94x–0.97x` NEON slowdown and `~0–8 ms` straight-line `O(N)` for D5, and `~19–22 ms` Parent `dynlink.c` for D8-a), while D10 was deferred to focus on lower-blast-radius work.
-- **Tradeoffs**: Keeps eager Tier 1 compilation on one-shot blocks, `mean_K = 1.58` live cold batching, C `dbt_run` `R_CHAIN` patching, standard `ld-musl` translation, and soft-TLB `5.29x` code expansion unchanged.
-- **Watch out**: Revisit these closed or deferred directions only if workload profiles or hardware costs shift materially (for instance, `> 65%` one-shot instructions for D1, `mean_K >= 10` cold-miss chains for D2, denser multi-base blocks for D5, or prioritizing the remaining warm-to-native gap for D10).
-- **Source**: 80151607, 3a33a3cd, 6c3bb156, 28a29098, e67c9515, 1b1eb80e
+- **What**: `dbt_group.c` and `dbt_translate.c` run `dbt_plan_group` + `dbt_emit_group` ahead of `emit_memop_direct_arena`, anchor Direct Arena groups within `±32 KiB` (`±ARENA_INLINE_IMM_MAX`) via `arena_anchor_group`, skip 2-member spilled affine groups when proven in `arena_ok_mask`, emit leaders via `emit_group_host_base_arena` (`dbt_emit_arena_addr_tlb(..., R_UNGROUP)` or unchecked `ARENA_BASE` for `< 4 GiB` `g->known` groups), gate `dst_t1` `SP`-on-`T1` preservation on `!(active_groups & (1u << 7))`, stop `arena_scan_t2_span` at `is_grouped_idx`, and kill `ARENA_T2_SP` on `dbt_emit_member` SP writebacks.
+- **Why**: Bypassing `dbt_plan_group` in Tier 2 left only a single `t2_base_reg`, so blocks alternating across multiple high-VA heap pointers evicted `T2` on every alternation and bloated `code.dbt` to `327 MiB` with repeated stubs.
+- **Tradeoffs**: Adds `dbt_plan_group` lookahead during cold Tier 2 compilation, relies on two-strike `R_UNGROUP` for unmirrored Layer 1 Soft-TLB range mismatches, shares `dbt_groups[]` with trace hoisting (`slot_mask`), and disables `dst_t1` when all 8 group slots are live.
+- **Watch out**: Any Direct Arena group member escaping `±32 KiB` relative to its anchor could cross a `±64 KiB` Window 0 or sparse-segment guard band; guard `arena_anchor_group` and slot-7 `dst_t1` gating across future grouping or trace-slot changes.
+- **Source**: 6e1077a6
 
-### D48: Tier 1 runtime, routine emission, and `R_CHAIN` patching adapt to the 256 MiB dual-arena cache and center island
+### D64: Direct Arena compacts `STUB_ARENA_TLB` via unified 3-entry `emit_arena_tlb_slow`, widens grouping to `32,752 B`, and slims `x29` stubs
 
-- **What**: `dbt_routines.c`, `emit.h`, and `dbt.c` emit routines at `ROUTINE_BASE_WORDS` (`126 MiB`), add `enc_adrp`, route `install_mapped_direct`/`install_batch`/`dbt_run` through `dbt_cache_alloc_words` and `dbt_sync_cache_span`, keep lock-free `R_CHAIN` patching when `dbt_in_b_range` holds while taking `d->lock` + `dbt_branch_target_locked` only on cross-half links, and reclaim Arena A, veneers, and Arena B separately in `appine_dbt_free` while preserving center-island routines.
-- **Why**: Expanding the W^X code cache to 256 MiB broke single contiguous `[routine_words, cache_words)` assumptions in routine placement, block installation, runtime `R_CHAIN` patching, and pool reclamation.
-- **Tradeoffs**: Adds a `dbt_in_b_range` check on unlocked `R_CHAIN` patching and expands `struct syncs` by 4 slots for split Arena A/B sync spans.
-- **Watch out**: Any `dbt_sync_add` span computed across an Arena A->B spill must go through `dbt_sync_cache_span` so icache syncs never cover the center island.
-- **Source**: 8d81f738
+- **What**: `dbt.c`, `dbt_group.c`, `dbt_routines.c`, `dbt_translate.c`, and `emit.h` compact Layer 1 tails into 2-word metadata (`TO_REFILL_READ`/`TO_REFILL_WRITE`, `ARENA_TLB_STUB_MAX_WORDS = 16`, `ARENA_TLB_SP_STUB_MAX_WORDS = 10`) referencing a per-block `.quad x->pc` pool (emitted only when saving > 2 words) with unified 3-entry `emit_arena_tlb_slow` and register-table base loading, widen Tier 2 grouping to `ARENA_GROUP_SPAN = 32,752 B` (exiting `R_UNGROUP` on Layer 2 miss for `bytes > 4096`) with anchored `arena_ok_mask` skip and `< 4 GiB` cross-page `plan_const_group`, and route non-`M_REG` `x29` through slim stubs (`dbt_arena_base_is_slim`).
+- **Why**: Even after multi-base grouping, `STUB_ARENA_TLB` consumed `41.4–45.6%` of Tier 2 `.dbt` code due to 4-word per-stub metadata and inline guest PCs, while Tier 2 grouping remained capped at `2048 B` and frame-pointer `x29` emitted full Layer 2 probes.
+- **Tradeoffs**: Rare Layer 1 Soft-TLB misses pay an indirect register-table branch, `-fomit-frame-pointer` code holding a high-VA pointer in `x29` takes Layer 1 Soft-TLB instead of Layer 2, and wide (`> 4 KiB`) unmirrored Layer 1 groups take two-strike `R_UNGROUP` before settling.
+- **Watch out**: Backward delta encoding (`resume_back`, `pc_pool_back`) requires `MAX_BLOCK_WORDS <= 4096` and `MAX_BLOCK_INSNS <= 1024` (`_Static_assert`-pinned), and `emit_arena_tlb_slow` must stay within `ROUTINE_MAX_WORDS` (`4096`) while preserving `T0` for `pre_t0_live` `M_PRE` writebacks.
+- **Source**: 63b0ab6c
 
-### D49: Tier 1 emits 1-word `R_CHAIN` sites backed by `d->exit_cold` (`TO_EXIT_COLD`) and adds D5-lite translator fast paths
+### D65: Cross-segment `M_REG` fast-loop fault unshifting and `.dbt` prewarm are covered end-to-end in `tests/dbt.rs`
 
-- **What**: Tier 1 emits 1-word `enc_b(0)` sites for 48-bit `R_CHAIN`/`R_CHAIN_FWD` (zero `TO_EXIT` relocs), adds `enc_ldrsw_x` and 6-word `d->exit_cold` (`TO_EXIT_COLD` slot 14, `TO_COUNT = 15 <= 16`, never serialized in `.dbt`) reconstructing `T1 = cold + rel` without touching NZCV, verifies `LINK_AT_ENTRY` CAS targets lie in `dbt_in_cold_stub_zone` via acquire loads of `cold_{a,b}_words`, and ships D5-lite bit-identical translator fast paths (`resolve_fwd_branches` early-out, `last_const_gen` + `memop_kill_konst` gating `plan_const_group`, join-free `has_fwd` affine scan via `block_bits_any_in_range`, and `always_inline` `update_memop_aliases`).
-- **Why**: Moving unresolved `R_CHAIN` tails into downward-growing cold zones needed a compact hot patch site, an NZCV-safe distant-site exit routine, and race-free `LINK_AT_ENTRY` CAS validation while harvesting low-risk cold-translation savings identified in D5.
-- **Tradeoffs**: Consumes routine relocation slot 14 (`TO_EXIT_COLD`) and adds `last_const_gen` tracking in `scan_block` (conservatively set to `block_len` on leaf-`BL` inlining).
-- **Watch out**: `dbt_patch_stub` relies on release/acquire ordering on `cold_{a,b}_words` so concurrent `LINK_AT_ENTRY` patchers observe freshly allocated cold stubs without overwriting a concurrent retirement `b -8`.
-- **Source**: 3e4d903f
+- **What**: `core/engine/tests/dbt.rs` adds `direct_arena_fast_loop_cross_segment_mreg_fault_unshifts_via_dbt_groups` exercising `FL_CMP_INC` 16-byte SIMD `M_REG` copy and `FL_SENTINEL` `ldrh/strh [base, x10, lsl #1]` loops over adjacent two-slot `SegChunk` reservations plus `.dbt` export/validate/prewarm (`0` new translations) across `DefaultArena` and `GoArena`.
+- **Why**: Verifying both cross-segment `M_REG` failure modes (adjacent `SegChunk` slot corruption and unmapped lower-neighbor `HostFault`) alongside `.dbt` prewarm fidelity required an end-to-end translated AArch64 loop test rather than isolated synthetic `ucontext` tests.
+- **Tradeoffs**: Reserves `2 * (128 MiB + 128 KiB)` of `MAP_NORESERVE` `PROT_NONE` host VA during test execution (touching only 7 `memfd` pages physically).
+- **Watch out**: Guest segment bases in the test must remain hash-collision-free under future `ArenaSegTable` hash changes (asserted at test start).
+- **Source**: fabccdb4
 
-### D50: Process-wide `written_code_bytes()` tests run in isolated `--exact` subprocesses
+### D66: `appine_dbt_free` clears `strike_hits` on cold pool teardown with an unrolled-cascade regression test
 
-- **What**: `core/engine/tests/dbt.rs` adds `run_isolated_in_subprocess()` gated by `APPINE_TEST_WRITTEN_CODE_CHILD` and invokes it after `!Dbt::is_supported()` in `wave4a_prefault_accounting_pool_trim_and_flush_safety`, `d4a_center_anchored_256m_cross_half_veneers_retire_and_reclaim`, and `d4b_cold_r_chain_stubs_arena_ab_at_entry_cas_and_reclaim`.
-- **Why**: `appine_dbt_written_bytes()` aggregates dirty writable-alias pages across every live `DbtSpace` in `pool.all` via lock-free `note_written()`, causing in-process `written_code_bytes() == 0` assertions to race with unlocked sibling tests.
-- **Tradeoffs**: Spawns three short-lived `--exact` child processes on ARM64 Linux (~60 ms total) while keeping the remaining 127 tests parallel and exercising the exact public `written_code_bytes()` / `unmap_written_code()` API.
-- **Watch out**: Any future test in `core/engine/tests/dbt.rs` asserting exact values on process-wide `written_code_bytes()` must also call `run_isolated_in_subprocess()` to avoid reintroducing the race.
-- **Source**: fabeedc9
+- **What**: `appine_dbt_free` (`core/engine/src/c/dbt.c`) zeroes `d->strike_hits` alongside `d->strikes` on `!keep` pool resets, and `core/engine/tests/dbt.rs` adds `long_unrolled_group_cascade_ungroups_without_evicting_strikes`.
+- **Why**: Pooled `DbtSpace` resets on `!keep` must not leak stale `R_UNGROUP` cascade counts into the next process reusing the space, and the `> 64`-leader unrolled-block cascade needed direct engine regression coverage.
+- **Tradeoffs**: Adds a negligible 64-byte `memset` on cold pool teardown.
+- **Watch out**: Keep `appine_dbt_free`'s `!keep` reset clearing any future per-strike metadata added alongside `strikes` and `strike_hits`.
+- **Source**: 1ce540eb
 
-### D51: Tier 1 folds content-hashed `GNU_RELRO`, meets `konst`/`affine` across joins, and isolates relocating group members via `private_only`
+### D67: `appine_dbt_set_ro_sources` drops `ro_pool_stale` whole-space flushes and `dbt_translate.c` widens `< 4 GiB` `arena_ok_mask` elision
 
-- **What**: `try_fold_rodata` folds `APPINE_DBT_RO_RELRO_FLAG` ranges and propagates folded integer constants into `x->konst`/`x->kval`, `emit_decoded_memop` unifies `x->konst` invalidation (including trace-hoisted loads), `adrp_elided`/`ro_taint_abort` guard dead-`ADRP` elision, `emit_fwd_branch`/`resolve_fwd_join` compute exact `konst`/`affine` meets via `dbt_ka_{copy,meet}`, and `appine_dbt_attach_private` (`TAG_PRIVATE_BIT`), `appine_dbt_retire_tag`, `appine_dbt_relro_spans`, and bounded `[tagged_block_lo, tagged_block_hi)` invalidation isolate relocating members.
-- **Why**: Hot `SkRasterPipeline` and PIE code repeatedly loaded relocated `GNU_RELRO` GOT/vtable/stage pointers and lost `konst`/`affine` state across cold forward branches, pinning `Display::DrawAndSwap` near the 33.3 ms 2-VSync cliff.
-- **Tradeoffs**: Adds `join_konst`/`join_kval`/`join_affine*` arrays to `struct xlate`, one `tbnz` in `emit_lookup` for `TAG_PRIVATE_BIT`, and bounded `[tagged_block_lo, tagged_block_hi)` bookkeeping on `struct appine_dbt`.
-- **Watch out**: Every register-writing instruction path must clear `x->adrp_elided` and `x->konst` (enforced by unified post-branch invalidation in `emit_decoded_memop` and `prepare_block` aborts on `ro_taint_abort || adrp_elided != 0`) so stale elision or constant state cannot survive.
-- **Source**: 37862f12
-
-### D52: `struct appine_dbt` tracks shared startup host words and exposes `appine_dbt_seal_startup`
-
-- **What**: `struct appine_dbt` adds `startup_shared_words` and `_Atomic bool startup_sealed` (reset on pool reuse in `appine_dbt_new`), exposes `appine_dbt_seal_startup` (`DbtSpace::seal_startup`, plus `!DBT_SUPPORTED` stub), and passes `nhost` from `publish` and `trace_publish_locked` into `dbt_table_insert`.
-- **Why**: `engine/dbt-cache` and `kernel/dbt-cache` need a deterministic, pool-resettable lifecycle hook and per-space shared-word counter to bound and close the startup-tagging window.
-- **Tradeoffs**: Adds one FFI entry point and one extra `nhost` parameter to internal `dbt_table_insert` in exchange for pool-safe startup-window closure without heuristic false positives.
-- **Watch out**: All `DbtSpace` pool reuses must continue passing through `appine_dbt_new` so `startup_sealed` and `startup_shared_words` never carry stale state across processes.
-- **Source**: 0881a88b
-
-### D53: CodeGroup invalidation passes caller `t->tag` into `dbt_invalidate_locked`
-
-- **What**: `appine_dbt_invalidate` (for non-`private_only` callers) and `dbt_code_changed` pass `t->tag` into `dbt_invalidate_locked`, backed by two-member CodeGroup regression tests covering `ic ivau`, small-range, large private-only, and shared-range invalidations.
-- **Why**: Omitting `t->tag` erased caller-member identity during shared CodeGroup invalidations and prevented isolating one member's private translations from sibling members.
-- **Tradeoffs**: Retains `invalidate_private_only_locked` as a separate path so `private_only` relocating-RELRO threads still avoid tainting shared `immutable` and `ro_immutable` tables.
-- **Watch out**: Any future direct caller of `dbt_invalidate_locked` must pass `t->tag` (reserving `0` for whole-space invalidations) so cross-member private invalidation does not regress.
-- **Source**: a29abb26
-
-### D54: `prepare_block` bypasses the anonymous template arena on writable executable guest pages
-
-- **What**: `prepare_block` reads `writable` from `dbt_exec_span_at` for page 0 and `x->src1_writable` via `dbt_extend_page1` for page 1, skipping `dbt_template_fetch` when page 0 is `APPINE_PROT_WRITE` and skipping `dbt_template_store` when page 0 or cross-page page 1 is writable.
-- **Why**: Storing ephemeral `rwxp` V8 JIT blocks across multi-isolate Electron/Node processes into the global 512 MiB `templates.arena` leaked ~161 MiB of `RssAnon` within seconds on warm `.dbt` runs, poisoned `QuiescentTracker`, and added shard-lock and `memcmp` churn.
-- **Tradeoffs**: `rwxp` JIT code and any legacy writable executable ELF segments forego cross-process anonymous template reuse and `.dbt` disk persistence, while W^X JITs that `mprotect` code pages to `r-xp` before execution remain unaffected.
-- **Watch out**: Monitor workloads using non-standard `rwxp` shared-code loaders and check `QuiescentTracker` stability on mixed `r-xp`/W^X JIT workloads such as Firefox SpiderMonkey.
-- **Source**: d1c3c68a
+- **What**: `appine_dbt_set_ro_sources` (`dbt.c`) removes the `d->ro_pool_stale ||` whole-space flush trigger (keeping `retire_dropped_ro_locked` and `dbt_recheck`'s safety flush when `set_ro_sources` is skipped), and `dbt_translate.c` adds `dbt_decode_bitmask64` plus 32-bit/`MOVZ`/`MOVK`/`UBFM`/`AND`/`ORR XZR`/`MOV XZR` rules setting `< 4 GiB` `arena_ok_mask` bits after `kill_rd_state`.
+- **Why**: Short-lived `execve` reuse of pooled `DbtSpace`s caused 31 unnecessary `ro_pool_stale` whole-space flushes on VS Code, and unanalyzed 32-bit/bitmask/move producers emitted redundant window checks and `STUB_ARENA_TLB` stubs (while outlining Layer 2 probes behind a trampoline regressed V8 `+168%` to `+267%`).
+- **Tradeoffs**: Relies on `execve` callers invoking `set_ro_sources` (or falling back to `dbt_recheck`), and leaves 64-bit `MOVN` and `UBFIZ`/`LSL` conservatively checked.
+- **Watch out**: Any bitmask or shift decode bug in `dbt_decode_bitmask64` or the `UBFM`/`AND` rules would elide a required high-VA check; maintain boundary coverage across both unit and Tier 0 vs Tier 2 lockstep tests.
+- **Source**: 7e1ac748
 
 ## Superseded
 
@@ -189,3 +185,6 @@
 - ~~Unconditional lock-free `R_CHAIN` stub patching in **D9** (849bf98a, 99b74cef, b38371ff)~~ → refined by **D48** in 8d81f738 and **D49** in 3e4d903f (2026-12-19..20, implicit refinement)
 - ~~Deferred D5-lite bit-identical translator fast paths in **D47** (28a29098)~~ → implemented by **D49** in 3e4d903f (2026-12-20, implicit refinement)
 - ~~Inline 5-word `R_CHAIN`/`R_CHAIN_FWD` stubs using `exit_stub` (`T1 - 4`) in **D17** (d0a0c71c)~~ → replaced by **D49** in 3e4d903f (2026-12-20, implicit supersession)
+- ~~Keeping `appine_dbt_new_arena` / `DbtSpace::new_with_arena` as a Phase 1 transitional wrapper (3b4f86a3)~~ → removed by **D59** in 030a946d (2026-12-27)
+- ~~Inline 4 KiB Soft-TLB inside `STUB_ARENA_TLB` (74c92379)~~ → replaced by **D61** in ac68970a (2026-12-28)
+- ~~Uncompacted 4-word `TO_ARENA_TLB` metadata (`20`/`11`-word stub caps) and `2048 B` Tier 2 group span in **D61**–**D63** (ac68970a, 19cfdd87, 6e1077a6)~~ → refined by **D64** in 63b0ab6c (2026-12-28, implicit refinement)

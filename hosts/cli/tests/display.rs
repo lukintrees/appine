@@ -1,6 +1,7 @@
 //! End-to-end guest integration tests for the kernel-native Wayland `AF_UNIX` bridge
 //! (`/run/appine/wayland-0`), `SCM_RIGHTS` descriptor translation, `Pipe` external sources,
-//! `ppoll`/`epoll` (LT + ET), UID 1000 access, and `SIGKILL` cleanup across Tier 0 and Tier 1.
+//! `ppoll`/`epoll` (LT + ET), UID 1000 access, and `SIGKILL` cleanup across Tier 0, Tier 1, and
+//! (on 4 KiB-page hosts) Tier 2.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
 use std::collections::VecDeque;
@@ -16,7 +17,13 @@ use appine_kernel::errno::Errno;
 use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
 
 const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const TIERS: [Tier; 2] = [Tier::Interpreter, Tier::Dbt];
+fn tiers() -> &'static [Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[Tier::Interpreter, Tier::Dbt, Tier::DirectArena]
+    } else {
+        &[Tier::Interpreter, Tier::Dbt]
+    }
+}
 
 const POLLIN: i16 = 0x001;
 const POLLOUT: i16 = 0x004;
@@ -464,7 +471,9 @@ fn run_display_guest(
 
     let options = MachineOptions {
         tier,
+        native_guest: None,
         rootfs: Some(store.path().to_path_buf()),
+        dbt_cache_dir: None,
         memory_limit: None,
         low_port_offset: None,
         always_map_low_ports: false,
@@ -498,7 +507,7 @@ fn display_socket_absent_when_disabled() {
     let Some(bytes) = display_guest_bytes() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let (status, text) = run_display_guest(bytes, "disabled", tier, None);
         assert_eq!(status, ExitStatus::Exited(0), "tier {tier:?}:\n{text}");
         assert!(
@@ -513,7 +522,7 @@ fn display_host_bridge_end_to_end() {
     let Some(bytes) = display_guest_bytes() else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let backend = TestDisplayBackend::new();
         let (status, text) = run_display_guest(bytes, "bridge", tier, Some(Arc::clone(&backend)));
         assert_eq!(status, ExitStatus::Exited(0), "tier {tier:?}:\n{text}");

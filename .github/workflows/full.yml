@@ -214,38 +214,30 @@ jobs:
           CARGO_TARGET_DIR: target/clang
         run: cargo test -p appine-engine -p appine-lockstep
 
-  # M7's exit criterion: the same scripts give the same output on Appine (Tier 1) and on native
-  # Alpine in Docker. Each runner uses one lane and installs the suite its shard needs.
-  # The gVisor filesystem and device groups run together, in parallel with the remaining groups.
+  # M7's exit criterion: the same scripts give the same output on Appine (Tier 1 and Tier 2 Direct
+  # Arena) and on native Alpine in Docker. Each runner uses one lane and installs the suite its
+  # shard needs. The gVisor filesystem and device groups run together, in parallel with the
+  # remaining groups.
   difftest:
-    name: Differential tests (${{ matrix.shard }})
+    name: Differential tests (Tier ${{ matrix.tier }}, ${{ matrix.shard }})
     needs: [changed, build]
     if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - shard: gvisor-process
-            suite: gvisor
-          - shard: gvisor
-            suite: gvisor
-          - shard: gvisor-fs-devices
-            suite: gvisor
-          - shard: gvisor-inet
-            suite: gvisor
-          - shard: gvisor-unix-address
-            suite: gvisor
-          - shard: gvisor-unix-pairs
-            suite: gvisor
-          - shard: gvisor-slow
-            suite: gvisor
-          - shard: starnix
-            suite: starnix
-          - shard: core-1
-            suite: none
-          - shard: core-2
-            suite: none
+        tier: [1, 2]
+        shard:
+          - gvisor-process
+          - gvisor
+          - gvisor-fs-devices
+          - gvisor-inet
+          - gvisor-unix-address
+          - gvisor-unix-pairs
+          - gvisor-slow
+          - starnix
+          - core-1
+          - core-2
     steps:
       - uses: actions/checkout@v7
         with:
@@ -267,23 +259,23 @@ jobs:
       - name: Fetch rootfs
         run: scripts/fetch-rootfs
 
-      - if: matrix.suite == 'starnix'
+      - if: matrix.shard == 'starnix'
         uses: actions/cache/restore@v6
         with:
           path: target/starnix-tests
           key: ${{ needs.build.outputs.starnix-key }}
 
-      - if: matrix.suite == 'starnix'
+      - if: matrix.shard == 'starnix'
         name: Ensure Starnix's syscall tests
         run: scripts/build-starnix-tests
 
-      - if: matrix.suite == 'gvisor'
+      - if: startsWith(matrix.shard, 'gvisor')
         uses: actions/cache/restore@v6
         with:
           path: target/gvisor-tests
           key: ${{ needs.build.outputs.gvisor-key }}
 
-      - if: matrix.suite == 'gvisor'
+      - if: startsWith(matrix.shard, 'gvisor')
         name: Ensure gVisor's syscall tests
         run: scripts/build-gvisor-tests
 
@@ -337,19 +329,19 @@ jobs:
                 ;;
             esac
           done
-          echo "Running ${#cases[@]} cases for shard ${{ matrix.shard }}: ${cases[*]}"
+          echo "Running ${#cases[@]} cases for tier ${{ matrix.tier }} shard ${{ matrix.shard }}: ${cases[*]}"
           [ "${#cases[@]}" -gt 0 ]
           vmstat -t 10 > target/vmstat.log 2>&1 &
           vmstat_pid=$!
           trap 'kill "$vmstat_pid" 2>/dev/null || true' EXIT
-          scripts/difftest -R "${cases[@]}"
+          scripts/difftest -t "${{ matrix.tier }}" -R "${cases[@]}"
 
       # Every case's appine-run stderr (internal errors, BKL watchdog reports), the outputs of
       # failed cases and the vmstat log, whether the cases passed or not
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: difftest-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          name: difftest-t${{ matrix.tier }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: |
             target/difftest/*.appine.err
             target/difftest/failed/

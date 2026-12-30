@@ -1,7 +1,7 @@
 //! End-to-end tests: tests/guest/*.S are assembled into static ELFs with the host `cc`, and
 //! tests/guest/*.c are compiled into programs statically linked with musl by `musl-gcc`, then they
-//! are run by appine-run. Each test case runs under Tier 0 and under Tier 1 separately, and the
-//! results must be the same.
+//! are run by appine-run. Each test case runs under Tier 0, Tier 1, and (on 4 KiB-page hosts)
+//! Tier 2 separately, and the results must be the same.
 //!
 //! Without musl-gcc (Debian/Ubuntu's musl-tools) the C programs are skipped; with
 //! `APPINE_REQUIRE_MUSL=1` (as CI sets) that becomes a failure.
@@ -13,7 +13,25 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const TIERS: [&str; 2] = ["0", "1"];
+fn tiers() -> &'static [&'static str] {
+    if appine_kernel::direct_arena_supported() {
+        &["0", "1", "2"]
+    } else {
+        &["0", "1"]
+    }
+}
+
+fn machine_tiers() -> &'static [appine_kernel::Tier] {
+    if appine_kernel::direct_arena_supported() {
+        &[
+            appine_kernel::Tier::Interpreter,
+            appine_kernel::Tier::Dbt,
+            appine_kernel::Tier::DirectArena,
+        ]
+    } else {
+        &[appine_kernel::Tier::Interpreter, appine_kernel::Tier::Dbt]
+    }
+}
 
 #[test]
 fn hello_world() {
@@ -48,6 +66,1371 @@ fn options_without_a_value_refuse_one() {
     }
     assert_eq!(appine_run(&["--tier=7", "/nonexistent"]), Some(2));
     assert_eq!(appine_run(&["--tier=0", "/nonexistent"]), Some(127));
+    // `--native-guest` is only accepted with `--tier 3` (in either order)
+    for args in [
+        &["--native-guest=/nonexistent", "/nonexistent"][..],
+        &["--tier=1", "--native-guest=/nonexistent", "/nonexistent"][..],
+        &["--tier=2", "--native-guest=/nonexistent", "/nonexistent"][..],
+        &["--tier=3", "--native-guest=", "/nonexistent"][..],
+    ] {
+        assert_eq!(appine_run(args), Some(2), "{args:?}");
+    }
+    // `--tier 3` with an unreadable/missing helper fails with TierUnavailable (126) and mentions
+    // `--native-guest` in stderr
+    for args in [
+        &["--tier=3", "--native-guest=/nonexistent", "/nonexistent"][..],
+        &["--native-guest=/nonexistent", "--tier=3", "/nonexistent"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(126), "{args:?}");
+        assert!(
+            stderr(&out).contains("--native-guest"),
+            "{args:?}: expected --native-guest in stderr, got: {}",
+            stderr(&out)
+        );
+    }
+}
+
+struct TempPaths(Vec<PathBuf>);
+
+impl Drop for TempPaths {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+const FREESTANDING_PIE_FLAGS: &[&str] = &[
+    "-O2",
+    "-nostdlib",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-fno-stack-protector",
+    "-fvisibility=hidden",
+    "-fPIE",
+    "-pie",
+    "-Wl,--no-dynamic-linker",
+    "-Wl,-Bsymbolic",
+    "-Wl,-z,max-page-size=16384",
+    "-Wl,--build-id=none",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+];
+
+fn compile_freestanding_pie(
+    cc: &str,
+    extra_flags: &[&str],
+    inputs: &[&Path],
+    out_path: &Path,
+    label: &str,
+) {
+    let status = Command::new(cc)
+        .args(FREESTANDING_PIE_FLAGS)
+        .args(extra_flags)
+        .args(inputs)
+        .arg("-o")
+        .arg(out_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {cc} for {label}: {e}"));
+    assert!(
+        status.status.success(),
+        "compiling {label} failed:\n{}{}",
+        stdout(&status),
+        stderr(&status)
+    );
+}
+
+fn build_native_guest_helper(cc: &str, out_path: &Path) {
+    let native_guest_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/kernel/native_guest");
+    let guest_c = native_guest_dir.join("guest.c");
+    let guest_s = native_guest_dir.join("guest_asm.S");
+    compile_freestanding_pie(
+        cc,
+        &["-mno-outline-atomics", "-fno-jump-tables"],
+        &[&guest_c, &guest_s],
+        out_path,
+        "native guest helper",
+    );
+}
+
+fn create_empty_rootfs_tar(empty_dir: &Path, tar_path: &Path) {
+    let _ = std::fs::remove_dir_all(empty_dir);
+    let _ = std::fs::remove_file(tar_path);
+    std::fs::create_dir_all(empty_dir).unwrap();
+    let tar = Command::new("tar")
+        .args(["-czf"])
+        .arg(tar_path)
+        .args(["-C"])
+        .arg(empty_dir)
+        .arg(".")
+        .status()
+        .expect("tar failed");
+    assert!(tar.success());
+}
+
+#[test]
+fn tier3_native_exec_runs_below_256gib_with_getpid_and_fork() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_native_exec_runs_below_256gib_with_getpid_and_fork: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest.so");
+    let (_, guest_src_base) = output("tier3_native_probe");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_native_probe_bin");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+
+static inline long sc5(long nr, long a0, long a1, long a2, long a3, long a4) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+                     : "memory", "cc");
+    return x0;
+}
+
+static char *put_str(char *p, const char *s) {
+    while (*s) *p++ = *s++;
+    return p;
+}
+
+static char *put_hex(char *p, u64 v) {
+    *p++ = '0';
+    *p++ = 'x';
+    int started = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        int d = (int)((v >> shift) & 0xf);
+        if (d != 0 || started || shift == 0) {
+            started = 1;
+            *p++ = (char)(d < 10 ? ('0' + d) : ('a' + d - 10));
+        }
+    }
+    return p;
+}
+
+static char *put_dec(char *p, long v) {
+    if (v < 0) {
+        *p++ = '-';
+        v = -v;
+    }
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0);
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+
+static void write_all(const char *buf, long len) {
+    long off = 0;
+    while (off < len) {
+        long r = sc5(64, 1, (long)(buf + off), len - off, 0, 0);
+        if (r <= 0) break;
+        off += r;
+    }
+}
+
+static void emit_line(const char *role, u64 pc, u64 sp, long pid, const char *k4, long v4) {
+    char buf[192];
+    char *p = buf;
+    p = put_str(p, role);
+    p = put_str(p, " pc=");
+    p = put_hex(p, pc);
+    p = put_str(p, " sp=");
+    p = put_hex(p, sp);
+    p = put_str(p, " pid=");
+    p = put_dec(p, pid);
+    p = put_str(p, k4);
+    p = put_dec(p, v4);
+    *p++ = '\n';
+    write_all(buf, (long)(p - buf));
+}
+
+__attribute__((noreturn)) void _start(void) {
+    volatile u64 parent_sp_anchor = 0;
+    u64 parent_pc = (u64)(void *)&_start;
+    u64 parent_sp = (u64)(void *)&parent_sp_anchor;
+    long parent_pid = sc5(172, 0, 0, 0, 0, 0); /* SYS_getpid */
+
+    /* Linux aarch64 fork via SYS_clone(SIGCHLD, 0, 0, 0, 0). */
+    long child = sc5(220, 17, 0, 0, 0, 0);
+    if (child < 0) {
+        sc5(94, 10, 0, 0, 0, 0);
+    }
+    if (child == 0) {
+        volatile u64 child_sp_anchor = 0;
+        u64 child_pc = (u64)(void *)&_start;
+        u64 child_sp = (u64)(void *)&child_sp_anchor;
+        long pid = sc5(172, 0, 0, 0, 0, 0);  /* SYS_getpid */
+        long ppid = sc5(173, 0, 0, 0, 0, 0); /* SYS_getppid */
+        emit_line("child", child_pc, child_sp, pid, " ppid=", ppid);
+        sc5(94, 42, 0, 0, 0, 0); /* SYS_exit_group(42) */
+        __builtin_unreachable();
+    }
+
+    int wstatus = 0;
+    long waited = sc5(260, child, (long)&wstatus, 0, 0, 0); /* SYS_wait4 */
+    if (waited != child || wstatus != (42 << 8)) {
+        sc5(94, 11, 0, 0, 0, 0);
+    }
+
+    emit_line("parent", parent_pc, parent_sp, parent_pid, " child=", child);
+    sc5(94, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 probe guest",
+    );
+
+    const NATIVE_VA_LIMIT: u64 = 0x40_0000_0000; // 256 GiB
+
+    let parse_u64 = |line: &str, key: &str| -> u64 {
+        let token = line
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in line: {line}"));
+        if let Some(hex) = token.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16)
+                .unwrap_or_else(|e| panic!("invalid hex {token} in {line}: {e}"))
+        } else {
+            token
+                .parse::<u64>()
+                .unwrap_or_else(|e| panic!("invalid int {token} in {line}: {e}"))
+        }
+    };
+    let run_tier3 = |native_exec: &str, label: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(["--tier", "3", "--native-guest"])
+            .arg(&helper_path)
+            .args(["--env", &format!("APPINE_NATIVE_EXEC={native_exec}")])
+            .arg(&guest_bin_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run appine-run --tier 3 ({label}): {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label} failed: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        out
+    };
+
+    // 1. Run natively under --tier 3 --native-guest with APPINE_NATIVE_EXEC=1.
+    let native_out = run_tier3("1", "tier 3 native run");
+    assert!(
+        !stderr(&native_out).contains("appine: internal error"),
+        "unexpected internal error in stderr: {}",
+        stderr(&native_out)
+    );
+
+    let out_str = stdout(&native_out);
+    let parent_line = out_str
+        .lines()
+        .find(|l| l.starts_with("parent "))
+        .unwrap_or_else(|| panic!("missing parent line in:\n{out_str}"));
+    let child_line = out_str
+        .lines()
+        .find(|l| l.starts_with("child "))
+        .unwrap_or_else(|| panic!("missing child line in:\n{out_str}"));
+
+    let parent_pc = parse_u64(parent_line, "pc=");
+    let parent_sp = parse_u64(parent_line, "sp=");
+    let parent_pid = parse_u64(parent_line, "pid=");
+    let waited_child = parse_u64(parent_line, "child=");
+
+    let child_pc = parse_u64(child_line, "pc=");
+    let child_sp = parse_u64(child_line, "sp=");
+    let child_pid = parse_u64(child_line, "pid=");
+    let child_ppid = parse_u64(child_line, "ppid=");
+
+    assert!(
+        parent_pc < NATIVE_VA_LIMIT && parent_sp < NATIVE_VA_LIMIT,
+        "expected native < 256 GiB VA for parent: {parent_line}"
+    );
+    assert!(
+        child_pc < NATIVE_VA_LIMIT && child_sp < NATIVE_VA_LIMIT,
+        "expected native < 256 GiB VA for child: {child_line}"
+    );
+    assert!(
+        parent_pid > 0,
+        "expected positive parent pid: {parent_line}"
+    );
+    assert!(child_pid > 0, "expected positive child pid: {child_line}");
+    assert_ne!(
+        child_pid, parent_pid,
+        "child pid must differ from parent pid"
+    );
+    assert_eq!(
+        child_pid, waited_child,
+        "child getpid must match parent fork return"
+    );
+    assert_eq!(
+        child_ppid, parent_pid,
+        "child getppid must match parent getpid"
+    );
+
+    // 2. Verify APPINE_NATIVE_EXEC=0 falls back to Tier 1 DBT (>= 256 GiB guest VA).
+    let fallback_out = run_tier3("0", "tier 3 DBT fallback");
+    let fallback_parent = stdout(&fallback_out)
+        .lines()
+        .find(|l| l.starts_with("parent "))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing parent line in fallback:\n{}",
+                stdout(&fallback_out)
+            )
+        });
+    let fallback_sp = parse_u64(fallback_parent, "sp=");
+    assert!(
+        fallback_sp >= NATIVE_VA_LIMIT,
+        "expected DBT >= 256 GiB stack when APPINE_NATIVE_EXEC=0: {fallback_parent}"
+    );
+}
+
+#[test]
+fn tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_native_fork_with_concurrent_tracked_unmap_preserves_child_maps: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_fork_race.so");
+    let (_, guest_src_base) = output("tier3_fork_race_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_fork_race_bin");
+    let (_, empty_dir) = output("tier3_fork_race_empty");
+    let (_, tar_path) = output("tier3_fork_race_empty.tar.gz");
+    let (_, store_dir) = output("tier3_fork_race_store");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+        store_dir.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+typedef unsigned int u32;
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static volatile u32 g_stop = 0;
+static volatile u32 g_done = 0;
+static volatile u32 g_iters = 0;
+static int g_fd = -1;
+static u64 g_slot_va = 0;
+
+__attribute__((noreturn)) static void worker_main(void) {
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+        /* 1. Tracked PROT_EXEC store file mapping (r-xp via ExecMemfdCache) + tracked SYS_munmap */
+        long r = sc6(222, (long)g_slot_va, 4096, 5 /* PROT_READ|PROT_EXEC */,
+                     0x12 /* MAP_PRIVATE|MAP_FIXED */, g_fd, 0);
+        if (r != (long)g_slot_va) sc6(94, 30, 0, 0, 0, 0, 0);
+        if (sc6(215, (long)g_slot_va, 4096, 0, 0, 0, 0) != 0) sc6(94, 31, 0, 0, 0, 0, 0);
+
+        /* 2. Tracked PROT_EXEC file mapping (r-xp) + anonymous MAP_FIXED overwrite (rw-p) */
+        r = sc6(222, (long)g_slot_va, 4096, 5 /* PROT_READ|PROT_EXEC */,
+                0x12 /* MAP_PRIVATE|MAP_FIXED */, g_fd, 0);
+        if (r != (long)g_slot_va) sc6(94, 32, 0, 0, 0, 0, 0);
+        r = sc6(222, (long)g_slot_va, 4096, 3 /* PROT_READ|PROT_WRITE */,
+                0x32 /* MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED */, -1, 0);
+        if (r != (long)g_slot_va) sc6(94, 33, 0, 0, 0, 0, 0);
+        if (sc6(215, (long)g_slot_va, 4096, 0, 0, 0, 0) != 0) sc6(94, 34, 0, 0, 0, 0, 0);
+        __atomic_add_fetch(&g_iters, 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_done, 1u, __ATOMIC_RELEASE);
+    sc6(93, 0, 0, 0, 0, 0, 0); /* SYS_exit */
+    __builtin_unreachable();
+}
+
+static long spawn_worker(void *stack_top) {
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    register long x0 __asm__("x0") = 0x10f00; /* CLONE_VM|FS|FILES|SIGHAND|THREAD */
+    register long x1 __asm__("x1") = (long)stack_top;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register void (*x9)(void) __asm__("x9") = worker_main;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "br x9\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x9)
+        : "memory", "cc");
+    return x0;
+}
+
+static int parse_hex_u64(const char *s, const char *end, u64 *out, const char **next) {
+    u64 v = 0;
+    int any = 0;
+    while (s < end) {
+        char c = *s;
+        u64 d;
+        if (c >= '0' && c <= '9') d = (u64)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (u64)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (u64)(c - 'A' + 10);
+        else break;
+        v = (v << 4) | d;
+        any = 1;
+        s++;
+    }
+    if (!any) return 0;
+    *out = v;
+    *next = s;
+    return 1;
+}
+
+static int line_contains(const char *line, const char *end, const char *needle) {
+    long nlen = 0;
+    while (needle[nlen]) nlen++;
+    if (nlen == 0) return 1;
+    for (const char *p = line; p + nlen <= end; p++) {
+        long i = 0;
+        while (i < nlen && p[i] == needle[i]) i++;
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int check_child_maps(u64 slot_va) {
+    long mfd = sc6(56, -100, (long)"/proc/self/maps", 0, 0, 0, 0);
+    if (mfd < 0) return 20;
+    static char buf[65536];
+    long total = 0;
+    while (total < (long)sizeof(buf) - 1) {
+        long n = sc6(63, mfd, (long)(buf + total), (long)sizeof(buf) - 1 - total, 0, 0, 0);
+        if (n <= 0) break;
+        total += n;
+    }
+    sc6(57, mfd, 0, 0, 0, 0, 0);
+    buf[total] = '\0';
+
+    const char *p = buf;
+    const char *buf_end = buf + total;
+    while (p < buf_end) {
+        const char *eol = p;
+        while (eol < buf_end && *eol != '\n') eol++;
+        u64 start = 0, end = 0;
+        const char *q = p;
+        if (parse_hex_u64(q, eol, &start, &q) && q < eol && *q == '-' &&
+            parse_hex_u64(q + 1, eol, &end, &q)) {
+            if (start <= slot_va && end > slot_va) {
+                while (q < eol && *q == ' ') q++;
+                int has_label = line_contains(p, eol, "tier3_fork_race_file.dat");
+                if (q + 4 <= eol && q[0] == 'r' && q[1] == '-' && q[2] == 'x' && q[3] == 'p') {
+                    /* File mapping at slot_va MUST keep its label in the forked child. */
+                    if (!has_label) return 21;
+                } else if (q + 4 <= eol && q[0] == 'r' && q[1] == 'w' && q[2] == '-' && q[3] == 'p') {
+                    /* Anonymous MAP_FIXED overwrite MUST NOT retain the old file label. */
+                    if (has_label) return 22;
+                }
+            }
+        }
+        p = (eol < buf_end) ? (eol + 1) : buf_end;
+    }
+    return 0;
+}
+
+__attribute__((noreturn)) void _start_c(u64 *init_sp) {
+    (void)init_sp;
+
+    long fd = sc6(56, -100, (long)"/tier3_fork_race_file.dat", 0, 0, 0, 0);
+    if (fd < 0) sc6(94, 2, 0, 0, 0, 0, 0);
+    g_fd = (int)fd;
+
+    long slot = sc6(222, 0, 4096, 0 /* PROT_NONE */,
+                    0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (slot < 0) sc6(94, 3, 0, 0, 0, 0, 0);
+    g_slot_va = (u64)slot;
+    sc6(215, slot, 4096, 0, 0, 0, 0);
+
+    long stack = sc6(222, 0, 65536, 3 /* PROT_READ|PROT_WRITE */,
+                     0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (stack < 0) sc6(94, 4, 0, 0, 0, 0, 0);
+
+    long tid = spawn_worker((void *)(stack + 65536));
+    if (tid < 0) sc6(94, 5, 0, 0, 0, 0, 0);
+
+    while (__atomic_load_n(&g_iters, __ATOMIC_ACQUIRE) < 10u) {
+        sc6(124, 0, 0, 0, 0, 0, 0); /* sched_yield */
+    }
+
+    for (int i = 0; i < 24; i++) {
+        long child = sc6(220, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (child < 0) sc6(94, 10, 0, 0, 0, 0, 0);
+        if (child == 0) {
+            int rc = check_child_maps(g_slot_va);
+            sc6(94, rc, 0, 0, 0, 0, 0);
+            __builtin_unreachable();
+        }
+        int wstatus = 0;
+        long w = sc6(260, child, (long)&wstatus, 0, 0, 0, 0);
+        if (w != child || wstatus != 0) {
+            int code = (wstatus >> 8) & 0xff;
+            sc6(94, code ? code : 11, 0, 0, 0, 0, 0);
+        }
+    }
+
+    __atomic_store_n(&g_stop, 1u, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_done, __ATOMIC_ACQUIRE)) {
+        sc6(124, 0, 0, 0, 0, 0, 0);
+    }
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+__asm__(
+    ".global _start\n"
+    "_start:\n"
+    "  mov x0, sp\n"
+    "  b _start_c\n"
+);
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &["-mno-outline-atomics"],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 fork/unmap race guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    let guest_bytes = std::fs::read(&guest_bin_path).unwrap();
+    appine_kernel::write_file(
+        &store_dir,
+        "/tier3_fork_race_bin",
+        &guest_bytes,
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+    appine_kernel::write_file(
+        &store_dir,
+        "/tier3_fork_race_file.dat",
+        &vec![0x42u8; 4096],
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&store_dir)
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=1", "/tier3_fork_race_bin"])
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run tier 3 fork/unmap race guest: {e}"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "tier 3 fork/unmap race failed (21=post-fork stripped label, 22=pre-fork stale label): stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        !stderr(&out).contains("appine: internal error"),
+        "unexpected internal error in stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_native_fault_exit_with_invalid_clear_child_tid_preserves_parent: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_sigsegv_nodefer.so");
+    let (_, guest_src_base) = output("tier3_sigsegv_nodefer_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_sigsegv_nodefer_bin");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+typedef unsigned long u64;
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static unsigned char g_child_stack[65536] __attribute__((aligned(16)));
+
+__attribute__((noreturn)) static void child_fault_main(void) {
+    /* Point clear_child_tid at an unmapped < 256 GiB address, then trigger a fatal SIGSEGV.
+     * Inside fault_handler (with SIGSEGV active), ACT_EXIT_THREAD runs safe_store_u32_guest,
+     * which requires SA_NODEFER on SIGSEGV so fault_recover_pc recovers cleanly instead of
+     * letting Linux force_sig_fault kill the shared helper process (and the parent!). */
+    sc6(96, 0x00100000L, 0, 0, 0, 0, 0); /* SYS_set_tid_address */
+    *(volatile unsigned int *)0 = 1u;
+    sc6(94, 99, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static long spawn_vm_child(void *stack_top) {
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    register long x0 __asm__("x0") = 0x100 | 17; /* CLONE_VM | SIGCHLD */
+    register long x1 __asm__("x1") = (long)stack_top;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register void (*x9)(void) __asm__("x9") = child_fault_main;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "br x9\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x9)
+        : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) void _start(void) {
+    long child = spawn_vm_child(g_child_stack + sizeof(g_child_stack));
+    if (child <= 0) {
+        sc6(94, 10, 0, 0, 0, 0, 0);
+    }
+    int wstatus = 0;
+    long waited = sc6(260, child, (long)&wstatus, 0, 0, 0, 0); /* SYS_wait4 */
+    if (waited != child) {
+        sc6(94, 11, 0, 0, 0, 0, 0);
+    }
+    if ((wstatus & 0x7f) != 11 /* SIGSEGV */) {
+        sc6(94, 12, 0, 0, 0, 0, 0);
+    }
+    const char msg[] = "parent_survived\n";
+    sc6(64, 1, (long)msg, (long)(sizeof(msg) - 1), 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 sigsegv nodefer guest",
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=1"])
+        .arg(&guest_bin_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run tier 3 sigsegv nodefer guest: {e}"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "parent died or failed after CLONE_VM child faulted with invalid clear_child_tid: stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out), "parent_survived\n");
+    assert!(
+        !stderr(&out).contains("appine: internal error"),
+        "unexpected internal error in stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn tier3_clone_without_vm_applies_child_stack_tls_and_ro_memfd() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_clone_without_vm_applies_child_stack_tls_and_ro_memfd: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_clone_stack_ro_memfd.so");
+    let (_, guest_src_base) = output("tier3_clone_stack_ro_memfd_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_clone_stack_ro_memfd_bin");
+    let (_, store_dir) = output("tier3_clone_stack_ro_memfd_store");
+    let (_, empty_dir) = output("tier3_clone_stack_ro_memfd_empty");
+    let (_, tar_base) = output("tier3_clone_stack_ro_memfd_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static unsigned char g_child_stack[65536] __attribute__((aligned(16)));
+static unsigned char g_child_tls[64] __attribute__((aligned(16)));
+
+static void child_entry(uint64_t magic) {
+    uint64_t cur_sp = 0;
+    uint64_t cur_tls = 0;
+    __asm__ volatile("mov %0, sp" : "=r"(cur_sp));
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(cur_tls));
+    uint64_t stack_lo = (uint64_t)(uintptr_t)g_child_stack;
+    uint64_t stack_hi = stack_lo + sizeof(g_child_stack);
+    if (magic != 0x123456789abcdef0ULL) sc6(94, 20, 0, 0, 0, 0, 0);
+    if (cur_sp < stack_lo || cur_sp > stack_hi) sc6(94, 21, 0, 0, 0, 0, 0);
+    if (cur_tls != (uint64_t)(uintptr_t)g_child_tls) sc6(94, 22, 0, 0, 0, 0, 0);
+    sc6(94, 42, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
+static long clone_with_stack_and_tls(void *stack_top, uint64_t tls) {
+    uint64_t *sp = (uint64_t *)stack_top;
+    sp -= 2;
+    sp[0] = (uint64_t)(uintptr_t)child_entry;
+    sp[1] = 0x123456789abcdef0ULL;
+
+    /* clone(SIGCHLD | CLONE_SETTLS, sp, 0, tls, 0) without CLONE_VM (like musl clone()) */
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    register long x0 __asm__("x0") = 17 | 0x00080000L; /* SIGCHLD | CLONE_SETTLS */
+    register long x1 __asm__("x1") = (long)sp;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = (long)tls;
+    register long x4 __asm__("x4") = 0;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "ldp x1, x0, [sp]\n"
+        "br x1\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+        : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) void _start(void) {
+    /* 1. Verify write-sealed memfd maps PROT_READ|MAP_SHARED and rejects mprotect(PROT_WRITE). */
+    const char name[] = "ro-test";
+    long mfd = sc6(279, (long)name, 2 /* MFD_ALLOW_SEALING */, 0, 0, 0, 0); /* SYS_memfd_create */
+    if (mfd < 0) sc6(94, 30, 0, 0, 0, 0, 0);
+    const char payload[] = "APPINE_SEALED";
+    if (sc6(64, mfd, (long)payload, 13, 0, 0, 0) != 13) sc6(94, 31, 0, 0, 0, 0, 0);
+    if (sc6(25, mfd, 1033 /* F_ADD_SEALS */, 0x0008 /* F_SEAL_WRITE */, 0, 0, 0) != 0) {
+        sc6(94, 32, 0, 0, 0, 0, 0);
+    }
+    long mapped = sc6(222, 0, 4096, 1 /* PROT_READ */, 1 /* MAP_SHARED */, mfd, 0); /* SYS_mmap */
+    if (mapped < 0) sc6(94, 33, 0, 0, 0, 0, 0);
+    const char *p = (const char *)(uintptr_t)mapped;
+    for (int i = 0; i < 13; i++) {
+        if (p[i] != payload[i]) sc6(94, 34, 0, 0, 0, 0, 0);
+    }
+    /* mprotect(PROT_READ | PROT_WRITE) must fail with -EACCES (-13). */
+    long mp = sc6(226, mapped, 4096, 3 /* PROT_READ|PROT_WRITE */, 0, 0, 0); /* SYS_mprotect */
+    if (mp != -13) sc6(94, 35, 0, 0, 0, 0, 0);
+
+    /* 2. Verify clone(SIGCHLD | CLONE_SETTLS, child_stack) without CLONE_VM. */
+    long child = clone_with_stack_and_tls(
+        g_child_stack + sizeof(g_child_stack),
+        (uint64_t)(uintptr_t)g_child_tls);
+    if (child <= 0) sc6(94, 10, 0, 0, 0, 0, 0);
+    int wstatus = 0;
+    if (sc6(260, child, (long)&wstatus, 0, 0, 0, 0) != child) sc6(94, 11, 0, 0, 0, 0, 0);
+    if ((wstatus & 0x7f) != 0 || ((wstatus >> 8) & 0xff) != 42) sc6(94, 12, 0, 0, 0, 0, 0);
+
+    const char ok[] = "clone_stack_tls_and_ro_memfd_ok\n";
+    sc6(64, 1, (long)ok, (long)(sizeof(ok) - 1), 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 clone stack tls ro memfd guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    let guest_bytes = std::fs::read(&guest_bin_path).unwrap();
+    appine_kernel::write_file(
+        &store_dir,
+        "/tier3_clone_stack_bin",
+        &guest_bytes,
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+        .args(["--rootfs"])
+        .arg(&store_dir)
+        .args(["--tier", "3", "--native-guest"])
+        .arg(&helper_path)
+        .args(["--env", "APPINE_NATIVE_EXEC=1", "/tier3_clone_stack_bin"])
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run tier 3 clone stack guest: {e}"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "tier3 clone(stack, tls) / ro memfd failed: stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out), "clone_stack_tls_and_ro_memfd_ok\n");
+    assert!(
+        !stderr(&out).contains("appine: internal error"),
+        "unexpected internal error in stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn tier3_large_va_cages_and_file_anon_mremap_dontunmap() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_large_va_cages_and_file_anon_mremap_dontunmap: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_va_mremap.so");
+    let (_, guest_src_base) = output("tier3_va_mremap_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_va_mremap_bin");
+    let (_, store_dir) = output("tier3_va_mremap_store");
+    let (_, empty_dir) = output("tier3_va_mremap_empty");
+    let (_, tar_base) = output("tier3_va_mremap_tar");
+    let tar_path = tar_base.with_extension("tar.gz");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+        store_dir.clone(),
+        empty_dir.clone(),
+        tar_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+__attribute__((noreturn)) void _start(void) {
+    const uint64_t gib = 1ULL << 30;
+    const uint64_t va_limit = 0x4000000000ULL;
+    const uint64_t pg = 65536ULL; /* compatible with both 4 KiB and 16 KiB hosts */
+
+    /* 1. Multi-GiB Chromium/V8/PartitionAlloc/Oilpan-style VA reservations + fragmentation. */
+    long p1 = sc6(222, 0, (long)(16ULL * gib), 0 /* PROT_NONE */, 0x4022 /* PRIVATE|ANON|NORESERVE */, -1, 0);
+    if (p1 < 0 || (uint64_t)p1 + 16ULL * gib > va_limit) sc6(94, 10, 0, 0, 0, 0, 0);
+    if (((uint64_t)p1 & (16ULL * gib - 1ULL)) != 0) sc6(94, 11, 0, 0, 0, 0, 0);
+
+    long p2 = sc6(222, 0, (long)(16ULL * gib), 0, 0x4022, -1, 0);
+    if (p2 < 0 || (uint64_t)p2 + 16ULL * gib > va_limit) sc6(94, 12, 0, 0, 0, 0, 0);
+
+    /* Interleave small pins and a large trimmed allocation to fragment cursor & g_free_va. */
+    long pin1 = sc6(222, 0, (long)pg, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (pin1 < 0) sc6(94, 13, 0, 0, 0, 0, 0);
+
+    long p3 = sc6(222, 0, (long)(20ULL * gib), 0, 0x4022, -1, 0);
+    if (p3 < 0 || (uint64_t)p3 + 20ULL * gib > va_limit) sc6(94, 14, 0, 0, 0, 0, 0);
+
+    /* Free part of p3 to exercise coalescing, then request 32 GiB - pg (matching Oilpan
+     * CagedHeap) while pins and other pools remain mapped. */
+    if (sc6(215, p3, (long)(4ULL * gib), 0, 0, 0, 0) != 0) sc6(94, 15, 0, 0, 0, 0, 0);
+    long p4 = sc6(222, 0, (long)(16ULL * gib), 0, 0x4022, -1, 0);
+    if (p4 < 0 || (uint64_t)p4 + 16ULL * gib > va_limit) sc6(94, 16, 0, 0, 0, 0, 0);
+
+    long oilpan = sc6(222, 0, (long)(32ULL * gib - pg), 0, 0x4022, -1, 0);
+    if (oilpan < 0 || (uint64_t)oilpan + (32ULL * gib - pg) > va_limit) sc6(94, 17, 0, 0, 0, 0, 0);
+
+    /* 2. MREMAP_DONTUNMAP on VA_FLAG_FILE_ANON (private PROT_EXEC file mapping):
+     *    must preserve old_addr intact AND duplicate executable code to dst. */
+    const char path[] = "/code.bin";
+    long fd = sc6(56 /* SYS_openat */, -100 /* AT_FDCWD */, (long)path, 0 /* O_RDONLY */, 0, 0, 0);
+    if (fd < 0) sc6(94, 20, 0, 0, 0, 0, 0);
+    long code_src = sc6(222, 0, (long)pg, 5 /* PROT_READ|PROT_EXEC */, 2 /* MAP_PRIVATE */, fd, 0);
+    sc6(57 /* SYS_close */, fd, 0, 0, 0, 0, 0);
+    if (code_src < 0) sc6(94, 21, 0, 0, 0, 0, 0);
+
+    long code_dst_res = sc6(222, 0, (long)pg, 0 /* PROT_NONE */, 0x22, -1, 0);
+    if (code_dst_res < 0) sc6(94, 22, 0, 0, 0, 0, 0);
+
+    /* MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP = 7 */
+    /* Overlapping MREMAP_FIXED must be rejected with -EINVAL (-22). */
+    if (sc6(216 /* SYS_mremap */, code_src, (long)pg, (long)pg, 7, code_src, 0) != -22) {
+        sc6(94, 26, 0, 0, 0, 0, 0);
+    }
+    long remapped = sc6(216 /* SYS_mremap */, code_src, (long)pg, (long)pg, 7, code_dst_res, 0);
+    if (remapped != code_dst_res) sc6(94, 23, 0, 0, 0, 0, 0);
+
+    uint64_t w_old = *(volatile uint64_t *)(uintptr_t)code_src;
+    uint64_t w_new = *(volatile uint64_t *)(uintptr_t)remapped;
+    if (w_old == 0 || w_old != w_new) sc6(94, 24, 0, 0, 0, 0, 0);
+    int (*fn_old)(void) = (int (*)(void))(uintptr_t)code_src;
+    int (*fn_new)(void) = (int (*)(void))(uintptr_t)remapped;
+    if (fn_old() != 42 || fn_new() != 42) sc6(94, 25, 0, 0, 0, 0, 0);
+
+    /* Non-fixed MREMAP_MAYMOVE | MREMAP_DONTUNMAP = 5 must also preserve old_addr and execute. */
+    long remapped2 = sc6(216, code_src, (long)pg, (long)pg, 5, 0, 0);
+    if (remapped2 < 0 || remapped2 == code_src) sc6(94, 27, 0, 0, 0, 0, 0);
+    if (*(volatile uint64_t *)(uintptr_t)code_src != w_old) sc6(94, 28, 0, 0, 0, 0, 0);
+    int (*fn_new2)(void) = (int (*)(void))(uintptr_t)remapped2;
+    if (fn_new2() != 42) sc6(94, 29, 0, 0, 0, 0, 0);
+
+    /* 3. Genuine anonymous MREMAP_DONTUNMAP must still move pages and zero-fill old_addr. */
+    long anon_src = sc6(222, 0, (long)pg, 3 /* RW */, 0x22, -1, 0);
+    long anon_dst_res = sc6(222, 0, (long)pg, 0, 0x22, -1, 0);
+    if (anon_src < 0 || anon_dst_res < 0) sc6(94, 30, 0, 0, 0, 0, 0);
+    *(volatile uint64_t *)(uintptr_t)anon_src = 0xfeedfacecafebeefULL;
+    long anon_remapped = sc6(216, anon_src, (long)pg, (long)pg, 7, anon_dst_res, 0);
+    if (anon_remapped != anon_dst_res) sc6(94, 31, 0, 0, 0, 0, 0);
+    if (*(volatile uint64_t *)(uintptr_t)anon_remapped != 0xfeedfacecafebeefULL) {
+        sc6(94, 32, 0, 0, 0, 0, 0);
+    }
+    if (*(volatile uint64_t *)(uintptr_t)anon_src != 0) sc6(94, 33, 0, 0, 0, 0, 0);
+
+    const char ok[] = "va_cages_and_mremap_dontunmap_ok\n";
+    sc6(64, 1, (long)ok, (long)(sizeof(ok) - 1), 0, 0, 0);
+    sc6(94, 0, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+"#;
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &[],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier 3 va cages and mremap guest",
+    );
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
+    appine_kernel::import_rootfs(&store_dir, &tar_path).unwrap();
+    let guest_bytes = std::fs::read(&guest_bin_path).unwrap();
+    appine_kernel::write_file(
+        &store_dir,
+        "/tier3_va_mremap_bin",
+        &guest_bytes,
+        0o755,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+    // Write a 64 KiB file containing ARM64 `mov w0, #42; ret` (0x52800540, 0xd65f03c0).
+    let mut code_file = vec![0u8; 65536];
+    code_file[0..4].copy_from_slice(&0x5280_0540u32.to_le_bytes());
+    code_file[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+    appine_kernel::write_file(&store_dir, "/code.bin", &code_file, 0o755, true, 0, 0).unwrap();
+
+    // Run both with default Fast-SVC and with APPINE_NATIVE_FAST_SVC=0 (which exercises
+    // BOOT_MAP_FLAG_DIRECT / BOOT_MAP_FLAG_EXEC_MEMFD zero-copy boot segment mapping).
+    for fast_svc in ["1", "0"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(["--rootfs"])
+            .arg(&store_dir)
+            .args(["--tier", "3", "--native-guest"])
+            .arg(&helper_path)
+            .args([
+                "--env",
+                "APPINE_NATIVE_EXEC=1",
+                "--env",
+                &format!("APPINE_NATIVE_FAST_SVC={fast_svc}"),
+                "/tier3_va_mremap_bin",
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run tier 3 va/mremap guest: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tier3 va/mremap (fast_svc={fast_svc}) failed: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "va_cages_and_mremap_dontunmap_ok\n");
+        assert!(
+            !stderr(&out).contains("appine: internal error"),
+            "unexpected internal error in stderr: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn tier3_blocking_kick_races_and_local_mincore_msync() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!(
+            "skipping tier3_blocking_kick_races_and_local_mincore_msync: no C compiler found"
+        );
+        return;
+    };
+
+    let (_, helper_path) = output("libappine_native_guest_kick_race.so");
+    let (_, guest_src_base) = output("tier3_kick_race_guest");
+    let guest_src_path = guest_src_base.with_extension("c");
+    let (_, guest_bin_path) = output("tier3_kick_race_bin");
+    let _cleanup = TempPaths(vec![
+        helper_path.clone(),
+        guest_src_path.clone(),
+        guest_bin_path.clone(),
+    ]);
+
+    build_native_guest_helper(&cc, &helper_path);
+
+    const GUEST_SRC: &str = r#"
+#include <stdint.h>
+
+static inline long sc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+static long spawn_thread(void *stack_top, void (*fn)(void *), void *arg) {
+    /* CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD */
+    unsigned long flags = 0x00010f00UL;
+    unsigned long sp = ((unsigned long)stack_top & ~15UL) - 16UL;
+    ((unsigned long *)sp)[0] = (unsigned long)fn;
+    ((unsigned long *)sp)[1] = (unsigned long)arg;
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)sp;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register long x8 __asm__("x8") = 220; /* SYS_clone */
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "ldp x9, x0, [sp], #16\n"
+        "blr x9\n"
+        "mov x8, #93\n"
+        "mov x0, #0\n"
+        "svc #0\n"
+        "1:\n"
+        : "+r"(x0), "+r"(x1)
+        : "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+        : "x9", "x30", "memory", "cc");
+    return x0;
+}
+
+struct k_sigaction {
+    void (*handler)(int);
+    unsigned long flags;
+    void (*restorer)(void);
+    unsigned long mask;
+};
+
+struct k_timespec {
+    long tv_sec;
+    long tv_nsec;
+};
+
+static volatile uint32_t g_sig_count = 0;
+static volatile uint32_t g_worker_stop = 0;
+static volatile uint32_t g_futex_word = 0;
+static volatile int32_t g_worker_tid = 0;
+
+static void sigusr1_handler(int sig) {
+    (void)sig;
+    __atomic_fetch_add(&g_sig_count, 1u, __ATOMIC_RELAXED);
+}
+
+static void sig_worker(void *arg) {
+    (void)arg;
+    __atomic_store_n(&g_worker_tid, (int32_t)sc6(178, 0, 0, 0, 0, 0, 0), __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_worker_stop, __ATOMIC_ACQUIRE) == 0) {
+        /* Unbounded FUTEX_WAIT_PRIVATE: interrupted by SIGUSR1 with SA_RESTART, or woken on stop */
+        sc6(98, (long)&g_futex_word, 128 /* FUTEX_WAIT_PRIVATE */, 0, 0, 0, 0);
+    }
+    sc6(93 /* SYS_exit */, 0, 0, 0, 0, 0, 0);
+}
+
+static void park_futex_worker(void *arg) {
+    volatile uint32_t *ready = (volatile uint32_t *)arg;
+    static uint32_t never_woken = 0;
+    __atomic_fetch_add(ready, 1u, __ATOMIC_RELEASE);
+    for (;;) {
+        sc6(98, (long)&never_woken, 128 /* FUTEX_WAIT_PRIVATE */, 0, 0, 0, 0);
+    }
+}
+
+static void park_sleep_worker(void *arg) {
+    volatile uint32_t *ready = (volatile uint32_t *)arg;
+    struct k_timespec ts = { 60, 0 };
+    __atomic_fetch_add(ready, 1u, __ATOMIC_RELEASE);
+    for (;;) {
+        sc6(101 /* SYS_nanosleep */, (long)&ts, 0, 0, 0, 0, 0);
+    }
+}
+
+static uint8_t g_stack0[65536] __attribute__((aligned(16)));
+static uint8_t g_stack1[65536] __attribute__((aligned(16)));
+
+static void fail(int code) {
+    sc6(94, code, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+void _start(void) {
+    /* 1. Hammer SIGUSR1 (SA_RESTART) against a thread looping in unbounded FUTEX_WAIT_PRIVATE. */
+    struct k_sigaction sa;
+    sa.handler = sigusr1_handler;
+    sa.flags = 0x10000000UL; /* SA_RESTART */
+    sa.restorer = 0;
+    sa.mask = 0;
+    if (sc6(134 /* SYS_rt_sigaction */, 10 /* SIGUSR1 */, (long)&sa, 0, 8, 0, 0) != 0) {
+        fail(10);
+    }
+
+    long pid = sc6(172 /* SYS_getpid */, 0, 0, 0, 0, 0, 0);
+    if (spawn_thread(g_stack0 + sizeof(g_stack0), sig_worker, 0) <= 0) {
+        fail(11);
+    }
+    int32_t wtid = 0;
+    while ((wtid = __atomic_load_n(&g_worker_tid, __ATOMIC_ACQUIRE)) == 0) {
+        sc6(124 /* SYS_sched_yield */, 0, 0, 0, 0, 0, 0);
+    }
+    for (int i = 0; i < 60; i++) {
+        uint32_t before = __atomic_load_n(&g_sig_count, __ATOMIC_ACQUIRE);
+        if (sc6(131 /* SYS_tgkill */, pid, wtid, 10 /* SIGUSR1 */, 0, 0, 0) != 0) {
+            fail(12);
+        }
+        while (__atomic_load_n(&g_sig_count, __ATOMIC_ACQUIRE) == before) {
+            sc6(124 /* SYS_sched_yield */, 0, 0, 0, 0, 0, 0);
+        }
+    }
+    __atomic_store_n(&g_worker_stop, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_futex_word, 1u, __ATOMIC_RELEASE);
+    sc6(98, (long)&g_futex_word, 129 /* FUTEX_WAKE_PRIVATE */, 1, 0, 0, 0);
+
+    /* 2. Repeatedly fork children that spawn threads racing into unbounded FUTEX_WAIT_PRIVATE and
+     *    nanosleep, then immediately exit_group(0) — matching Go/runc teardown. */
+    for (int iter = 0; iter < 30; iter++) {
+        long child = sc6(220 /* SYS_clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (child < 0) fail(20);
+        if (child == 0) {
+            static volatile uint32_t ready = 0;
+            ready = 0;
+            if (spawn_thread(g_stack0 + sizeof(g_stack0), park_futex_worker, (void *)&ready) <= 0) {
+                fail(21);
+            }
+            if (spawn_thread(g_stack1 + sizeof(g_stack1), park_sleep_worker, (void *)&ready) <= 0) {
+                fail(22);
+            }
+            /* Alternate waiting for both workers vs exiting immediately mid-startup/mid-entry. */
+            if ((iter & 1) == 0) {
+                while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < 2u) {
+                    sc6(124 /* SYS_sched_yield */, 0, 0, 0, 0, 0, 0);
+                }
+            }
+            sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+        }
+        int status = -1;
+        long w = sc6(260 /* SYS_wait4 */, child, (long)&status, 0, 0, 0, 0);
+        if (w != child || status != 0) {
+            fail(23);
+        }
+    }
+
+    /* 3. Verify helper-local mincore(232) and msync(227) on anon guest memory and boundary checks. */
+    long page = sc6(222 /* SYS_mmap */, 0, 16384, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if (page < 0 || (unsigned long)page >= (1UL << 38)) fail(30);
+    *(volatile uint32_t *)page = 0x12345678u;
+    uint8_t vec[4] = { 0xaa, 0xaa, 0xaa, 0xaa };
+    if (sc6(232 /* SYS_mincore */, page, 4096, (long)vec, 0, 0, 0) != 0) fail(31);
+    if ((vec[0] & 1u) != 1u) fail(32);
+    /* Zero-length mincore succeeds; unaligned addr returns -EINVAL. */
+    if (sc6(232, page, 0, 0, 0, 0, 0) != 0) fail(33);
+    if (sc6(232, page + 1, 4096, (long)vec, 0, 0, 0) != -22 /* -EINVAL */) fail(34);
+    /* Probing >= 256 GiB or helper SIGRET_STUB_VA (0x3ff8000000) must fail with -ENOMEM. */
+    if (sc6(232, (long)(1UL << 38), 4096, (long)vec, 0, 0, 0) != -12 /* -ENOMEM */) fail(35);
+    if (sc6(232, (long)0x3ff8000000UL, 4096, (long)vec, 0, 0, 0) != -12 /* -ENOMEM */) fail(36);
+    /* Output vec >= 256 GiB must fail with -EFAULT. */
+    if (sc6(232, page, 4096, (long)(1UL << 38), 0, 0, 0) != -14 /* -EFAULT */) fail(37);
+    /* msync(MS_SYNC) on mapped page succeeds; MS_ASYNC|MS_SYNC returns -EINVAL; >= 256 GiB or
+     * helper SIGRET_STUB_VA returns -ENOMEM. */
+    if (sc6(227 /* SYS_msync */, page, 4096, 4 /* MS_SYNC */, 0, 0, 0) != 0) fail(38);
+    if (sc6(227, page, 4096, 5 /* MS_ASYNC|MS_SYNC */, 0, 0, 0) != -22 /* -EINVAL */) fail(39);
+    if (sc6(227, (long)(1UL << 38), 4096, 4, 0, 0, 0) != -12 /* -ENOMEM */) fail(40);
+    if (sc6(227, (long)0x3ff8000000UL, 4096, 4, 0, 0, 0) != -12 /* -ENOMEM */) fail(41);
+    if (sc6(215 /* SYS_munmap */, page, 16384, 0, 0, 0, 0) != 0) fail(42);
+    /* Unmapped guest page returns -ENOMEM. */
+    if (sc6(232, page, 4096, (long)vec, 0, 0, 0) != -12 /* -ENOMEM */) fail(43);
+
+    static const char ok[] = "kick_and_exit_group_ok\n";
+    sc6(64 /* SYS_write */, 1, (long)ok, sizeof(ok) - 1, 0, 0, 0);
+    sc6(94 /* SYS_exit_group */, 0, 0, 0, 0, 0, 0);
+}
+"#;
+
+    std::fs::write(&guest_src_path, GUEST_SRC).unwrap();
+    compile_freestanding_pie(
+        &cc,
+        &["-mno-outline-atomics"],
+        &[&guest_src_path],
+        &guest_bin_path,
+        "tier3 kick race guest",
+    );
+
+    for fast_svc in ["1", "0"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
+            .args(["--tier", "3", "--native-guest"])
+            .arg(&helper_path)
+            .args([
+                "--env",
+                "APPINE_NATIVE_EXEC=1",
+                "--env",
+                &format!("APPINE_NATIVE_FAST_SVC={fast_svc}"),
+            ])
+            .arg(&guest_bin_path)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run tier3 kick race guest: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tier3 kick race (fast_svc={fast_svc}) failed: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "kick_and_exit_group_ok\n");
+        assert!(
+            !stderr(&out).contains("appine: internal error"),
+            "unexpected internal error in stderr: {}",
+            stderr(&out)
+        );
+    }
 }
 
 #[test]
@@ -120,26 +1503,10 @@ fn threads_signals_and_fork() {
 #[test]
 fn thread_churn_keeps_the_host_heap_intact() {
     // 4 processes, each with 4 threads that keep creating and joining short-lived threads for 5
-    // seconds: an exiting thread dropping an Rc weak reference outside the BKL corrupts the host
-    // heap, and Appine exits with SIGABRT (tests/guest/churn.c)
-    let Some(program) = build_c_guest("churn") else {
-        return;
-    };
-    for tier in TIERS {
-        let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
-            .args(["--tier", tier])
-            .arg(&program)
-            .arg("5")
-            .output()
-            .expect("failed to run appine-run");
-        assert!(
-            out.status.success() && stdout(&out).ends_with("all ok\n"),
-            "tier {tier}: {:?} {}{}",
-            out.status,
-            stdout(&out),
-            stderr(&out)
-        );
-    }
+    // seconds inside an empty rootfs: an exiting thread dropping any shared Rc (`CURRENT`, `Vfs`,
+    // etc.) outside the BKL corrupts the host heap, and Appine exits with SIGABRT
+    // (tests/guest/churn.c)
+    run_guest_in_empty_rootfs("churn");
 }
 
 #[test]
@@ -168,7 +1535,7 @@ fn bugs_kill_only_the_guest_process() {
     let Some(program) = build_c_guest("bugs") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .env("APPINE_TEST_HOOKS", "1")
@@ -225,7 +1592,7 @@ fn clock_jumps_wake_wall_clock_waiters() {
     let Some(program) = build_c_guest("clockjump") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .env("APPINE_TEST_HOOKS", "1")
@@ -254,7 +1621,7 @@ fn host_calls_survive_kernel_bugs() {
     // afterwards. A spawn whose thread cannot start fails without leaving its process or the
     // console's session behind
     use appine_kernel::errno::Errno;
-    use appine_kernel::{ExitStatus, KillReason, Machine, MachineOptions, RunError, Stdio, Tier};
+    use appine_kernel::{ExitStatus, KillReason, Machine, MachineOptions, RunError, Stdio};
     use std::os::unix::ffi::OsStrExt;
     if !cfg!(debug_assertions) {
         return;
@@ -294,10 +1661,12 @@ fn host_calls_survive_kernel_bugs() {
         };
         (String::from_utf8(out).unwrap(), end)
     };
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in machine_tiers() {
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: None,
+            dbt_cache_dir: None,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: false,
@@ -650,7 +2019,7 @@ fn memory_limit_and_thread_limits() {
     let Some(program) = build_c_guest("limits") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier, "--memory-limit", "256M"])
             .arg(&program)
@@ -684,7 +2053,7 @@ fn main_stack_grows_up_to_rlimit_stack() {
     let Some(program) = build_c_guest("stack") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -715,7 +2084,7 @@ fn shootdowns_wait_only_for_threads_they_kicked() {
     let Some(program) = build_c_guest("cowspin") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -745,7 +2114,7 @@ fn mprotect_never_makes_copy_on_write_pages_writable() {
     let Some(program) = build_c_guest("cowprot") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -764,7 +2133,7 @@ fn ipc_timers_credentials_and_scheduling() {
     let Some(program) = build_c_guest("posix") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -793,7 +2162,7 @@ fn self_modifying_code() {
     let Some(program) = build_c_guest("jit") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier])
             .arg(&program)
@@ -828,7 +2197,7 @@ fn readv_on_host_stdin_returns_what_has_arrived() {
     let Some(program) = build_c_guest("stdinreadv") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_appine-run"))
             .args(["--tier", tier, "--no-pty"])
             .arg(&program)
@@ -872,7 +2241,7 @@ fn host_stdio_positional_io_and_interruptible_writes() {
     let Some(program) = build_c_guest("hoststdio") else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         // 1. Regular host files on stdin and stdout support pread/pwrite/preadv/pwritev.
         let (_, in_path) = output(&format!("hoststdio-in-t{tier}"));
         let (_, out_path) = output(&format!("hoststdio-out-t{tier}"));
@@ -952,7 +2321,7 @@ fn deleted_held_file_releases_share_on_close() {
         .expect("tar failed");
     assert!(tar.success());
 
-    for tier in TIERS {
+    for &tier in tiers() {
         let (_, store) = output(&format!("share-release-store-t{tier}"));
         let _ = std::fs::remove_dir_all(&store);
         appine_kernel::import_rootfs(&store, &tar_path).unwrap();
@@ -999,7 +2368,7 @@ fn run_c_guest_with(name: &str, args: &[&str], test_hooks: bool) {
     let Some(program) = build_c_guest(name) else {
         return;
     };
-    for tier in TIERS {
+    for &tier in tiers() {
         let mut run = Command::new(env!("CARGO_BIN_EXE_appine-run"));
         if test_hooks {
             run.env("APPINE_TEST_HOOKS", "1");
@@ -1037,20 +2406,10 @@ fn run_guest_in_empty_rootfs(name: &str) {
     let bytes = std::fs::read(&program).unwrap();
     let (_, empty_dir) = output(&format!("{name}-empty"));
     let (_, tar_path) = output(&format!("{name}-empty.tar.gz"));
-    let _ = std::fs::remove_dir_all(&empty_dir);
-    let _ = std::fs::remove_file(&tar_path);
-    std::fs::create_dir_all(&empty_dir).unwrap();
-    let tar = Command::new("tar")
-        .args(["-czf"])
-        .arg(&tar_path)
-        .args(["-C"])
-        .arg(&empty_dir)
-        .arg(".")
-        .status()
-        .expect("tar failed");
-    assert!(tar.success());
+    let _cleanup = TempPaths(vec![empty_dir.clone(), tar_path.clone()]);
+    create_empty_rootfs_tar(&empty_dir, &tar_path);
     let guest_path = format!("/{name}");
-    for tier in TIERS {
+    for &tier in tiers() {
         let (_, store) = output(&format!("{name}-store-t{tier}"));
         let _ = std::fs::remove_dir_all(&store);
         appine_kernel::import_rootfs(&store, &tar_path).unwrap();
@@ -1081,8 +2440,6 @@ fn run_guest_in_empty_rootfs(name: &str) {
             stderr(&out)
         );
     }
-    let _ = std::fs::remove_dir_all(&empty_dir);
-    let _ = std::fs::remove_file(&tar_path);
 }
 
 #[test]
@@ -1118,15 +2475,17 @@ fn sig_ptrace_tty_regressions() {
 #[test]
 fn sig_ptrace_tty_console_write_after_end() {
     use appine_kernel::errno::Errno;
-    use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio, Tier};
+    use appine_kernel::{ExitStatus, Machine, MachineOptions, Stdio};
     use std::os::unix::ffi::OsStrExt;
 
     let hello = build_guest("hello");
     let path = hello.as_os_str().as_bytes().to_vec();
-    for tier in [Tier::Interpreter, Tier::Dbt] {
+    for &tier in machine_tiers() {
         let machine = Machine::start(&MachineOptions {
             tier,
+            native_guest: None,
             rootfs: None,
+            dbt_cache_dir: None,
             memory_limit: None,
             low_port_offset: None,
             always_map_low_ports: false,
@@ -1267,7 +2626,7 @@ fn doomed_elf_fails_to_spawn() {
 /// Runs a guest program once under each tier, returning (tier, output).
 fn run(name: &str, args: &[&str]) -> Vec<(&'static str, Output)> {
     let program = build_guest(name);
-    TIERS
+    tiers()
         .iter()
         .map(|&tier| {
             let out = Command::new(env!("CARGO_BIN_EXE_appine-run"))
@@ -1279,6 +2638,23 @@ fn run(name: &str, args: &[&str]) -> Vec<(&'static str, Output)> {
             (tier, out)
         })
         .collect()
+}
+
+fn find_c_compiler() -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(cc) = std::env::var("CC")
+        && !cc.is_empty()
+    {
+        candidates.push(cc);
+    }
+    candidates.push("cc".into());
+    candidates.push("clang".into());
+    candidates.into_iter().find(|cc| {
+        Command::new(cc)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }
 
 fn build_guest(name: &str) -> PathBuf {

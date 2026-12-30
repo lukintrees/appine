@@ -1037,6 +1037,8 @@ fn validate_and_prewarm_validated_source_round_trip() {
         let other_regs = match regs {
             DbtRegs::Default => DbtRegs::Go,
             DbtRegs::Go => DbtRegs::Default,
+            DbtRegs::DefaultArena => DbtRegs::GoArena,
+            DbtRegs::GoArena => DbtRegs::DefaultArena,
         };
         trim_dbt_pool();
         let mut dbt = Dbt::with_regs(regs).unwrap();
@@ -5037,6 +5039,929 @@ fn writable_exec_pages_skip_anon_template_arena() {
     assert_eq!(dbt2.run(&mut cpu), Exit::Svc { imm: 0 });
     assert_eq!(cpu.state().x[0], 45);
     assert_eq!(appine_engine::dbt_template_stats(), (anon_rx, stores_rx));
+
+    trim_dbt_pool();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_arena_templates_disk_export_validate_merge_and_fault_recovery() {
+    use appine_engine::{MappedTemplateImport, UnshareResult, import_dbt_mapped_templates};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+
+    if !Dbt::is_supported()
+        || !run_isolated_disk_test(
+            "disk::direct_arena_templates_disk_export_validate_merge_and_fault_recovery",
+        )
+    {
+        return;
+    }
+    appine_engine::install_fault_guard();
+    trim_dbt_pool();
+
+    // Two distinct 4 GiB arena windows at different host bases prove position-independent
+    // template/disk sharing and fault recovery across arenas.
+    let arena1 = DirectArenaReservation::reserve_sized(4 << 30);
+    let arena2 = DirectArenaReservation::reserve_sized(4 << 30);
+    assert_ne!(arena1.base, arena2.base);
+
+    const DATA_GVA: u64 = 0x10_0000;
+    const DATA_PAGE2: u64 = DATA_GVA + PAGE_SIZE;
+    const CODE_BASE: u64 = 0x40_0000;
+    const CODE_PAGE1: u64 = CODE_BASE + PAGE_SIZE;
+    const CODE_FAR_PAGE: u64 = CODE_BASE + 0x41_000; // > 256 KiB from CODE_BASE -> EXT=1 fault
+    const SRC_LEN: u64 = 0x42_000;
+    const FG_CODE: u64 = 0x50_0000;
+
+    // Offsets of the 8 test blocks inside CODE_BASE..CODE_BASE + SRC_LEN:
+    const BLK_WB: u64 = CODE_BASE; // M_PRE load + M_POST store (compact 4 B)
+    const BLK_LDP: u64 = CODE_BASE + 0x100; // LDP Rt==Rn & LDP Rt2==Rn (compact 4 B)
+    const BLK_LOOP: u64 = CODE_BASE + 0x200; // counted fast_loop (compact 4 B fast_loop)
+    const BLK_LEAF_CALLER: u64 = CODE_BASE + 0x300; // nearby +offset leaf BL (compact 4 B)
+    const BLK_FAR_LEAF_CALLER: u64 = CODE_BASE + 0x400; // local compact 4 B + far +offset EXT 8 B
+    const BLK_STLXP: u64 = CODE_BASE + 0x500; // ldaxp compact 4 B + stlxp borrow_mask EXT 8 B
+    const NEG_LEAF_CALLEE: u64 = CODE_BASE + 0x600; // target of nearby & far negative leaf BL
+    const LEAF_CALLEE: u64 = CODE_PAGE1;
+    const BLK_NEG_LEAF_CALLER: u64 = CODE_PAGE1 + 0x100; // nearby -offset leaf BL (compact 4 B)
+    const FAR_LEAF_CALLEE: u64 = CODE_FAR_PAGE;
+    const BLK_NEG_FAR_CALLER: u64 = CODE_FAR_PAGE + 0x100; // far -offset leaf BL (EXT 8 B)
+
+    let mut code0 = Box::new(Page([0; 4096]));
+    let mut code1 = Box::new(Page([0; 4096]));
+    let mut code_far = Box::new(Page([0; 4096]));
+    let mut fg_code = Box::new(Page([0; 4096]));
+
+    // Block A (M_PRE load + M_POST store):
+    //   ldr x2, [x0, #16]!   ; 0xf841_0c02
+    //   str x3, [x1], #16    ; 0xf801_0423
+    //   svc #0
+    write_page_words(&mut code0, 0x000, &[0xf841_0c02, 0xf801_0423, SVC]);
+
+    // Block B (LDP destination aliasing Rn):
+    //   ldp x0, x2, [x0, #0] ; 0xa940_0800 (Rt == Rn)
+    //   ldp x4, x1, [x1, #0] ; 0xa940_0424 (Rt2 == Rn)
+    //   svc #0
+    write_page_words(&mut code0, 0x100, &[0xa940_0800, 0xa940_0424, SVC]);
+
+    // Block C (counted fast_loop summing 64-bit words across DATA_GVA -> DATA_PAGE2):
+    //   ldr x2, [x0], #8     ; 0xf840_8402
+    //   add x3, x3, x2       ; 0x8b02_0063
+    //   subs x1, x1, #1      ; 0xf100_0421
+    //   b.ne -12             ; 0x54ff_ffa1
+    //   svc #0
+    write_page_words(
+        &mut code0,
+        0x200,
+        &[0xf840_8402, 0x8b02_0063, 0xf100_0421, 0x54ff_ffa1, SVC],
+    );
+
+    // Block D (caller on page 0 inlining nearby positive-offset leaf callee at CODE_PAGE1):
+    //   bl +(0x1000 - 0x300) = bl +0xd00 (0x340 words -> 0x9400_0340)
+    //   add x2, x2, #1       ; 0x9100_0442
+    //   svc #0
+    write_page_words(&mut code0, 0x300, &[0x9400_0340, 0x9100_0442, SVC]);
+    // Leaf callee at CODE_PAGE1:
+    //   ldr x2, [x0, #0]     ; 0xf940_0002 (faults at LEAF_CALLEE!)
+    //   add x2, x2, #7       ; 0x9100_1c42
+    //   ret                  ; 0xd65f_03c0
+    write_page_words(&mut code1, 0x000, &[0xf940_0002, 0x9100_1c42, RET]);
+
+    // Block E (mixed compact 4 B local load + extended 8 B far positive leaf BL > +256 KiB):
+    //   ldr x6, [x1, #0]     ; 0xf940_0026 (compact 4 B: rel_pc_words = 0)
+    //   bl +(0x41000 - 0x404) = bl +0x102ff words -> 0x9401_02ff
+    //   add x2, x2, x6       ; 0x8b06_0042
+    //   svc #0
+    write_page_words(
+        &mut code0,
+        0x400,
+        &[0xf940_0026, 0x9401_02ff, 0x8b06_0042, SVC],
+    );
+    // Far leaf callee at CODE_FAR_PAGE:
+    //   ldr x2, [x0, #0]     ; 0xf940_0002 (extended 8 B: rel_pc_words = +66304 > 65535)
+    //   add x2, x2, #11      ; 0x9100_2c42
+    //   ret                  ; 0xd65f_03c0
+    write_page_words(&mut code_far, 0x000, &[0xf940_0002, 0x9100_2c42, RET]);
+
+    // Block F (16-byte exclusive pair: compact 4 B ldaxp + extended 8 B borrow_mask != 0 stlxp):
+    //   ldaxp x2, x3, [x0]   ; 0xc87f_8c02 (compact 4 B: borrow_mask = 0)
+    //   add x2, x2, #1       ; 0x9100_0442
+    //   stlxp w5, x2, x3, [x0] ; 0xc825_8c02 (extended 8 B: borrow_mask != 0)
+    //   svc #0
+    write_page_words(
+        &mut code0,
+        0x500,
+        &[0xc87f_8c02, 0x9100_0442, 0xc825_8c02, SVC],
+    );
+
+    // Negative leaf callee at CODE_BASE + 0x600:
+    //   ldr x2, [x0, #0]     ; 0xf940_0002
+    //   add x2, x2, #9       ; 0x9100_2442
+    //   ret                  ; 0xd65f_03c0
+    write_page_words(&mut code0, 0x600, &[0xf940_0002, 0x9100_2442, RET]);
+
+    // Block G (nearby negative leaf BL: -0x2c0 = -704 words -> compact 4 B signed 17-bit):
+    //   bl -(0x1100 - 0x600) = bl -0x2c0 words -> 0x97ff_fd40
+    //   add x2, x2, #2       ; 0x9100_0842
+    //   svc #0
+    write_page_words(&mut code1, 0x100, &[0x97ff_fd40, 0x9100_0842, SVC]);
+
+    // Block H (far negative leaf BL: -0x102c0 = -66240 words < -65536 -> extended 8 B):
+    //   bl -(0x41100 - 0x600) = bl -0x102c0 words -> 0x97fe_fd40
+    //   add x2, x2, #3       ; 0x9100_0c42
+    //   svc #0
+    write_page_words(&mut code_far, 0x100, &[0x97fe_fd40, 0x9100_0c42, SVC]);
+
+    // Separate foreground code page with 64 distinct Direct Arena faulting blocks for concurrency.
+    for i in 0..64usize {
+        // ldr x2, [x0, #0]; add x2, x2, #1; svc #0
+        write_page_words(&mut fg_code, i * 16, &[0xf940_0002, 0x9100_0442, SVC]);
+    }
+
+    let memfd = SharedMemfd::new(c"da-disk-test", 2);
+    unsafe {
+        let p0 = memfd.page_ptr(0).cast::<u64>();
+        for i in 0..512usize {
+            p0.add(i).write(1 + i as u64);
+        }
+        p0.add(2).write(0xdead_beef_cafe_1111); // [DATA_GVA + 16]
+        p0.add(4).write(0x1111_2222_3333_4444); // [DATA_GVA + 32]
+        p0.add(5).write(0x5555_6666_7777_8888); // [DATA_GVA + 40]
+        p0.add(6).write(0xaaaa_bbbb_cccc_dddd); // [DATA_GVA + 48]
+        p0.add(7).write(0x9999_8888_7777_6666); // [DATA_GVA + 56]
+        let p1 = memfd.page_ptr(1).cast::<u64>();
+        for i in 0..512usize {
+            p1.add(i).write(1000 + i as u64);
+        }
+        p1.add(0).write(0x2000);
+        p1.add(2).write(0xfeed_face_2222_3333); // [DATA_PAGE2 + 16]
+        p1.add(4).write(0x1234_0000_0000_5678); // [DATA_PAGE2 + 32]
+        p1.add(5).write(0x8765_0000_0000_4321); // [DATA_PAGE2 + 40]
+        p1.add(6).write(0x0fed_cba9_8765_4321); // [DATA_PAGE2 + 48]
+        p1.add(7).write(0x1357_9bdf_2468_ace0); // [DATA_PAGE2 + 56]
+    }
+    let expected_loop_sum: u64 = unsafe {
+        let p0 = memfd.page_ptr(0).cast::<u64>();
+        let p1 = memfd.page_ptr(1).cast::<u64>();
+        let s0 = (0..512).fold(0u64, |acc, i| acc.wrapping_add(p0.add(i).read()));
+        let s1 = (0..16).fold(0u64, |acc, i| acc.wrapping_add(p1.add(i).read()));
+        s0.wrapping_add(s1)
+    };
+
+    let mut mmu = Mmu::new();
+    unsafe {
+        mmu.map(
+            CODE_BASE,
+            NonNull::from(&mut *code0).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            CODE_PAGE1,
+            NonNull::from(&mut *code1).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            CODE_FAR_PAGE,
+            NonNull::from(&mut *code_far).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            FG_CODE,
+            NonNull::from(&mut *fg_code).cast(),
+            PAGE_SIZE,
+            prot::READ | prot::EXEC,
+        )
+        .unwrap();
+        mmu.map(
+            DATA_GVA,
+            memfd.page_non_null(0),
+            2 * PAGE_SIZE,
+            prot::READ | prot::WRITE,
+        )
+        .unwrap();
+    }
+
+    let src = DbtSource {
+        start: CODE_BASE,
+        len: SRC_LEN,
+        id: [7, 77, 0, 777, SRC_LEN],
+    };
+
+    // Helper: run all 4 blocks on `(dbt, arena)` while forcing real SIGSEGV faults on unmapped
+    // DATA_PAGE2 (checking exact architectural state preservation on fault, then mirroring and
+    // resuming to verify completion).
+    let verify_all_blocks_with_faults = |dbt: &mut Dbt, arena: &DirectArenaReservation| {
+        let mut cpu = unsafe { Cpu::new(&mmu) };
+
+        // Ensure page 0 is mirrored RW and page 1 is PROT_NONE.
+        memfd.mirror_pages(arena, DATA_GVA, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
+        arena.reset_prot_none(DATA_PAGE2, PAGE_SIZE as usize);
+
+        // --- Block A: M_PRE load faults on DATA_PAGE2 without mutating x0 ---
+        {
+            let s = cpu.state_mut();
+            s.pc = BLK_WB;
+            s.x[0] = DATA_PAGE2;
+            s.x[1] = DATA_PAGE2 + 0x100;
+            s.x[3] = 0x55aa_1122_3344_5566;
+        }
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2 + 16,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(cpu.state().pc, BLK_WB);
+        assert_eq!(
+            cpu.state().x[0],
+            DATA_PAGE2,
+            "M_PRE fault must not mutate Rn"
+        );
+        // Mirror page 1 RO so M_PRE load succeeds and M_POST store faults without mutating x1!
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ);
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2 + 0x100,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(cpu.state().pc, BLK_WB + 4);
+        assert_eq!(cpu.state().x[0], DATA_PAGE2 + 16);
+        assert_eq!(cpu.state().x[2], 0xfeed_face_2222_3333);
+        assert_eq!(
+            cpu.state().x[1],
+            DATA_PAGE2 + 0x100,
+            "M_POST store fault must not mutate Rn"
+        );
+        // Mirror page 1 RW and resume to completion.
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], DATA_PAGE2 + 0x110);
+        unsafe {
+            assert_eq!(
+                memfd.page_ptr(1).add(0x100).cast::<u64>().read(),
+                0x55aa_1122_3344_5566
+            );
+        }
+
+        // --- Block B: LDP Rt==Rn & Rt2==Rn fault without clobbering Rn ---
+        arena.reset_prot_none(DATA_PAGE2, PAGE_SIZE as usize);
+        {
+            let s = cpu.state_mut();
+            s.pc = BLK_LDP;
+            s.x[0] = DATA_PAGE2 + 32;
+            s.x[1] = DATA_PAGE2 + 48;
+            s.x[2] = 0;
+            s.x[4] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2 + 32,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(cpu.state().pc, BLK_LDP);
+        assert_eq!(
+            cpu.state().x[0],
+            DATA_PAGE2 + 32,
+            "LDP Rt==Rn fault must not clobber Rn"
+        );
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[0], 0x1234_0000_0000_5678);
+        assert_eq!(cpu.state().x[2], 0x8765_0000_0000_4321);
+        assert_eq!(cpu.state().x[4], 0x0fed_cba9_8765_4321);
+        assert_eq!(cpu.state().x[1], 0x1357_9bdf_2468_ace0);
+
+        // --- Block C: fast_loop faults mid-loop on DATA_PAGE2 and unshifts x0 cleanly ---
+        arena.reset_prot_none(DATA_PAGE2, PAGE_SIZE as usize);
+        {
+            let s = cpu.state_mut();
+            s.pc = BLK_LOOP;
+            s.x[0] = DATA_GVA;
+            s.x[1] = 512 + 16;
+            s.x[3] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(cpu.state().pc, BLK_LOOP);
+        assert_eq!(
+            cpu.state().x[0],
+            DATA_PAGE2,
+            "fast_loop fault must unshift shifted base register via arena_fast_fixups"
+        );
+        assert_eq!(cpu.state().x[1], 16);
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[1], 0);
+        assert_eq!(cpu.state().x[3], expected_loop_sum);
+
+        // --- Block D: inlined same-file leaf BL faults at callee PC via rel_pc_words ---
+        arena.reset_prot_none(DATA_PAGE2, PAGE_SIZE as usize);
+        {
+            let s = cpu.state_mut();
+            s.pc = BLK_LEAF_CALLER;
+            s.x[0] = DATA_PAGE2;
+            s.x[2] = 0;
+            s.x[30] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(
+            cpu.state().pc,
+            LEAF_CALLEE,
+            "inlined leaf BL fault must recover exact callee PC via compact rel_pc_words"
+        );
+        assert_eq!(cpu.state().x[30], BLK_LEAF_CALLER + 4);
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[2], 0x2000 + 7 + 1);
+
+        // --- Block E: mixed compact 4 B local load + extended 8 B far positive leaf BL ---
+        arena.reset_prot_none(DATA_PAGE2, PAGE_SIZE as usize);
+        {
+            let s = cpu.state_mut();
+            s.pc = BLK_FAR_LEAF_CALLER;
+            s.x[0] = DATA_PAGE2;
+            s.x[1] = DATA_GVA;
+            s.x[2] = 0;
+            s.x[6] = 0;
+            s.x[30] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(
+            cpu.state().pc,
+            FAR_LEAF_CALLEE,
+            "far positive leaf BL (> 256 KiB) must recover exact callee PC via extended 8 B fault"
+        );
+        assert_eq!(cpu.state().x[6], 1);
+        assert_eq!(cpu.state().x[30], BLK_FAR_LEAF_CALLER + 8);
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[2], 0x2000 + 11 + 1);
+
+        // --- Block F: 16-byte exclusive pair (compact ldaxp + extended borrow_mask stlxp) ---
+        unsafe {
+            memfd.page_ptr(1).add(0x200).cast::<u64>().write(0x100);
+            memfd.page_ptr(1).add(0x208).cast::<u64>().write(0x200);
+        }
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ);
+        {
+            let s = cpu.state_mut();
+            s.pc = BLK_STLXP;
+            s.x[0] = DATA_PAGE2 + 0x200;
+            s.x[1] = 0xaaaa_1111_2222_3333;
+            s.x[4] = 0xbbbb_4444_5555_6666;
+            s.x[5] = 99;
+        }
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2 + 0x200,
+                access: Access::Write,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(cpu.state().pc, BLK_STLXP + 8);
+        assert_eq!(
+            cpu.state().x[1],
+            0xaaaa_1111_2222_3333,
+            "stlxp write fault must restore borrowed x1 via extended borrow_mask"
+        );
+        assert_eq!(
+            cpu.state().x[4],
+            0xbbbb_4444_5555_6666,
+            "stlxp write fault must restore borrowed x4 via extended borrow_mask"
+        );
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[5], 0);
+        unsafe {
+            assert_eq!(memfd.page_ptr(1).add(0x200).cast::<u64>().read(), 0x101);
+            assert_eq!(memfd.page_ptr(1).add(0x208).cast::<u64>().read(), 0x200);
+        }
+
+        // --- Block G: nearby negative leaf BL (compact 4 B signed 17-bit rel_pc_words) ---
+        arena.reset_prot_none(DATA_PAGE2, PAGE_SIZE as usize);
+        {
+            let s = cpu.state_mut();
+            s.pc = BLK_NEG_LEAF_CALLER;
+            s.x[0] = DATA_PAGE2;
+            s.x[2] = 0;
+            s.x[30] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(
+            cpu.state().pc,
+            NEG_LEAF_CALLEE,
+            "nearby negative leaf BL must recover exact callee PC via signed 17-bit compact fault"
+        );
+        assert_eq!(cpu.state().x[30], BLK_NEG_LEAF_CALLER + 4);
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[2], 0x2000 + 9 + 2);
+
+        // --- Block H: far negative leaf BL (< -256 KiB -> extended 8 B rel_pc_words) ---
+        arena.reset_prot_none(DATA_PAGE2, PAGE_SIZE as usize);
+        {
+            let s = cpu.state_mut();
+            s.pc = BLK_NEG_FAR_CALLER;
+            s.x[0] = DATA_PAGE2;
+            s.x[2] = 0;
+            s.x[30] = 0;
+        }
+        assert_eq!(
+            dbt.run(&mut cpu),
+            Exit::Fault {
+                addr: DATA_PAGE2,
+                access: Access::Read,
+                kind: FaultKind::Page,
+            }
+        );
+        assert_eq!(
+            cpu.state().pc,
+            NEG_LEAF_CALLEE,
+            "far negative leaf BL (< -256 KiB) must recover exact callee PC via extended 8 B fault"
+        );
+        assert_eq!(cpu.state().x[30], BLK_NEG_FAR_CALLER + 4);
+        memfd.mirror_pages(arena, DATA_PAGE2, 1, 1, libc::PROT_READ | libc::PROT_WRITE);
+        assert_eq!(dbt.run(&mut cpu), Exit::Svc { imm: 0 });
+        assert_eq!(cpu.state().x[2], 0x2000 + 9 + 3);
+    };
+
+    for regs in [DbtRegs::DefaultArena, DbtRegs::GoArena] {
+        trim_dbt_pool();
+        let tier1_regs = match regs {
+            DbtRegs::DefaultArena => DbtRegs::Default,
+            DbtRegs::GoArena => DbtRegs::Go,
+            _ => unreachable!(),
+        };
+
+        // 1. Cold translate on arena1, verify anonymous template reuse + fault recovery on arena2.
+        let space1 = DbtSpace::new(0, regs).unwrap();
+        space1.set_immutable_sources(&[src]);
+        assert_eq!(space1.set_ro_sources(&[src]), UnshareResult::Ok);
+        let mut dbt1 = Dbt::attach(&space1, 0).unwrap();
+        assert!(unsafe { dbt1.set_arena(arena1.base, arena1.size as u64) });
+        verify_all_blocks_with_faults(&mut dbt1, &arena1);
+        assert!(
+            dbt1.stats().fast_loops >= 1,
+            "Block C must emit a fast_loop"
+        );
+        let (anon_bytes, stores) = appine_engine::dbt_template_stats();
+        assert!(anon_bytes > 0 && stores >= 4);
+
+        let space2 = DbtSpace::new(0, regs).unwrap();
+        space2.set_immutable_sources(&[src]);
+        assert_eq!(space2.set_ro_sources(&[src]), UnshareResult::Ok);
+        let mut dbt2 = Dbt::attach(&space2, 0).unwrap();
+        assert!(unsafe { dbt2.set_arena(arena2.base, arena2.size as u64) });
+        verify_all_blocks_with_faults(&mut dbt2, &arena2);
+        assert!(
+            dbt2.stats().blocks_shared >= 4,
+            "arena2 must reuse anonymous templates stored by arena1 for {regs:?}"
+        );
+
+        // 2. Export `.dbt`, validate, test merge, and test adversarial arena-metadata corruption.
+        let image = space1.export_source(&src, None, 1, 0).unwrap();
+        assert!(image.entry_count() >= 13);
+        let image = image.validate(src, regs).ok().unwrap().into_inner();
+        let image_bytes = image.as_bytes().to_vec();
+        let _ = image.validate(src, tier1_regs).err().unwrap();
+
+        // Merge two partial Tier 2 images (Blocks A+B+E+F in part_a, Blocks C+D+G+H in part_b).
+        let part_a = {
+            let sp = DbtSpace::new(0, regs).unwrap();
+            sp.set_immutable_sources(&[src]);
+            assert_eq!(sp.set_ro_sources(&[src]), UnshareResult::Ok);
+            let mut d = Dbt::attach(&sp, 0).unwrap();
+            assert!(unsafe { d.set_arena(arena1.base, arena1.size as u64) });
+            memfd.mirror_pages(&arena1, DATA_GVA, 0, 2, libc::PROT_READ | libc::PROT_WRITE);
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = BLK_WB;
+            cpu.state_mut().x[0] = DATA_GVA;
+            cpu.state_mut().x[1] = DATA_PAGE2 + 0x200;
+            assert_eq!(d.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = BLK_LDP;
+            cpu.state_mut().x[0] = DATA_GVA + 32;
+            cpu.state_mut().x[1] = DATA_GVA + 48;
+            assert_eq!(d.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = BLK_FAR_LEAF_CALLER;
+            cpu.state_mut().x[0] = DATA_PAGE2;
+            cpu.state_mut().x[1] = DATA_GVA;
+            assert_eq!(d.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = BLK_STLXP;
+            cpu.state_mut().x[0] = DATA_PAGE2 + 0x200;
+            assert_eq!(d.run(&mut cpu), Exit::Svc { imm: 0 });
+            sp.export_source(&src, None, 1, 0).unwrap()
+        };
+        let part_b = {
+            let sp = DbtSpace::new(0, regs).unwrap();
+            sp.set_immutable_sources(&[src]);
+            assert_eq!(sp.set_ro_sources(&[src]), UnshareResult::Ok);
+            let mut d = Dbt::attach(&sp, 0).unwrap();
+            assert!(unsafe { d.set_arena(arena1.base, arena1.size as u64) });
+            memfd.mirror_pages(&arena1, DATA_GVA, 0, 2, libc::PROT_READ | libc::PROT_WRITE);
+            let mut cpu = unsafe { Cpu::new(&mmu) };
+            cpu.state_mut().pc = BLK_LOOP;
+            cpu.state_mut().x[0] = DATA_GVA;
+            cpu.state_mut().x[1] = 8;
+            assert_eq!(d.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = BLK_LEAF_CALLER;
+            cpu.state_mut().x[0] = DATA_PAGE2;
+            assert_eq!(d.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = BLK_NEG_LEAF_CALLER;
+            cpu.state_mut().x[0] = DATA_PAGE2;
+            assert_eq!(d.run(&mut cpu), Exit::Svc { imm: 0 });
+            cpu.state_mut().pc = BLK_NEG_FAR_CALLER;
+            cpu.state_mut().x[0] = DATA_PAGE2;
+            assert_eq!(d.run(&mut cpu), Exit::Svc { imm: 0 });
+            sp.export_source(&src, None, 1, 0).unwrap()
+        };
+        let merged = part_a.merge(&part_b, &src, regs).unwrap();
+        let merged = merged.validate(src, regs).ok().unwrap().into_inner();
+        assert!(merged.entry_count() >= 8);
+
+        // Adversarial corruption checks on compact 4 B / extended 8 B arena fault & fast_fixup
+        // metadata.
+        {
+            const EXT_BIT: u32 = 1 << 14;
+            const EXT_RSVD_BIT: u32 = 1 << 15;
+            const FAST_RSVD_BIT: u32 = 1 << 31;
+            const FAST_FIXUP_BYTES: usize = 40;
+            const SHIFT_SLOT_OFF: usize = 24;
+
+            let raw = merged.as_bytes();
+            let mut off = 160usize;
+            let mut checked_compact = false;
+            let mut checked_compact_multi = false;
+            let mut checked_ext_far = false;
+            let mut checked_ext_borrow = false;
+            let mut checked_fast_fixup = false;
+            let mut checked_leaf_compact = false;
+            while off < raw.len() {
+                let rec_pc = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+                let ng = word(raw, off + 8) as usize;
+                let nh = word(raw, off + 12) as usize;
+                let nr = word(raw, off + 16) as usize;
+                let nl = word(raw, off + 20) as usize;
+                let nfaults =
+                    u16::from_le_bytes(raw[off + 34..off + 36].try_into().unwrap()) as usize;
+                let nfixups =
+                    u16::from_le_bytes(raw[off + 36..off + 38].try_into().unwrap()) as usize;
+                let nfault_words =
+                    u16::from_le_bytes(raw[off + 38..off + 40].try_into().unwrap()) as usize;
+                let flags = word(raw, off + 44);
+                let faults_off = off + 48 + 4 * (ng + nh + nr) + 16 * nl;
+                let fixups_off = faults_off + 4 * nfault_words;
+
+                // Assert exact compact vs. extended wire sizing for each block type.
+                match rec_pc {
+                    BLK_WB | BLK_LDP | BLK_LOOP | BLK_LEAF_CALLER | BLK_NEG_LEAF_CALLER => {
+                        assert_eq!(
+                            nfault_words, nfaults,
+                            "block {rec_pc:#x} must encode every fault in compact 4 B form"
+                        );
+                    }
+                    BLK_FAR_LEAF_CALLER => {
+                        assert_eq!(nfaults, 2);
+                        assert_eq!(
+                            nfault_words, 3,
+                            "far leaf caller must mix 1 compact 4 B + 1 extended 8 B fault"
+                        );
+                    }
+                    BLK_STLXP => {
+                        assert_eq!(nfaults, 3);
+                        assert_eq!(
+                            nfault_words, 5,
+                            "stlxp block must mix 1 compact 4 B ldaxp + 2 extended 8 B stlxp faults"
+                        );
+                    }
+                    BLK_NEG_FAR_CALLER => {
+                        assert_eq!(nfaults, 1);
+                        assert_eq!(
+                            nfault_words, 2,
+                            "far negative leaf caller must encode 1 extended 8 B fault"
+                        );
+                    }
+                    _ => {}
+                }
+
+                let mutate_and_reject = |edit: &dyn Fn(&mut [u8])| {
+                    let mut bad = raw.to_vec();
+                    edit(&mut bad);
+                    sign(&mut bad);
+                    let bad_img = unsafe { DbtCacheImage::from_trusted_storage(bad) };
+                    assert!(bad_img.validate(src, regs).is_err());
+                };
+                let splice_fault_word_and_reject = |at: usize, drop_len: usize, insert: &[u8]| {
+                    let mut bad = Vec::with_capacity(raw.len() + insert.len() - drop_len);
+                    bad.extend_from_slice(&raw[..at]);
+                    bad.extend_from_slice(insert);
+                    bad.extend_from_slice(&raw[at + drop_len..]);
+                    let new_nfw = (nfault_words + 1) as u16;
+                    bad[off + 38..off + 40].copy_from_slice(&new_nfw.to_le_bytes());
+                    let new_payload = (bad.len() - 160) as u32;
+                    put(&mut bad, 148, new_payload);
+                    sign(&mut bad);
+                    let bad_img = unsafe { DbtCacheImage::from_trusted_storage(bad) };
+                    assert!(bad_img.validate(src, regs).is_err());
+                };
+
+                // reserved2 non-zero.
+                mutate_and_reject(&|b| put(b, off + 40, 1));
+
+                // nfault_words out of [nfaults, 2 * nfaults] or trailing/truncated mismatch.
+                if nfaults >= 1 {
+                    mutate_and_reject(&|b| {
+                        let smaller = (nfaults - 1) as u16;
+                        b[off + 38..off + 40].copy_from_slice(&smaller.to_le_bytes());
+                    });
+                    mutate_and_reject(&|b| {
+                        let too_big = (2 * nfaults + 1) as u16;
+                        b[off + 38..off + 40].copy_from_slice(&too_big.to_le_bytes());
+                    });
+                }
+
+                // Walk entries to inspect compact and extended faults individually.
+                let mut fpos = faults_off;
+                let mut entry_offs = Vec::with_capacity(nfaults);
+                for _ in 0..nfaults {
+                    let w0 = word(raw, fpos);
+                    entry_offs.push((fpos, w0));
+                    fpos += if (w0 & EXT_BIT) != 0 { 8 } else { 4 };
+                }
+                assert_eq!(fpos, fixups_off);
+
+                for &(epos, w0) in &entry_offs {
+                    let is_ext = (w0 & EXT_BIT) != 0;
+                    let is_fast = ((w0 >> 12) & 2) != 0;
+                    // Out-of-bounds host word_off (>= nhost).
+                    mutate_and_reject(&|b| {
+                        let bad_w0 = (w0 & !0xfff) | ((nh as u32) & 0xfff);
+                        put(b, epos, bad_w0);
+                    });
+
+                    if is_ext {
+                        // Reserved bit 15 set in EXT=1 word.
+                        mutate_and_reject(&|b| put(b, epos, w0 | EXT_RSVD_BIT));
+                        // Non-canonical EXT=1 (fits in compact 4 B form: borrow_mask=0, rel=0).
+                        mutate_and_reject(&|b| {
+                            let canonical_fit = w0 & 0xffff;
+                            put(b, epos, canonical_fit);
+                            put(b, epos + 4, 0);
+                        });
+                        if (w0 >> 16) != 0 {
+                            checked_ext_borrow = true;
+                        } else {
+                            checked_ext_far = true;
+                            // RO/leaf EXT rel_pc_words landing outside source span.
+                            mutate_and_reject(&|b| put(b, epos + 4, 0x1000_0000u32));
+                        }
+                    } else if is_fast {
+                        // Reserved bit 31 set in compact fast-loop word.
+                        mutate_and_reject(&|b| put(b, epos, w0 | FAST_RSVD_BIT));
+                        // Out-of-range fast_fixup index (>= nfixups).
+                        mutate_and_reject(&|b| {
+                            let bad_fx =
+                                (w0 & !(0x3fu32 << 25)) | (((nfixups as u32) & 0x3f) << 25);
+                            put(b, epos, bad_fx);
+                        });
+                        // Non-canonical EXT=1 fast-loop fault (fits in 1-word compact form).
+                        let mut ext = [0u8; 8];
+                        ext[..4].copy_from_slice(&((w0 & 0x3fff) | EXT_BIT).to_le_bytes());
+                        splice_fault_word_and_reject(epos, 4, &ext);
+                    } else {
+                        checked_compact = true;
+                        // Flipping EXT=1 on a compact word truncates the fault stream (wpos > nfault_words).
+                        mutate_and_reject(&|b| put(b, epos, w0 | EXT_BIT));
+                        if (flags & (1 << 2)) == 0 {
+                            // Non-RO block: compact rel_pc_words out of [0, ng).
+                            mutate_and_reject(&|b| {
+                                let bad_rel = (w0 & 0x7fff) | ((ng as u32) << 15);
+                                put(b, epos, bad_rel);
+                            });
+                            mutate_and_reject(&|b| {
+                                let neg_rel = (w0 & 0x7fff) | (0x1ffffu32 << 15);
+                                put(b, epos, neg_rel);
+                            });
+                        } else {
+                            checked_leaf_compact = true;
+                            // Compact RO/leaf block: signed 17-bit rel_pc_words landing below src.start.
+                            mutate_and_reject(&|b| {
+                                let far_neg = (w0 & 0x7fff) | (0x10000u32 << 15);
+                                put(b, epos, far_neg);
+                            });
+                        }
+                    }
+                }
+
+                if nfaults >= 2 && nfault_words == nfaults {
+                    checked_compact_multi = true;
+                    // Duplicate / non-strictly-ascending word_off across two compact entries.
+                    let first_off = entry_offs[0].1 & 0xfff;
+                    let (epos1, w1) = entry_offs[1];
+                    mutate_and_reject(&|b| put(b, epos1, (w1 & !0xfff) | first_off));
+                    // Trailing unused fault word (nfault_words = nfaults + 1 with 4 extra bytes).
+                    splice_fault_word_and_reject(fixups_off, 0, &[0u8; 4]);
+                }
+
+                if nfixups >= 1 {
+                    checked_fast_fixup = true;
+                    // fast_fixup borrow_mask bit 31 set.
+                    mutate_and_reject(&|b| {
+                        let bm = word(b, fixups_off) | (1u32 << 31);
+                        put(b, fixups_off, bm);
+                    });
+                    // fast_fixup npin > 6.
+                    mutate_and_reject(&|b| b[fixups_off + 8] = 7);
+                    // fast_fixup non-zero pad byte.
+                    mutate_and_reject(&|b| b[fixups_off + 21] = 1);
+                    // fast_fixup shift_slot out-of-range (>= 7) for a shifted reg, and non-zero
+                    // for an unshifted reg.
+                    let shifted_mask = word(raw, fixups_off + 4);
+                    let sr = (0..32u32)
+                        .find(|&r| ((shifted_mask >> r) & 1) != 0)
+                        .expect("fast_loop fixup must have at least one shifted reg");
+                    let sr_byte = fixups_off + SHIFT_SLOT_OFF + (sr as usize >> 1);
+                    let sr_sh = ((sr & 1) * 4) as u8;
+                    mutate_and_reject(&|b| {
+                        b[sr_byte] = (b[sr_byte] & !(0x0fu8 << sr_sh)) | (7u8 << sr_sh);
+                    });
+                    let ur = (0..32u32)
+                        .find(|&r| ((shifted_mask >> r) & 1) == 0)
+                        .expect("fast_loop fixup must have at least one unshifted reg");
+                    let ur_byte = fixups_off + SHIFT_SLOT_OFF + (ur as usize >> 1);
+                    let ur_sh = ((ur & 1) * 4) as u8;
+                    mutate_and_reject(&|b| {
+                        b[ur_byte] = (b[ur_byte] & !(0x0fu8 << ur_sh)) | (1u8 << ur_sh);
+                    });
+                }
+
+                off = fixups_off + FAST_FIXUP_BYTES * nfixups;
+            }
+            assert_eq!(off, raw.len());
+            assert!(
+                checked_compact
+                    && checked_compact_multi
+                    && checked_ext_far
+                    && checked_ext_borrow
+                    && checked_fast_fixup
+                    && checked_leaf_compact
+            );
+        }
+
+        // 3. Eager prewarm (`prewarm_validated_source`) into arena2 + real SIGSEGV recovery.
+        // `merged` contains the 8 entry blocks (A..H); faulting mid-block/inside callees resumes
+        // at 5 non-entry PCs (BLK_WB+4, LEAF_CALLEE, FAR_LEAF_CALLEE, BLK_STLXP+8,
+        // NEG_LEAF_CALLEE) while all 8 prewarmed entry blocks execute with 0 live translations.
+        trim_dbt_pool();
+        {
+            let expected_prewarm = merged.entry_count();
+            let validated = merged.validate(src, regs).ok().unwrap();
+            let space3 = DbtSpace::new(0, regs).unwrap();
+            space3.set_immutable_sources(&[src]);
+            assert_eq!(space3.set_ro_sources(&[src]), UnshareResult::Ok);
+            let prewarmed = space3.prewarm_validated_source(&mmu, &validated).unwrap();
+            assert_eq!(prewarmed, expected_prewarm);
+            let mut dbt3 = Dbt::attach(&space3, 0).unwrap();
+            assert!(unsafe { dbt3.set_arena(arena2.base, arena2.size as u64) });
+            verify_all_blocks_with_faults(&mut dbt3, &arena2);
+            assert_eq!(
+                dbt3.stats().blocks,
+                5,
+                "only the 5 un-cached mid-block/callee resume PCs should translate"
+            );
+        }
+
+        // 4. Zero-copy mapped `.dbt` import + `install_mapped_direct` fast path on arena2 (using
+        //    `image_bytes`, which carries all 13 blocks including mid-block/callee resume PCs).
+        let tmp_dir =
+            std::env::temp_dir().join(format!("appine-da-disk-{}-{regs:?}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let dbt_path = tmp_dir.join("test.dbt");
+        std::fs::write(&dbt_path, &image_bytes).unwrap();
+
+        trim_dbt_pool();
+        {
+            let file = std::fs::File::open(&dbt_path).unwrap();
+            let len = file.metadata().unwrap().len() as usize;
+            let mapped =
+                unsafe { DbtCacheImage::from_trusted_file(file.as_raw_fd(), len) }.unwrap();
+            assert!(matches!(
+                import_dbt_mapped_templates(mapped, &src, regs, None),
+                Ok(MappedTemplateImport::Loaded { entries, .. }) if entries >= 13
+            ));
+            let space4 = DbtSpace::new(0, regs).unwrap();
+            space4.set_immutable_sources(&[src]);
+            assert_eq!(space4.set_ro_sources(&[src]), UnshareResult::Ok);
+            let mut dbt4 = Dbt::attach(&space4, 0).unwrap();
+            assert!(unsafe { dbt4.set_arena(arena2.base, arena2.size as u64) });
+            verify_all_blocks_with_faults(&mut dbt4, &arena2);
+            assert!(
+                dbt4.stats().blocks_shared >= 13,
+                "install_mapped_direct must materialize all Tier 2 mapped blocks"
+            );
+        }
+
+        // 5. 4-phase background `prewarm_mapped_source` concurrently with foreground Direct Arena
+        //    translation (verifying strict ascending `d->arena_faults` order & fault recovery on
+        //    both prewarmed and foreground-compiled blocks!).
+        {
+            let space5 = DbtSpace::new(0, regs).unwrap();
+            space5.set_immutable_sources(&[src]);
+            assert_eq!(space5.set_ro_sources(&[src]), UnshareResult::Ok);
+            let mut fg_dbt = Dbt::attach(&space5, 0).unwrap();
+            assert!(unsafe { fg_dbt.set_arena(arena1.base, arena1.size as u64) });
+            memfd.mirror_pages(&arena1, DATA_GVA, 0, 1, libc::PROT_READ | libc::PROT_WRITE);
+            arena1.reset_prot_none(DATA_PAGE2, PAGE_SIZE as usize);
+
+            let prewarmed = std::thread::scope(|s| {
+                let sp_bg = Arc::clone(&space5);
+                let bg = s.spawn(move || sp_bg.prewarm_mapped_source(&src, 16 << 20).unwrap());
+                // Foreground thread compiles 64 faulting blocks on FG_CODE while bg prewarms!
+                let mut fg_cpu = unsafe { Cpu::new(&mmu) };
+                for i in 0..64u64 {
+                    fg_cpu.state_mut().pc = FG_CODE + i * 16;
+                    fg_cpu.state_mut().x[0] = DATA_GVA;
+                    assert_eq!(fg_dbt.run(&mut fg_cpu), Exit::Svc { imm: 0 });
+                    assert_eq!(fg_cpu.state().x[2], 2);
+                }
+                bg.join().unwrap()
+            });
+            assert!(
+                prewarmed >= 8,
+                "bg prewarm must publish Tier 2 startup blocks"
+            );
+
+            // Verify SIGSEGV recovery on a foreground-compiled block AFTER bg prewarm!
+            {
+                let mut fg_cpu = unsafe { Cpu::new(&mmu) };
+                fg_cpu.state_mut().pc = FG_CODE + 63 * 16;
+                fg_cpu.state_mut().x[0] = DATA_PAGE2;
+                assert_eq!(
+                    fg_dbt.run(&mut fg_cpu),
+                    Exit::Fault {
+                        addr: DATA_PAGE2,
+                        access: Access::Read,
+                        kind: FaultKind::Page,
+                    }
+                );
+                assert_eq!(fg_cpu.state().pc, FG_CODE + 63 * 16);
+            }
+
+            // Verify SIGSEGV recovery on ALL 4 bg-prewarmed blocks on arena2 with 0 live translation!
+            let mut dbt5 = Dbt::attach(&space5, 0).unwrap();
+            assert!(unsafe { dbt5.set_arena(arena2.base, arena2.size as u64) });
+            verify_all_blocks_with_faults(&mut dbt5, &arena2);
+            assert_eq!(
+                dbt5.stats().blocks,
+                0,
+                "bg-prewarmed Tier 2 blocks must execute with zero live translation"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 
     trim_dbt_pool();
 }

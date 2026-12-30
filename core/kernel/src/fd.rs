@@ -168,12 +168,15 @@ pub enum FileKind {
     },
     /// A pollable, read-only GPU completion notification.
     GpuFence(std::os::fd::OwnedFd),
+    /// A guest dma-buf: a shareable GPU blob exported by `DRM_IOCTL_PRIME_HANDLE_TO_FD`, or
+    /// received over a socket.
+    DmaBuf(std::sync::Arc<crate::dmabuf::DmaBuf>),
     /// Virtual ALSA control device (`/dev/snd/controlC0`, 116:0).
     AlsaControl {
         ino: Ino,
         file: Rc<crate::syscall::AlsaControlFile>,
     },
-    /// Virtual ALSA playback PCM substream (`/dev/snd/pcmC0D0p`, 116:16).
+    /// Virtual ALSA PCM substream (`/dev/snd/pcmC0D0p`, 116:16, or `/dev/snd/pcmC0D0c`, 116:24).
     AlsaPcm {
         ino: Ino,
         file: Rc<crate::syscall::AlsaPcmFile>,
@@ -582,7 +585,7 @@ impl OpenFile {
             | FileKind::AlsaControl { ino, .. }
             | FileKind::AlsaPcm { ino, .. }
             | FileKind::AlsaTimer { ino, .. } => Some(node_of(*ino)),
-            FileKind::GpuFence(_) => None,
+            FileKind::GpuFence(_) | FileKind::DmaBuf(_) => None,
             FileKind::FuseDev(d) => d.ino.map(node_of),
             FileKind::Fuse(h) => Some(Node::Fuse(self.mnt, h.id)),
             FileKind::FuseSnapshot(s) => Some(Node::Fuse(self.mnt, s.id)),
@@ -1058,6 +1061,8 @@ pub struct FdTable {
     /// Invalidates fast fd snapshots when a pipe slot is installed, replaced or closed.
     /// A copied table gets its own epoch even when its slots are identical.
     pipe_epoch: Arc<AtomicU64>,
+    /// Invalidates fast read-only regular-file snapshots when a read-only regular fd changes.
+    ro_reg_epoch: Arc<AtomicU64>,
     slots: Vec<Option<Slot>>,
     /// Logical table capacity (`fdt->max_fds`): starts at 64 and grows in powers of two, capped
     /// at the kernel's `nr_open` rounded up to 64 when expanding. Closing a file clears its slot
@@ -1078,6 +1083,7 @@ impl Default for FdTable {
     fn default() -> Self {
         Self {
             pipe_epoch: Arc::default(),
+            ro_reg_epoch: Arc::default(),
             slots: Vec::new(),
             capacity: MIN_CAPACITY,
             reserved: Vec::new(),
@@ -1114,6 +1120,35 @@ fn is_fast_fd(file: &FileRef) -> bool {
         FileKind::Socket(s) => matches!(&*s.borrow(), crate::net::Socket::Inet(_)),
         _ => false,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastRoReg {
+    Store(crate::vfs::store::Ino),
+    Overlay { mnt: u64, ovl: u64 },
+}
+
+fn fast_ro_reg_entry(file: &OpenFile) -> Option<FastRoReg> {
+    if file.pseudo || file.writable() || file.mq_path.is_some() {
+        return None;
+    }
+    match &file.kind {
+        FileKind::Regular { ino, .. } => {
+            if file.ovl.is_none() && file.mnt == crate::vfs::ROOT_MOUNT {
+                Some(FastRoReg::Store(*ino))
+            } else {
+                file.ovl.map(|ovl| FastRoReg::Overlay {
+                    mnt: u64::from(file.mnt),
+                    ovl,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_fast_ro_reg(file: &FileRef) -> bool {
+    fast_ro_reg_entry(&file.borrow()).is_some()
 }
 
 pub(crate) struct FastInetFd {
@@ -1192,10 +1227,24 @@ impl FdTable {
         &self.pipe_epoch
     }
 
+    pub(crate) fn ro_reg_epoch(&self) -> &Arc<AtomicU64> {
+        &self.ro_reg_epoch
+    }
+
     fn invalidate_pipe_fds(&self, changed: bool) {
         if changed {
             self.pipe_epoch.fetch_add(1, Ordering::Release);
         }
+    }
+
+    fn invalidate_ro_reg_fds(&self, changed: bool) {
+        if changed {
+            self.ro_reg_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn fast_ro_regs(&self) -> Vec<Option<FastRoReg>> {
+        self.collect_fast_fds(fast_ro_reg_entry)
     }
 
     pub(crate) fn fast_pipes(&self) -> Vec<Option<FastPipeFd>> {
@@ -1384,6 +1433,12 @@ impl FdTable {
                     .as_ref()
                     .is_some_and(|old| is_fast_fd(&old.file)),
         );
+        self.invalidate_ro_reg_fds(
+            is_fast_ro_reg(&slot.file)
+                || self.slots[i]
+                    .as_ref()
+                    .is_some_and(|old| is_fast_ro_reg(&old.file)),
+        );
         let old = self.slots[i].replace(slot).map(|old| old.file);
         if i == self.next_fd {
             self.next_fd = i + 1;
@@ -1433,6 +1488,7 @@ impl FdTable {
         let file = slot.take().ok_or(Errno::EBADF)?.file;
         self.next_fd = self.next_fd.min(i);
         self.invalidate_pipe_fds(is_fast_fd(&file));
+        self.invalidate_ro_reg_fds(is_fast_ro_reg(&file));
         Ok(file)
     }
 
@@ -1446,6 +1502,7 @@ impl FdTable {
             }
         }
         self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
+        self.invalidate_ro_reg_fds(closed.iter().any(is_fast_ro_reg));
         closed
     }
 
@@ -1465,6 +1522,7 @@ impl FdTable {
             }
         }
         self.invalidate_pipe_fds(closed.iter().any(is_fast_fd));
+        self.invalidate_ro_reg_fds(closed.iter().any(is_fast_ro_reg));
         closed
     }
 
@@ -1486,6 +1544,7 @@ impl FdTable {
         let min_reserved = self.reserved.iter().copied().min().unwrap_or(len);
         Self {
             pipe_epoch: Arc::default(),
+            ro_reg_epoch: Arc::default(),
             slots: self.slots[..len].to_vec(),
             capacity: capacity_for(len, nr_open),
             reserved: Vec::new(),

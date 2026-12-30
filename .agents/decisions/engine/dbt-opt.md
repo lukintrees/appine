@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: engine/dbt-opt"`
 >
-> Last distilled: 2026-12-22 (HEAD = 61dc0202)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on engine/dbt-opt made before it was split from engine/dbt keep their `engine/dbt` tags and live in `.agents/decisions/engine/dbt.md`: D6, D18, D26–D28, and the fast-loop parts of D4, D7, D15 and D21.
 
@@ -120,9 +120,75 @@
 - **Watch out**: Keep `trace_meta::tag` synchronized with `m->block->tag` across every trace publication and compaction move.
 - **Source**: a29abb26
 
+### D15: Direct Arena fast loops enforce compile-time fixup capacity assertions and factor range-check/addend helpers
+
+- **What**: `dbt_loop.c` and `dbt_internal.h` add `_Static_assert`s binding `ARENA_FAST_FIXUP_MAX <= 65536`, `MAX_BLOCK_FAST_FIXUPS <= 255`, and `FAST_LOOP_MAX_PINS <= ARENA_FAST_FIXUP_MAX_PINS` (fixing the `< 8 GiB` register-stride comment), define `FAST_LOOP_MAX_DA_MEMS` (64), and extract `emit_fast_load_addend`, `register_fast_da_fixups`, `emit_fast_da_stride_mul`, `emit_fast_da_in_bounds`, and `emit_fast_da_range_check`.
+- **Why**: Cross-header Direct Arena fixup-table limits previously relied only on runtime checks, while `emit_fast_loop` and `emit_fast_epilogue` repeated `da_base` addend loading, a 70-line inline range check, and a magic snapshot-capacity literal.
+- **Tradeoffs**: Raising any asserted fixup-table limit requires widening `borrow_mask` or `da_fixup_idx`, and introduces five small static helpers in `dbt_loop.c`.
+- **Watch out**: Keep the extracted Direct Arena helpers emitting bit-identical ARM64 instruction sequences and synchronized with `guard.c`'s fixup decoding.
+- **Source**: bb7d4665, 850529e1
+
+### D16: Direct Arena trace hoisting uses `APPINE_DIRECT_ARENA_BITS`, a unified `da_extra_ok_out` loop, and shared pre-header base helpers
+
+- **What**: `dbt_trace.c` uses `APPINE_DIRECT_ARENA_BITS` in `emit_trace_hoist_preheader_direct_arena`, guards slot selection with `if (nplans)` so `da_extra_ok_out` scans in a single loop in `trace_plan_hoist`, and extracts `emit_trace_hoist_sp_check` and `emit_trace_hoist_base` shared across both soft-MMU and Direct Arena pre-header emitters.
+- **Why**: Hardcoded shift constant `35` drifted from `APPINE_DIRECT_ARENA_BITS`, and `trace_plan_hoist` plus the two pre-header emitters duplicated `da_extra_ok_out` scanning and TPIDR/SP/stolen/`M_REG` base-loading logic.
+- **Tradeoffs**: Keeps soft-MMU and Direct Arena pre-header entry functions separate for readability while factoring shared base-loading code without altering emitted instructions.
+- **Watch out**: Keep `emit_trace_hoist_sp_check` and `emit_trace_hoist_base` strictly NZCV-free and aligned with both soft-MMU and Direct Arena pre-header contracts.
+- **Source**: e15b0232, 512cbbaa
+
+### D17: Dynamic Direct Arena fast loops and trace pre-headers lower bounds and bases via `ARENA_BASE`/`ARENA_MASK`
+
+- **What**: `dbt_loop.c` (`emit_fast_da_in_bounds`, `emit_adjust_reg`, `emit_fast_epilogue`, `emit_fast_loop`) and `dbt_trace.c` (`trace_plan_hoist`, `emit_trace_hoist_preheader_direct_arena`) replace hardcoded 35-bit (`32 GiB`) shifts and immediate `da_base` constants with `bic ..., ARENA_MASK; cbnz` and `ARENA_BASE`, adding runtime checks for `M_LITERAL` and `TRACE_HOIST_CONST` `>= 4 GiB` and updating `DbtRegs` test matches in `dbt_loop.rs`/`dbt_trace.rs`.
+- **Why**: Hardcoded 35-bit shifts and materialized `da_base` immediates broke dynamic window sizes and cross-window sharing in Direct Arena fast loops and hoisted traces.
+- **Tradeoffs**: Adds 2–3 prologue/pre-header instructions only for constant `M_LITERAL`/`TRACE_HOIST_CONST` addresses `>= 4 GiB` while eliminating `emit_mov_const` sequences in fast-loop prologues and epilogues.
+- **Watch out**: Keep `analyze_fast_loop` and `trace_plan_hoist` rejecting addresses `>= 2^48` and keep single-page `M_LITERAL` bounds aligned with power-of-two `arena_size >= 4 GiB`.
+- **Source**: 3b4f86a3
+
+### D18: Direct Arena fast loops support pointer-bounded 64-bit `CMP` loops via `da_shifted_bound`
+
+- **What**: `dbt_loop.c` adds `da_shifted_bound` for 64-bit `FL_CMP_INC`/`FL_CMP_DEC` Direct Arena loops whose non-stolen invariant `bound_reg` is referenced only at `ctrl_idx`, validating `bound_reg` via `ARENA_MASK` (plus `bound_reg >= step` for `FL_CMP_DEC`), shifting/unshifting `bound_reg` by `ARENA_BASE` in prologue/epilogue, and recording it in fast-loop fault-unshift metadata for `guard.c`.
+- **Why**: Keeping `CMP` live (`omit_ctrl = false`) to preserve `NZCV` on mid-loop `SIGSEGV` tainted `cnt_reg` via `cmps[]` and rejected `for (p = s; p != e; p++)` pointer-bounded loops, regressing `bench-crc32` by `+33.1%`.
+- **Tradeoffs**: Pointer-bounded loops whose `bound_reg` is a stolen host register or read by another body instruction remain on the checked loop or unshifted-pointer path.
+- **Watch out**: Relies on `ARENA_BASE + arena_size + step < 2^63` (always true on 39/48-bit user VA hosts with 64 KiB guard bands) so shifted 64-bit `CMP` preserves all four `N/Z/C/V` flags identically.
+- **Source**: 9fcb60d5
+
+### D19: Direct Arena trace compilation tracks exact `x->stub_words` against `ARENA_TLB_STUB_MAX_WORDS`
+
+- **What**: `trace_compile` in `dbt_trace.c` resets and accumulates exact worst-case `x->stub_words` (including `STUB_LOAD_FP`) and gates trace budget checks on `dbt_uses_arena(d) ? ARENA_TLB_STUB_MAX_WORDS : TRACE_MAX_STUB_WORDS`.
+- **Why**: Direct Arena traces emitting `STUB_ARENA_TLB` could overflow `MAX_BLOCK_WORDS` under the uniform Tier 1 `TRACE_MAX_STUB_WORDS = 9` estimate.
+- **Tradeoffs**: Tightens maximum trace length slightly on Direct Arena traces with many unhoisted runtime-checked accesses while leaving Tier 1 trace budgets untouched.
+- **Watch out**: Keep any newly added stub types accounted for in both `dbt_stub_max_words()` and `per_insn_stub`.
+- **Source**: 74c92379
+
+### D20: Direct Arena fast loops and trace pre-headers resolve per-root bases across Window 0 and 128 MiB sparse segments
+
+- **What**: `dbt_loop.c` adds `emit_fast_da_resolve_endpoints` storing per-root Window 0 or `128 MiB` sparse-segment addends into `cpu->dbt_groups[i]` (covering pointer roots, `da_shifted_bound`, `M_LITERAL >= 4 GiB`, and per-root unshifting in `emit_fast_epilogue`), and `dbt_trace.c` adds `tb->da_entry_win0_mask` and `emit_trace_da_resolve` so high-VA invariant bases hoist across sparse segments without `R_UNGROUP` loops.
+- **Why**: Profiling showed `20.0–26.2%` of high-VA accesses run inside self-loops, which previously fell back to checked loops or bailed out with `R_UNGROUP` when restricted to Window 0 `< arena_size`.
+- **Tradeoffs**: Adds `~12–16` prologue/pre-header words per resolved root or hoist group, and spans crossing a `128 MiB` segment boundary still fall back cleanly to the checked loop or `STUB_ARENA_TLB`.
+- **Watch out**: Keep `emit_fast_epilogue` and `fx.shift_slot` (D21) strictly synchronized with `cpu->dbt_groups[i]` across every shifted register and `da_shifted_bound` root.
+- **Source**: ac68970a
+
+### D21: Direct Arena fast loops record per-register `dbt_groups[]` root slots in `fl->da_uniq` for `fx.shift_slot`
+
+- **What**: `dbt_loop.c` replaces `fl->da_shifted_mask[]` with deduplicated `fl->da_uniq[MAX_BLOCK_FAST_FIXUPS]` `(sm, slot)` entries populated from `ptr_map[31]`, `ptr_map[snap_root[si][r]]`, and `ptr_map[fl->cnt_reg]` (`da_shifted_bound`), copying packed 4-bit `slot` nibbles into `fx.shift_slot` in `register_fast_da_fixups`.
+- **Why**: `guard.c` needed each shifted fast-loop register's exact `cpu->dbt_groups[ptr_idx]` root addend provenance rather than reverse-looking up shifted host addresses across `SegChunk` slots.
+- **Tradeoffs**: Deduplication compares both `shifted_mask` and 16-byte `shift_slot`, so instructions aliasing the same register to different pointer roots emit distinct fixups within `MAX_BLOCK_FAST_FIXUPS = 64`.
+- **Watch out**: Relies on `FAST_LOOP_MAX_PTRS <= ARENA_FAST_FIXUP_MAX_SLOTS` (`7`, enforced via `_Static_assert`).
+- **Source**: fabccdb4
+
+### D22: Tier 2 enables hoisted private `tag != 0` hot traces on single-tag spaces
+
+- **What**: `dbt_trace.c` adds `trace_allow_tag_locked` (allowing `found_tag != 0` on Tier 2 spaces when `!t->private_only && t->tag == found_tag`, bypassing `dbt_mapped_trace_hint_allows`) and gates `trace_compile` on `!(tb->tag && tb->hoist.ngroups == 0)` while preserving `LINK_SHARED == 0` separation and CMODX-safe `d->nthreads > 1` patching.
+- **Why**: V8 TurboFan JIT loops live on private `tag != 0` pages with stack/bounds-check exits, forcing every high-VA cage access through out-of-line `STUB_ARENA_TLB` even when bases are loop-invariant, while gating on `t->sole_tag` produced zero traces under V8 worker threads.
+- **Tradeoffs**: Slightly increases private trace profiling activity on Tier 2 single-tag multi-threaded V8 processes, bounded by requiring `hoist.ngroups > 0`.
+- **Watch out**: Concurrent self-modifying JIT code across threads sharing `t->tag` relies on `staged_profs`, `inval_seq`, `segs_match_mmu`, and `dbt_trace_on_retire` hooks staying intact.
+- **Source**: 7e1ac748
+
 ## Superseded
 
 - ~~Single-window `reg_plan[32]` trace hoist plan in `engine/dbt` D28 (23948797)~~ → replaced by **D2** in 2c2bd7fe (2026-12-11, cross-module predecessor in `.agents/decisions/engine/dbt.md`)
 - ~~Direct-mapped prewarm counter-slot hashing in `engine/dbt` D27 (d5a7dd75)~~ → replaced by **D2** in 2c2bd7fe (2026-12-11, cross-module predecessor in `.agents/decisions/engine/dbt.md`)
 - ~~D1 boundary listing code cache, templates, and disk images under `engine/dbt` (f89d75eb)~~ → refined by **D1** and `engine/dbt-cache` **D1** in f4140be4 (2026-12-16, implicit refinement)
 - ~~Shared 512-slot `d->prewarm_next_slot` counter bank (0..511) in **D2** (2c2bd7fe)~~ → replaced by **D13** in a8f91710 (2026-12-20, implicit refinement)
+- ~~Fixed 35-bit (`APPINE_DIRECT_ARENA_BITS`) Direct Arena shifts and immediate `da_base` loads in fast loops and trace pre-headers (incl. **D16**, e15b0232, 512cbbaa)~~ → replaced by **D17** in 3b4f86a3 (2026-12-27, implicit refinement)
+- ~~Flat `fl->da_shifted_mask[]` without per-register `dbt_groups[]` root-slot provenance in **D18**/**D20** (9fcb60d5, ac68970a)~~ → replaced by **D21** in fabccdb4 (2026-12-28, implicit refinement)

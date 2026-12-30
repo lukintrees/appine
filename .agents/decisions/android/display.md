@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/display"`
 >
-> Last distilled: 2026-12-16 (HEAD = 43a73da4)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 
 ## Active
 
@@ -45,3 +45,48 @@
 - **Tradeoffs**: Adds two active-axis flags to `DisplayTouchpad` and a `scrollStop` callback to `DisplayTouchpad.Sink`.
 - **Watch out**: Real touchscreen two-finger lift jitter may still emit a brief one-finger `moveDelta` after `axis_stop` before the second finger lifts, so physical-device fling feel still needs hardware verification.
 - **Source**: 6c2037fc
+
+### D6: `DisplayActivity` scopes native refresh-rate tracking to unlocked foreground sessions and hands `refreshMhz` atomically on attach
+
+- **What**: `DisplayActivity` registers its `DisplayListener` in `onResume` and unregisters it in `onPause`/`onStop`/`onDestroy` under a `!resumed || Privacy.locked(...)` guard, requests the preferred display mode (preserving `current.modeId` on highest-rate ties and keeping `FRAME_RATE_COMPATIBILITY_FIXED_SOURCE` scoped to `DisplayActivity`) in `onCreate`, unlocked `resumeUnlockedSession`, and foreground unlocked `onDisplayChanged` returning `Display.Mode?` into `syncDisplayRefreshRate` and atomic `Native.displayAttachSurface(..., refreshMhz)`, tracks `lastFrameRateSurface`/`lastSurfaceFrameRateHz` alongside `lastRefreshMhz`, and clears caches in `clearActiveSurface()`.
+- **Why**: Preventing background or Privacy-locked `DisplayListener` callbacks, duplicate `preferredDisplayMode()` queries, missed refresh updates across machine switches, stale surface frame-rate caches, and unnecessary mode switches on highest-rate ties keeps high-refresh delivery consistent.
+- **Tradeoffs**: Keeping `FRAME_RATE_COMPATIBILITY_FIXED_SOURCE` plus `preferredDisplayModeId` favors steady high refresh rates over LTPO idle power reduction, and `requestPreferredDisplayMode()` skips locked `onResume()` runs.
+- **Watch out**: Physical-device LTPO idle power draw and multi-window/split-screen pause-resume refresh transitions remain to be observed on hardware.
+- **Source**: 51a62378, 051fd4ef
+
+### D7: `DisplayActivity.needsRotationReattach` triggers surface reattach on 180-degree flips and square-surface rotations
+
+- **What**: `DisplayActivity.Companion.needsRotationReattach` returns false for non-positive surface dimensions or `UNKNOWN_ROTATION` (`-1`), triggers reattach from `displayListener.onDisplayChanged` on 180-degree flips (`Surface.ROTATION_0..ROTATION_270`) or any rotation change when `surfaceWidth == surfaceHeight`, caches `display` locally in `onDisplayChanged` and `attachSurfaceIfReady`, and is covered by three focused cases in `DisplayRotationTest`.
+- **Why**: 180-degree flips and square-surface rotations (foldables or split-screen panes) keep identical `SurfaceView` dimensions so Android never invokes `surfaceChanged`.
+- **Tradeoffs**: Rectangular quarter turns still rely solely on `surfaceChanged` to avoid double reattaches with stale dimensions, and half-turn checks require positive surface dimensions just like square quarter turns.
+- **Watch out**: Physical-device square multi-window rotation and ROM-specific timing races between `onDisplayChanged` and `ViewRootImpl` traversal remain to be verified on hardware.
+- **Source**: e2494a45, 95e33df9
+
+### D8: `DisplayPerfHintSession` drives self-rearming packed VSync pacing, cross-process `:venus` ADPF threads, and API 35/36 power/workload hints
+
+- **What**: `DisplayActivity` and `DisplayPerfHintSession` consume packed `Native.displayVsyncNanos` outcomes via `applyVsyncOutcome`, sanitize thread IDs via `DisplayPerfHintMath`, sync core plus `:venus` threads through unified `fetchTids`/`applyWithFallback` (fresh retry then `venusPid = 0` core-only fallback, order-insensitive `sameThreadSet`, `DEFAULT_TARGET_NS` = 60 Hz, `MAX_CREATE_FAILURES = 3`, 2 s API 34+ active-`:venus` resync, up to 3 API 31–33 `:venus` discovery retries, replace-before-close skipping redundant `updateTargetWorkDuration` IPC), close sessions on machine switch, and drive API 35 `setPreferPowerEfficiency` plus API 36 `onUserInteraction()` (250 ms cooldown) and `WORKLOAD_RESET` hints on touch, idle cooldown, and VSync cancel.
+- **Why**: Reporting UI Choreographer intervals misled ADPF during idle keepalive, unsupported devices retried `createHintSession` forever, and compositor-only sessions missed `:venus` Vulkan rings and API 35/36 power/workload transitions.
+- **Tradeoffs**: After 3 consecutive `createHintSession` failures ADPF stays off until the next surface reattach, and on API 31–33 devices `:venus` ring discovery stops after 3 attempts (~1.5 s) until `:venus` restarts or the surface reattaches.
+- **Watch out**: Periodic 2 s `:venus` resyncs run from `Choreographer.FrameCallback` on the UI thread while `:venus` is active and should move off the UI thread if `/proc` scan latency becomes measurable on high-thread-count drivers.
+- **Source**: 11984331, 6130b0d9, 6c6a266a
+
+### D9: `.agents/maps/android/display.md` is refreshed against current source and records the `applyLockedState()` XKB bug
+
+- **What**: Full source-verified refresh of `.agents/maps/android/display.md` covers refresh-rate selection, rotation reattach, demand-started Choreographer VSync phase tracking, ADPF `DisplayPerfHintSession`/`DisplayPerfHintMath`, and `Display*` JVM tests (26/26 passed), documenting the confirmed `applyLockedState()` bug dropping XKB modifier clear when `activeMachine()` is null.
+- **Why**: Rapid display-lifecycle, VSync-pacing, and ADPF additions had drifted from the earlier map snapshot.
+- **Tradeoffs**: Records the confirmed `applyLockedState()` bug in the map without altering product code inside a map-refresh commit.
+- **Watch out**: Android display lifecycle and ADPF API 31–36 behavior remain sensitive to OS vendor differences.
+- **Source**: a1dc6e27
+
+### D10: `DisplayExtraKeysView` delegates single-character arrow drawing to `ExtraKeysView.drawCenteredGlyph`
+
+- **What**: `DisplayExtraKeysView`'s `AppCompatTextView` `onDraw` delegates single-character arrow keys (`←`, `↓`, `↑`, `→`) to `ExtraKeysView.drawCenteredGlyph(canvas, this)` while keeping multi-character uppercase keys (`ESC`, `TAB`, `CTRL`, `ALT`, `SUPER`) on `super.onDraw(canvas)`.
+- **Why**: Arrows fell back from `Roboto-Regular.ttf` to `NotoSansSymbols` and sagged below neighboring uppercase labels when drawn with default line-box gravity.
+- **Tradeoffs**: Extends `DisplayExtraKeysView`'s existing `android/keys` dependency from indicator helpers to `drawCenteredGlyph`.
+- **Watch out**: Arrow alignment and press-highlight behavior in `DisplayActivity` still need visual verification on physical devices with the IME open and fallback symbol fonts active.
+- **Source**: 95072457
+
+## Superseded
+
+- ~~Strictly one-shot non-reposting `Choreographer` VSync delivery (D1 in part, de5bb148)~~ → replaced by **D8** in 11984331 (2026-12-26)
+- ~~Separate `shouldSyncThreads`/`reportWorkDuration` VSync polling and omission of API 35 `setPreferPowerEfficiency` (11984331)~~ → replaced by **D8** in 6c6a266a (2026-12-26)

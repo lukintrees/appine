@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/time"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions made before kernel/time was split from kernel/process retain their `kernel/process` tags in `.agents/decisions/kernel/process.md`: D11, D15, D19, D25, D54 and the periodic-check part of D30; D6 and D52 retain the fast-path and deadline-handover contracts.
 
@@ -31,3 +31,11 @@
 - **Tradeoffs**: Keeps the timer thread waking once per second for up to ~4 s after a cold-start burst before returning to indefinite idle sleep.
 - **Watch out**: Preserve resetting the rate sample window when `check_quiescent` resumes from `next == None` so long idle sleeps cannot produce artificially low block rates and premature exports.
 - **Source**: 21881b15
+
+### D4: Timer thread runs `direct_arena::check_maintenance` for idle arena reclaim and active-promotion polls
+
+- **What**: `machine::timers` invokes `direct_arena::check_maintenance(&mut k)` under `bug::catch`, arming the earlier of the 45 s idle-reclaim deadline (`IDLE_RECLAIM_MS`) or a 1 s active-promotion poll (only while an `in_guest` process awaits promotion) and returning `None` once idle so no background wakeups persist.
+- **Why**: Long-idle sleeping Direct Arena owners pin host VMAs (`vm.max_map_count`) and fragment buddy blocks until reclaimed, while CPU-bound Tier 2-eligible processes stuck on Tier 1 may make too few BKL syscalls to self-promote promptly.
+- **Tradeoffs**: Wakes the timer thread once after 45 s of idle sleep to reclaim sleeping Direct Arenas before returning to indefinite sleep.
+- **Watch out**: Attaching an arena while the timer thread is already sleeping with `next == None` and `checks_idle == false` delays idle reclaim until the next timer wake, relying on normal guest re-entry calling `shared.resume_checks()`.
+- **Source**: 69b27513

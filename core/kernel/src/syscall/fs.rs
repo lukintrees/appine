@@ -1316,13 +1316,15 @@ fn reopen(
         {
             check_overlay_write(cx, cred, vfs, (f.mnt, o), &vfs.store().attrs(ino)?, flags)?;
         }
-        // A held object needs a writable host handle only after copy-on-write.
-        let need_write = accmode != oflags::O_RDONLY && !writable && !vfs.store().held(ino)?;
-        let new = clone_or_reopen(host, need_write)?;
+        let cloned = host.try_clone().map_err(host_errno)?;
         let (mnt, memfd) = (f.mnt, f.pseudo);
         let key = f.ovl.map_or(ino, overlay::key);
         drop(f);
-        let how = StoreOpen::Reopened(new, memfd);
+        let how = StoreOpen::Reopened {
+            host: cloned,
+            writable,
+            memfd,
+        };
         return open_store_with(cx, cred, vfs, (mnt, ino), flags, how, key);
     }
     if let Some(Attrs::Anon(target)) = Attrs::anonymous(cx, &f) {
@@ -1435,20 +1437,23 @@ fn reopen_exe(
         return open_fuse_snapshot(cx, cred, vfs, f.mnt, snap, flags);
     }
     let (node, ino, host) = exe.backing(vfs)?;
-    let accmode = flags & oflags::O_ACCMODE;
     if let Node::Overlay(mnt, o) = node
         && writes_on_open(flags)
     {
         check_overlay_write(cx, cred, vfs, (mnt, o), &vfs.store().attrs(ino)?, flags)?;
     }
-    let new = clone_or_reopen(host, accmode != oflags::O_RDONLY)?;
+    let cloned = host.try_clone().map_err(host_errno)?;
     open_store_with(
         cx,
         cred,
         vfs,
         (node.mnt(), ino),
         flags,
-        StoreOpen::Reopened(new, false),
+        StoreOpen::Reopened {
+            host: cloned,
+            writable: false,
+            memfd: false,
+        },
         inotify::key_of(&node).unwrap_or(ino),
     )
 }
@@ -1667,9 +1672,15 @@ enum StoreOpen<'a> {
     /// Created by this open, through the given host handle: no checks.
     Created(std::fs::File, Option<&'a Node>),
     /// A file without a name reopened through `/proc/<pid>/fd` or `exe`, through the given host
-    /// handle (the store's own may be gone with its last name); a memfd (the bool) is on no mount
-    /// of the store and never read-only. Every check is made, as Linux reopens the file's dentry.
-    Reopened(std::fs::File, bool),
+    /// handle (the store's own may be gone with its last name); `writable` records whether `host`
+    /// already grants write access (reopening through `/proc/self/fd` is deferred until after VFS
+    /// checks so `EROFS`/`EACCES`/`ETXTBSY` take precedence on host filesystems that cannot reopen
+    /// unlinked files by fd), and `memfd` marks a memfd on no store mount (never read-only).
+    Reopened {
+        host: std::fs::File,
+        writable: bool,
+        memfd: bool,
+    },
 }
 
 impl<'a> StoreOpen<'a> {
@@ -1703,10 +1714,14 @@ fn open_store_with(
     how: StoreOpen<'_>,
     lock_ino: Ino,
 ) -> Result<FileKind, Errno> {
-    let (created, beside, check, memfd) = match how {
-        StoreOpen::Found(beside) => (None, beside, true, false),
-        StoreOpen::Created(f, beside) => (Some(f), beside, false, false),
-        StoreOpen::Reopened(f, memfd) => (Some(f), None, true, memfd),
+    let (created, reopened, beside, check, memfd) = match how {
+        StoreOpen::Found(beside) => (None, None, beside, true, false),
+        StoreOpen::Created(f, beside) => (Some(f), None, beside, false, false),
+        StoreOpen::Reopened {
+            host,
+            writable,
+            memfd,
+        } => (None, Some((host, writable)), None, true, memfd),
     };
     let store = vfs.store();
     let accmode = flags & oflags::O_ACCMODE;
@@ -1800,17 +1815,25 @@ fn open_store_with(
             // own; otherwise a description opened for writing gets a read-only handle on the
             // shared object, and its first change gives the file its own copy (prepare_write)
             let mut created = created;
+            let mut reopened = reopened;
             if flags & oflags::O_TRUNC != 0 && store.held(ino)? {
                 make_private(cx, ino, Some(0))?;
-                if created.is_some() {
+                if created.is_some() || reopened.is_some() {
                     created = Some(store.open_object(ino, accmode != oflags::O_RDONLY)?);
+                    reopened = None;
                 }
             }
             let cow = accmode != oflags::O_RDONLY && store.held(ino)?;
-            let file = match created {
-                Some(f) => f,
-                None => store.open_object(ino, accmode != oflags::O_RDONLY && !cow)?,
+            let file = match (created, reopened) {
+                (Some(f), _) => f,
+                (None, Some((host, writable))) => {
+                    clone_or_reopen(&host, accmode != oflags::O_RDONLY && !writable && !cow)?
+                }
+                (None, None) => store.open_object(ino, accmode != oflags::O_RDONLY && !cow)?,
             };
+            if write {
+                reback_private_file_memfds(cx.kr(), ino, Some(&file));
+            }
             // Even with O_RDONLY, as on Linux (do_open truncates whatever the access mode),
             // through a writable handle of its own then
             if flags & oflags::O_TRUNC != 0 {
@@ -1862,10 +1885,17 @@ pub(super) fn open_char_device(
             ino,
             file: super::audio::open_control(cx)?,
         },
-        dev::ALSA_PCM_PLAYBACK_RDEV => FileKind::AlsaPcm {
-            ino,
-            file: super::audio::open_pcm_playback(cx, flags & oflags::O_NONBLOCK != 0)?,
-        },
+        dev::ALSA_PCM_PLAYBACK_RDEV | dev::ALSA_PCM_CAPTURE_RDEV => {
+            let direction = if dev_num == dev::ALSA_PCM_CAPTURE_RDEV {
+                crate::audio::Direction::Capture
+            } else {
+                crate::audio::Direction::Playback
+            };
+            FileKind::AlsaPcm {
+                ino,
+                file: super::audio::open_pcm(cx, direction, flags & oflags::O_NONBLOCK != 0)?,
+            }
+        }
         dev::ALSA_TIMER_RDEV => FileKind::AlsaTimer {
             ino,
             file: super::audio::open_timer(cx)?,
@@ -2979,6 +3009,25 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
     if let Some(p) = pidfd {
         return super::ns::pidfd_ioctl(cx, &p, request, arg);
     }
+    let dmabuf = match &file.borrow().kind {
+        FileKind::DmaBuf(d) => Some(d.clone()),
+        _ => None,
+    };
+    if let Some(d) = dmabuf {
+        return super::gpu::dmabuf_ioctl(cx, &d, request, arg);
+    }
+    // A GPU fence is a sync file to Mesa only with the dma-buf switch on (it checks each one it
+    // imports); without it the ABI is as before.
+    if request == super::gpu::SYNC_IOC_FILE_INFO && cx.kr().gpu.as_ref().is_some_and(|g| g.dmabuf())
+    {
+        let fence = match &file.borrow().kind {
+            FileKind::GpuFence(fence) => Some(std::os::fd::AsRawFd::as_raw_fd(fence)),
+            _ => None,
+        };
+        if let Some(fence) = fence {
+            return super::gpu::fence_info(cx, fence, arg);
+        }
+    }
     let ns = match &file.borrow().kind {
         FileKind::Proc {
             mnt,
@@ -3080,11 +3129,11 @@ pub(super) fn ioctl(cx: &mut Cx<'_>, fd: i32, request: u32, arg: u64) -> SysResu
     };
     let mut buf = vec![0u8; size];
     if !out {
-        cx.mm().read(UserSlice::new(arg, size), &mut buf)?;
+        cx.read_user(UserSlice::new(arg, size), &mut buf)?;
     }
     let rc = appine_hal::ioctl(host_fd, request as u64, &mut buf).map_err(Errno)?;
     if out {
-        cx.mm().write(UserSlice::new(arg, size), &buf)?;
+        cx.write_user(UserSlice::new(arg, size), &buf)?;
     }
     Ok(rc as u64)
 }
@@ -3269,7 +3318,7 @@ enum IoPath {
     FuseDev,
     /// Virtual ALSA control device (`/dev/snd/controlC0`): reads queued `snd_ctl_event` records.
     AlsaControl(Rc<super::AlsaControlFile>),
-    /// Virtual ALSA playback PCM (`/dev/snd/pcmC0D0p`): writes interleaved PCM frames.
+    /// Virtual ALSA PCM (`/dev/snd/pcmC0D0p` / `pcmC0D0c`): writes or reads interleaved frames.
     AlsaPcm(Rc<super::AlsaPcmFile>),
     /// Virtual ALSA global system timer (`/dev/snd/timer`): reads timer ticks.
     AlsaTimer(Rc<super::AlsaTimerFile>),
@@ -5948,7 +5997,7 @@ fn read_bytes_inner(
             Ok(message.len())
         }
         IoPath::AlsaControl(ctl) => super::audio::control_read(cx, &ctl, nonblock, buf),
-        IoPath::AlsaPcm(_) => Err(Errno::EINVAL),
+        IoPath::AlsaPcm(pcm) => super::audio::pcm_read_slice(cx, &pcm, nonblock, buf),
         IoPath::AlsaTimer(timer) => super::audio::timer_read(cx, &timer, nonblock, buf),
         IoPath::Mem(mm) => {
             let _pos = PosGuard::lock_if(cx, file, !pos_held && offset.is_none())?;
@@ -6005,8 +6054,9 @@ pub(super) fn file_accessed(cx: &Cx<'_>, f: &OpenFile) {
     }
     if let FileKind::Regular { ino, file, .. } = &f.kind
         && let Some(vfs) = cx.kr().vfs.as_deref()
+        && vfs.accessed(f.mnt, *ino, Some(file))
     {
-        vfs.accessed(f.mnt, *ino, Some(file));
+        cx.shared.invalidate_ovl_stat();
     }
 }
 
@@ -6303,7 +6353,11 @@ fn local_read(f: &mut OpenFile, buf: &mut [u8], offset: Option<u64>) -> Result<u
         }
         FileKind::Directory { .. } => return Err(Errno::EISDIR),
         FileKind::FsContext(ctx) => return ctx.borrow_mut().read_log(buf),
-        FileKind::Epoll(_) | FileKind::Pidfd(_) | FileKind::SeccompNotify(_) | FileKind::Bpf(_) => {
+        FileKind::Epoll(_)
+        | FileKind::Pidfd(_)
+        | FileKind::SeccompNotify(_)
+        | FileKind::Bpf(_)
+        | FileKind::DmaBuf(_) => {
             return Err(Errno::EINVAL);
         }
         _ => return Err(Errno::EBADF),
@@ -6896,7 +6950,8 @@ fn local_write(
         | FileKind::MessageQueue(_)
         | FileKind::SeccompNotify(_)
         | FileKind::FsContext(_)
-        | FileKind::Bpf(_) => Err(Errno::EINVAL),
+        | FileKind::Bpf(_)
+        | FileKind::DmaBuf(_) => Err(Errno::EINVAL),
         _ => Err(Errno::EBADF),
     }
 }
@@ -7567,8 +7622,8 @@ pub(super) fn getdents64(cx: &mut Cx<'_>, fd: i32, buf: u64, count: usize) -> Sy
         if vfs.store().attrs(*ino)?.nlink == 0 {
             return Err(Errno::ENOENT);
         }
-        if *flags & oflags::O_NOATIME == 0 {
-            vfs.accessed(*mnt, *ino, None);
+        if *flags & oflags::O_NOATIME == 0 && vfs.accessed(*mnt, *ino, None) {
+            cx.shared.invalidate_ovl_stat();
         }
     }
     let count = count as u32 as usize;
@@ -7775,6 +7830,17 @@ pub(super) fn lseek(cx: &mut Cx<'_>, fd: i32, offset: i64, whence: u32) -> SysRe
         FileKind::Device {
             block: Some(open), ..
         } => return super::loopdev::seek(&open.dev, pos, offset, whence),
+        // `dma_buf_llseek`: only `(0, SEEK_END)` and `(0, SEEK_SET)` are allowed, updating `f_pos`
+        // via `vfs_setpos`.
+        FileKind::DmaBuf(d) => {
+            let new = match (whence, offset) {
+                (SEEK_END, 0) => d.size(),
+                (SEEK_SET, 0) => 0,
+                _ => return Err(Errno::EINVAL),
+            };
+            *pos = new;
+            return Ok(new);
+        }
         // As with Linux's /dev/null and the like, seek always succeeds and stays at 0
         FileKind::Render { .. }
         | FileKind::GpuFence(_)
@@ -8121,14 +8187,18 @@ pub(super) fn faccessat(
     } else {
         cx.cred().for_access()
     };
-    let node = lookup_at_or_fd(
+    let (node_res, ovl_mnt) = lookup_at_or_fd_tracked(
         cx,
         &cred,
         dirfd,
         &path,
         flags,
         flags & AT_SYMLINK_NOFOLLOW == 0,
-    )?;
+    );
+    if cx.task.native_exec.get() {
+        cx.task.native_last_stat_ovl_mnt.set(ovl_mnt);
+    }
+    let node = node_res?;
     if let Node::Fuse(_, f) = node {
         let vfs = cx.vfs()?;
         let kind = vfs.kind(&cx.view(&vfs), &node)?;
@@ -8315,7 +8385,7 @@ pub(super) fn getcwd(cx: &mut Cx<'_>, buf: u64, size: u64) -> SysResult {
     if (size as usize) < path.len() {
         return Err(Errno::ERANGE);
     }
-    cx.mm().write(UserSlice::new(buf, path.len()), &path)?;
+    cx.write_user(UserSlice::new(buf, path.len()), &path)?;
     Ok(path.len() as u64)
 }
 
@@ -8335,7 +8405,11 @@ pub(super) fn readlinkat(
     // do_readlinkat: `empty ? -ENOENT : -EINVAL`)
     let empty = path.is_empty();
     let node = if !empty {
-        lookup_at(cx, dirfd, &path, false)?
+        let (res, ovl_mnt) = resolve_at_tracked(cx, &cx.cred(), dirfd, &path, false);
+        if cx.task.native_exec.get() {
+            cx.task.native_last_stat_ovl_mnt.set(ovl_mnt);
+        }
+        res?
     } else if dirfd == AT_FDCWD {
         cx.cwd()
     } else {
@@ -8347,7 +8421,10 @@ pub(super) fn readlinkat(
         r => r?,
     };
     let n = target.len().min(size);
-    cx.mm().write(UserSlice::new(buf, n), &target[..n])?;
+    cx.write_user(UserSlice::new(buf, n), &target[..n])?;
+    if cx.task.native_exec.get() && target.len() < crate::native::NATIVE_FAST_OUT_MAX {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(target);
+    }
     Ok(n as u64)
 }
 
@@ -8361,7 +8438,11 @@ pub(super) fn newfstatat(
     newfstatat_flags(flags)?;
     let path = read_path(cx, path)?;
     let (st, _) = stat_at(cx, dirfd, &path, flags, &mut StatxExtra::default())?;
-    put(cx, buf, st).map(|()| 0)
+    put(cx, buf, st)?;
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(st.to_vec());
+    }
+    Ok(0)
 }
 
 /// Linux 6.1's vfs_fstatat accepts all sync bits through vfs_statx. Only the statx syscall
@@ -8374,7 +8455,7 @@ pub(super) fn newfstatat_flags(flags: u32) -> Result<(), Errno> {
 }
 
 const STATX_BTIME: u32 = crate::vfs::fuse::STATX_BTIME;
-const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+pub(super) const AT_STATX_FORCE_SYNC: u32 = 0x2000;
 
 #[derive(Default)]
 pub(super) struct StatxExtra {
@@ -8415,12 +8496,12 @@ pub(super) fn statx(
     } else {
         (u64::from(mnt_id), STATX_MNT_ID)
     };
-    put(
-        cx,
-        buf,
-        encode_statx_attrs(&st, id, bit, extra.inode_flags, extra.btime_ns),
-    )
-    .map(|()| 0)
+    let encoded = encode_statx_attrs(&st, id, bit, extra.inode_flags, extra.btime_ns);
+    put(cx, buf, encoded)?;
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(encoded.to_vec());
+    }
+    Ok(0)
 }
 
 /// The `flags` and `mask` checks of statx; returns the flags for [`stat_at`].
@@ -8506,14 +8587,18 @@ fn stat_at(
         let vfs = cx.vfs()?;
         vfs.store().snapshot(|_| {
             let cred = cx.cred();
-            let node = lookup_at_or_fd(
+            let (node_res, ovl_mnt) = lookup_at_or_fd_tracked(
                 cx,
                 &cred,
                 dirfd,
                 path,
                 flags,
                 flags & AT_SYMLINK_NOFOLLOW == 0,
-            )?;
+            );
+            if cx.task.native_exec.get() {
+                cx.task.native_last_stat_ovl_mnt.set(ovl_mnt);
+            }
+            let node = node_res?;
             let (st, mnt) = node_stat(cx, &node, extra)?;
             Ok((owner_out(cx, st), mnt))
         })
@@ -8522,7 +8607,11 @@ fn stat_at(
 
 pub(super) fn fstat(cx: &mut Cx<'_>, fd: i32, buf: u64) -> SysResult {
     let st = owner_out(cx, file_stat(cx, &cx.fds().get(fd)?)?);
-    put(cx, buf, st).map(|()| 0)
+    put(cx, buf, st)?;
+    if cx.task.native_exec.get() {
+        *cx.task.native_last_stat_out.borrow_mut() = Some(st.to_vec());
+    }
+    Ok(0)
 }
 
 /// Turns the owner and group in a stat result into those in the caller's user namespace (65534
@@ -8861,6 +8950,17 @@ fn file_stat_attrs(
         | FileKind::GpuFence(_)
         | FileKind::FsContext(_)
         | FileKind::Bpf(_) => Ok(anon(1, 0o600, 0, ANON_DEV)),
+        // The dma-buf filesystem's inode: its own number, the buffer's size
+        FileKind::DmaBuf(d) => {
+            let st = Stat {
+                ino: d.ino(),
+                mode: 0o600,
+                nlink: 1,
+                size: d.size(),
+                ..Stat::default()
+            };
+            Ok(encode_stat(&st, ANON_DEV))
+        }
         // The device number is that of the mqueue filesystem of the queue's IPC namespace
         FileKind::MessageQueue(q) => {
             let q = q.borrow();
@@ -9036,6 +9136,7 @@ pub(crate) fn dev_ino(f: &OpenFile) -> (u64, u64) {
             (t.fs, pseudo::ino_of(&PseudoNode::Pts(t.fs, t.index)))
         }
         (_, Some(Node::Pseudo(_, p))) => (pseudo::fs_of(&p).dev(), pseudo::ino_of(&p)),
+        (FileKind::DmaBuf(d), _) => (ANON_DEV, d.ino()),
         _ => (ANON_DEV, 1),
     }
 }
@@ -11095,6 +11196,7 @@ pub(super) fn truncate(cx: &mut Cx<'_>, path: u64, len: i64) -> SysResult {
             make_private(cx, ino, Some(len))?;
             remove_privs(cx, ino)?;
             let host = object(ino)?;
+            reback_private_file_memfds(cx.kr(), ino, Some(&host));
             let tmpfs = tmpfs_size(&vfs, &node, ino, &host)?;
             truncate_regular(cx, &vfs, ino, &host, len, tmpfs)?;
             if inotify::active(cx.kr()) {
@@ -11320,21 +11422,58 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
     } else {
         len
     };
-    let result = if len == 0 {
-        appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
-    } else if tmpfs.is_some() && !zero {
-        // Reserve guest quota while leaving host holes sparse. On ext4, readahead into an
-        // unwritten extent can make SEEK_DATA and overlay copy-up see an untouched page.
-        if !keep && end > size {
-            host.set_len(end).map_err(host_errno)?;
-        }
-        appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+    let can_unlock = mode == 0
+        && tmpfs.is_none()
+        && len >= IO_CHUNK as u64
+        && logical.is_none()
+        && !cx.kr().seals.contains_key(&ino);
+    let cloned_host = if can_unlock {
+        host.try_clone().ok()
     } else {
-        appine_hal::fallocate(fd, mode as i32, offset, len)
+        None
     };
+    let (result, unlocked) = if let Some(cloned) = cloned_host {
+        drop(f);
+        drop(vfs);
+        let res = cx.unlocked(move || {
+            appine_hal::fallocate(std::os::fd::AsRawFd::as_raw_fd(&cloned), 0, offset, len)
+        });
+        (res, true)
+    } else {
+        let res = if len == 0 {
+            appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+        } else if tmpfs.is_some() && !zero {
+            // Reserve guest quota while leaving host holes sparse. On ext4, readahead into an
+            // unwritten extent can make SEEK_DATA and overlay copy-up see an untouched page.
+            if !keep && end > size {
+                host.set_len(end).map_err(host_errno)?;
+            }
+            appine_hal::set_times_fd(fd, None, Some(appine_hal::TIME_NOW))
+        } else {
+            appine_hal::fallocate(fd, mode as i32, offset, len)
+        };
+        drop(f);
+        drop(vfs);
+        (res, false)
+    };
+    let f = file.borrow();
+    let FileKind::Regular {
+        ino, file: host, ..
+    } = &f.kind
+    else {
+        unreachable!("checked Regular above");
+    };
+    let ino = *ino;
+    let vfs = cx.vfs()?;
     match result {
         Ok(()) => {}
         Err(e) if e == Errno::EOPNOTSUPP.0 => {
+            if unlocked {
+                // Re-validate flags, RLIMIT_FSIZE, and seals after releasing the BKL.
+                reject_flags(file_inode_flags(cx, &f)?, forbidden)?;
+                check_fsize(cx, end)?;
+                check_seals(cx, &f, false, |s| s.max(end))?;
+            }
             if zero {
                 let zeros = vec![0u8; IO_CHUNK];
                 let mut pos = offset;
@@ -11344,7 +11483,13 @@ pub(super) fn fallocate(cx: &mut Cx<'_>, fd: i32, mode: u32, offset: i64, len: i
                     pos += n as u64;
                 }
             }
-            if !keep && end > size {
+            let cur_size = if unlocked {
+                let cur_host_size = host.metadata().map_err(host_errno)?.len();
+                cur_host_size.max(vfs.memfd_size(ino).unwrap_or(0))
+            } else {
+                size
+            };
+            if !keep && end > cur_size {
                 host.set_len(end).map_err(host_errno)?;
             }
         }
@@ -11407,13 +11552,51 @@ fn lookup_at_or_fd(
     flags: u32,
     follow: bool,
 ) -> Result<Node, Errno> {
+    lookup_at_or_fd_inner(cx, cred, dirfd, path, flags, follow, false).0
+}
+
+/// Like [`lookup_at_or_fd`], also returning the root `Node::Overlay` mount ID when the entire walk
+/// stayed strictly inside that overlay mount (without touching submounts, bind mounts, pseudo
+/// filesystems, magic links, or FUSE).
+fn lookup_at_or_fd_tracked(
+    cx: &Cx<'_>,
+    cred: &Cred,
+    dirfd: i32,
+    path: &[u8],
+    flags: u32,
+    follow: bool,
+) -> (Result<Node, Errno>, Option<u64>) {
+    lookup_at_or_fd_inner(
+        cx,
+        cred,
+        dirfd,
+        path,
+        flags,
+        follow,
+        cx.task.native_exec.get(),
+    )
+}
+
+fn lookup_at_or_fd_inner(
+    cx: &Cx<'_>,
+    cred: &Cred,
+    dirfd: i32,
+    path: &[u8],
+    flags: u32,
+    follow: bool,
+    track_ovl: bool,
+) -> (Result<Node, Errno>, Option<u64>) {
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        if dirfd == AT_FDCWD {
-            return Ok(cx.cwd());
-        }
-        return cx.fds().get(dirfd)?.borrow().node().ok_or(Errno::EBADF);
+        let res = if dirfd == AT_FDCWD {
+            Ok(cx.cwd())
+        } else {
+            cx.fds()
+                .get(dirfd)
+                .and_then(|f| f.borrow().node().ok_or(Errno::EBADF))
+        };
+        return (res, None);
     }
-    resolve_at(cx, cred, dirfd, path, follow)
+    resolve_at_inner(cx, cred, dirfd, path, follow, track_ovl)
 }
 
 /// Resolves the path argument of the `*at` family with credentials `cred`.
@@ -11424,9 +11607,59 @@ fn resolve_at(
     path: &[u8],
     follow: bool,
 ) -> Result<Node, Errno> {
-    let start = start_dir(cx, dirfd, path)?;
-    let vfs = cx.vfs()?;
-    vfs.resolve(&cx.view(&vfs), cred, &cx.root(), &start, path, follow)
+    resolve_at_inner(cx, cred, dirfd, path, follow, false).0
+}
+
+/// Like [`resolve_at`], also tracking whether the entire path walk stayed strictly inside the
+/// root `Node::Overlay` mount.
+fn resolve_at_tracked(
+    cx: &Cx<'_>,
+    cred: &Cred,
+    dirfd: i32,
+    path: &[u8],
+    follow: bool,
+) -> (Result<Node, Errno>, Option<u64>) {
+    resolve_at_inner(cx, cred, dirfd, path, follow, cx.task.native_exec.get())
+}
+
+fn resolve_at_inner(
+    cx: &Cx<'_>,
+    cred: &Cred,
+    dirfd: i32,
+    path: &[u8],
+    follow: bool,
+    track_ovl: bool,
+) -> (Result<Node, Errno>, Option<u64>) {
+    let start = match start_dir(cx, dirfd, path) {
+        Ok(s) => s,
+        Err(e) => return (Err(e), None),
+    };
+    let vfs = match cx.vfs() {
+        Ok(v) => v,
+        Err(e) => return (Err(e), None),
+    };
+    let root = cx.root();
+    if !track_ovl {
+        return (
+            vfs.resolve(&cx.view(&vfs), cred, &root, &start, path, follow),
+            None,
+        );
+    }
+    let mut pure_ovl = false;
+    let res = vfs.resolve_tracking_overlay(
+        &cx.view(&vfs),
+        cred,
+        &root,
+        &start,
+        path,
+        follow,
+        &mut pure_ovl,
+    );
+    let mnt = match (&root, pure_ovl) {
+        (Node::Overlay(m, _), true) => Some(u64::from(*m)),
+        _ => None,
+    };
+    (res, mnt)
 }
 
 /// renameat2 in a synthetic filesystem (Linux's `do_renameat2` and `vfs_rename`, after the mount
@@ -12672,6 +12905,27 @@ fn executing_overlay(cx: &Cx<'_>, o: OvlId, real: Ino) -> bool {
                     .and_then(|exe| exe.ovl.as_ref())
                     .is_some_and(|(_, id, _)| *id == o)
         })
+}
+
+/// Re-backs any Direct Arena `memfd`-backed `PrivateFile` VMAs of `ino` before a writable open or
+/// path truncation mutates the file, so untouched clean pages continue observing file writes.
+fn reback_private_file_memfds(k: &Kernel, ino: Ino, host_file: Option<&std::fs::File>) {
+    use std::os::fd::AsRawFd;
+    if !crate::mm::any_private_file_memfd() {
+        return;
+    }
+    let host_id = host_file
+        .and_then(|f| appine_hal::fstat(f.as_raw_fd()).ok())
+        .map(|s| (s.st_dev, s.st_ino));
+    let mut seen = std::collections::HashSet::new();
+    for task in k.tasks.values() {
+        let mm = task.res.borrow().mm.clone();
+        if seen.insert(Rc::as_ptr(&mm))
+            && let Ok(mut m) = mm.try_borrow_mut()
+        {
+            m.reback_private_file_memfds(ino, host_id);
+        }
+    }
 }
 
 /// Whether `ino` is open for write (executing it is ETXTBSY).

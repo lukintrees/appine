@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/ipc"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 
 ## Active
 
@@ -117,6 +117,14 @@
 - **Tradeoffs**: Rejects previously accepted out-of-range writes with `EINVAL` to match upstream Linux 6.12 `ipc/mq_sysctl.c`.
 - **Watch out**: Remaining unverified upstream sysctl bounds (`aio-max-nr`, `lease-break-time`) stay tracked in `.agents/maps/kernel/sysctl.md`.
 - **Source**: 380ff224
+
+### D16: `shmget` creates SysV shared memory with `memfd` arena backing only when `Tier::uses_direct_arena()` is active
+
+- **What**: Capture `direct_arena = cx.kr().tier.uses_direct_arena()` before `cx.ipc_mut()` in `shmget` and call `SharedMemory::new_with_arena(size, direct_arena)` instead of unconditionally allocating `memfd` backing.
+- **Why**: Tier 0 and Tier 1 kernels do not use Direct Arena mirroring and should not spend `memfd` file descriptors on SysV shared memory segments.
+- **Tradeoffs**: Splits production callers on `SharedMemory::new_with_arena` from `#[cfg(test)]` callers on `SharedMemory::new`.
+- **Watch out**: None known.
+- **Source**: 2ef5f4ed
 
 ## Superseded
 

@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/fileio"`
 >
-> Last distilled: 2026-12-20 (HEAD = 3870be97)
+> Last distilled: 2026-12-27 (HEAD = 4841bd58)
 >
 > Decisions on file data I/O made before kernel/fileio was split from kernel/files (and before kernel/files was split from kernel/vfs) keep their parent tags and live in `.agents/decisions/kernel/files.md` (D3, D4 and the truncate-through-fd-link half of D2) and `.agents/decisions/kernel/vfs.md` (D11, D22, D24, D29, D33, D45, the `write_sync` half of D17, the write-path half of D41 and the file I/O halves of D36 and D37).
 
@@ -223,6 +223,14 @@
 - **Tradeoffs**: Keeps `cgroup::write` decoupled from `Shared::timers` (mirroring D17) at the cost of maintaining the cgroup filename match list at the `write_proc` syscall boundary.
 - **Watch out**: Any future cgroup memory knob requiring immediate periodic polling must also be added to `write_proc`'s match arm.
 - **Source**: 31d9e0b2
+
+### D28: Large default-mode unsealed store `fallocate` runs outside the BKL via a cloned host fd
+
+- **What**: Release the BKL via `cx.unlocked` around `appine_hal::fallocate` using `host.try_clone()` when `mode == 0 && tmpfs.is_none() && len >= IO_CHUNK && logical.is_none() && !cx.kr().seals.contains_key(&ino)` (falling back to BKL-held on `try_clone()` error), then re-borrow `file`/`ino` and re-check `inode_flags`, `RLIMIT_FSIZE`, seals, and refreshed `host.metadata()` only in the `Err(EOPNOTSUPP)` fallback arm.
+- **Why**: Default-mode store `fallocate` calls of `>= 64 KiB` previously held the global BKL across host disk allocation and stalled unrelated guest threads.
+- **Tradeoffs**: Sealed files, tmpfs, `KEEP_SIZE`/`PUNCH_HOLE`/`ZERO_RANGE`, and `< 64 KiB` allocations stay under the BKL, while eligible calls transiently duplicate one host fd.
+- **Watch out**: Concurrent guest `ftruncate` or `write` during unlocked `fallocate` relies on host filesystem inode locking, and `EMFILE`-constrained workloads should be monitored for BKL-held fallback frequency.
+- **Source**: 7bc39396
 
 ## Superseded
 

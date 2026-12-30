@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/tabbar"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9)
+> Last distilled: 2026-12-29 (HEAD = 768ab333)
 >
 > Decisions on android/tabbar made before it was split from android/terminal keep their `android/terminal` tags and live in `.agents/decisions/android/terminal.md`: D4, D18–D24, D27, the drawing half of D39, D51, D54 and D63–D65 (D63 also retains later activity-owned integration).
 
@@ -40,15 +40,17 @@
 - **Watch out**: Check ended-tab fading, wallpaper palettes and small-label readability on devices.
 - **Source**: 71e94b55
 
-### D5: Tab bar shows a conditional `□` display-switcher button between Import and More
+### D5: Tab bar shows a conditional `W` display-switcher button and optically centres fixed bar glyphs
 
-- **What**: `TabBarView` adds a `□` button between `@` (Import) and `⋮` (More) that starts `View.GONE`, toggles via `setDisplayVisible(Boolean)`, and dynamically adjusts the scrolling tab row's end padding between 128 dp and 160 dp.
-- **Why**: Users returning to the terminal while graphical windows remain running need a compact, clutter-free control to switch back without opening the overflow menu.
-- **Tradeoffs**: Showing the button narrows the visible scrolling tab strip by 32 dp while graphical windows are active.
-- **Watch out**: Check system font rendering of `□` across OEM fonts on physical devices alongside the other symbolic controls.
-- **Source**: de5bb148
+- **What**: `TabBarView` adds a conditional ASCII `W` button between `@` (Import) and `⋮` (More) that starts `View.GONE`, toggles via `setDisplayVisible(Boolean)` (shifting tab-row end padding between 128 dp and 160 dp), and delegates every fixed bar button's `onDraw` to `ExtraKeysView.drawCenteredGlyph(canvas, this)` while preserving `TextView` accessibility, tooltips, and ripples.
+- **Why**: `W` (Wayland/Window) is clearer than `□` across OEM fonts, conditional placement avoids clutter when no graphical windows run, and sharing `ExtraKeysView.drawCenteredGlyph` eliminates optical vertical sag on bar glyphs without duplicating bounds math or per-button `Rect`s.
+- **Tradeoffs**: Showing the button narrows the scrolling tab strip by 32 dp, mixes one Latin letter (`W`) into symbolic controls, and adds one more helper dependency from `android/tabbar` into `android/keys`.
+- **Watch out**: Verify `W` readability in non-English locales and visual alignment of `⧉`, `×`, `+`, `@`/`■`, `W`, and `⋮` alongside `TabNumber` digits across physical devices and non-Roboto OEM fonts.
+- **Source**: de5bb148, fe203f00, 95072457
 
 ## Superseded
 - ~~Terminal-only bounds inherited from android/terminal 34348eda, then terminal-and-key bounds in 562f2d78~~ → replaced by **D2** in 562f2d78 and 4918eabc (2026-11-15; cross-module first link)
 - ~~Tab-title toasts inherited from android/terminal D18~~ → replaced by **D3** in 655d37ec (2026-11-16; cross-module link, other parent constraints retained)
 - ~~Direct primary-color selection in android/terminal D20 and D63~~ → replaced by **D4** in 71e94b55 (2026-11-17), retaining layout and animation.
+- ~~`□` display-switcher glyph choice in D5 (de5bb148)~~ → replaced by **D5** in fe203f00 (2026-12-27; conditional placement and 128 dp / 160 dp end padding retained)
+- ~~Inline `onDraw` bounds math and per-button scratch `Rect`s in `TabBarView.button(...)` (fe203f00)~~ → replaced by **D5** in 95072457 (2026-12-27, implicit refinement)

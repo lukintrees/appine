@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: android/terminal"`
 >
-> Last distilled: 2026-12-17 (HEAD = a60d888f). D1–D3 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D3 were seeded by hand from the retired design
 > doc §11.5 and the round records in `docs/rounds/`, so their sources cite rounds; later entries
 > cite commits.
 
@@ -66,7 +66,7 @@
 - **D65** — `TabListView` keeps `DefaultItemAnimator` while nonempty `DiffUtil` payloads perform partial content binds and empty payloads force full binds, with rapid closes and shrinking viewports still needing verification (3cdebc8f; 39e55b4b)
 - **D68** — Short Settings summaries omit trailing periods, separate clauses with commas, use `HOME` in file-access copy and spell out volume directions while explanatory prose keeps punctuation, with device wrapping unverified (84866dc1, 5bd37526; 39e55b4b)
 
-> The earlier pins for D26, D38 and D50 preserve their pre-update wording. All three entries now appear in full detail below.
+> The earlier pins for D26, D38 and D50 preserve their pre-update wording; their updated full text is recovered from the 3aa7faaa batch below.
 
 > Full text of D12, D31, D60, D67, D70 and D71: `git show 44857822d009281d401464f940c755961582312e:.agents/decisions/android/terminal.md`
 
@@ -94,163 +94,30 @@
 - **D54** — Shared `TabMarks` renders progress, dots and TalkBack text for both tab bar and identity-matched list snapshots while containers keep redraw scheduling and bar animations, preserving Kotlin property-initializer order, report precedence and hide cleanup with TalkBack/OEM fonts needing device checks (807e9ba1, 20137e4c, d053be24, d729eaf1; 39e55b4b)
 - **D56** — Settings labels distinguish login choices from username summaries and writable home from read-only system files behind the shared access gate, keep Tier numbers and screen-off notification state, add project/version labels and offer "Paste as is" or "Drop trailing newlines", preserving placeholders with final copy/vendor fonts/large scales needing visual checks (b2f96a63, 75123eef, cf4f5e20, 1e5de64e; 20137e4c; d0a74e94, 0b3c5d8a, d0ddf170, 6f5be4da; d053be24; 39e55b4b)
 
+> Full text of D4, D11, D13, D26, D36, D38, D41, D50, D62, D63, D66, D69 and D72–D79: `git show 3aa7faaa4f73c60b387ed94d875cd8b3057a4a7f:.agents/decisions/android/terminal.md`
+
+- **D4** — `android/terminal` owns `MainActivity`, `TerminalLayout`, `TerminalLinks`, `NotificationPermission`, `BatteryOptimization`, `LocalNetworkPermission`, `SearchBarView`, `Ui.kt` and shared resources while `android/tabbar`, `android/keys`, `android/file-import`, privacy, licenses and VT implementation live in child modules; preserve final input/clipboard checks, explicit shared-file exclusions and the search-highlight vs. view-overlay distinction (12c4afa, d42013d (file list since updated by 394aecf, 6ffb912, b38d29c, d965886 and 4311150; map fully refreshed in d9e1f0c; debts since closed by 22c8ab0, ddbfb9b, 3f45ad0, 600700b and e12f560); b58c6494, 165b5f99, 9c6c51a7, 9015b244, 81f60bef; d053be24; 60790c14; 39e55b4b, 7a931d97, 43a93c0a, 0e3bd4c3)
+- **D11** — `Ctrl+Shift+T`, `Ctrl+Shift+W` (sharing single-tab busy close confirmation), `Ctrl+Tab` and `Ctrl+Shift+Tab` manage tabs via `onProvideKeyboardShortcuts`, withheld from guest programs and untested with real hardware keyboards or Ctrl-intercepting IMEs (2af55e2 (its swipe and renaming removed in 1eac62e), 71790fde)
+- **D13** — Apply Material 3 dynamic colors before building UI under D50, match chrome/bars to the terminal background (`#eff1f5` Catppuccin Latte light / `#000000` dark), blend `colorOnSurfaceVariant` 40% toward bg (~3.02:1 light; ended/disabled 38% ~1.45:1) and selected `colorPrimary` 25% toward black/white; keep secure FragmentActivity windows, framework tint attrs, primary handles and D20 indicators, with OEM palettes and Android 11 purple unverified (55be399, 97707b7, d16025a; 883e652, d48dd10; f61072f3; 0709982; d053be24; 4c639565; 39e55b4b; 71e94b55, 4976b6f2, 3ddcc3bb, 6bf21519, 934a0e9a)
+- **D26** — Pad `TerminalLayout`'s unclipped root with `systemBars() | displayCutout() | ime()` flooring bottom at `maxOf(room.bottom, mandatorySystemGestures().bottom)` and translate extra keys along `WindowInsetsAnimationCompat` (`DISPATCH_MODE_STOP`); HyperOS thin-bar insets, OEM cutouts, gesture-pill clearance and non-Gboard IMEs need device verification (cee87ba, 49c99c9f)
+- **D36** — `vt.c` captures bell, OSC 52 writes (text/plain <= 256 KiB), OSC 9/777 (<= 4 KiB) and OSC 52 reads (resumed/focused/unlocked activity claims one batch, previews, rechecks on accept, replies empty on dismiss; 100 ms `REJECT` haptic, 500 ms cursor blink, `EXTRA_TAB`); keep effects struct aligned, clear `osc_open` on app writes, and note real devices/Android 11–12 remain untried (d89b5fa (with android/service D19); 90911a2, 600700b (clipboard reads), d10f2973, f3d226d5, ab417943)
+- **D38** — Cap scrollback at 10,000 lines / 10 MiB, match native/pre-frame defaults (white on black dark, `#4c4f69` on `#eff1f5` light) with foreground cursor, advertise DA1 52 when clipboard writes are allowed, reject OSC 5522 > 1 MiB (`EFBIG`), and keep OSC 10–12 across reset; 3.5–10 MiB D42 reclaim measured on macOS only (b5980ae, 90911a2, 755a96b, 39e55b4b, 4976b6f2, 6bf21519)
+- **D41** — `SearchBarView` replaces `TabBarView` (Find / `Ctrl+Shift+F`, Enter/↑ older, Shift+Enter/↓ newer, Back/×/Esc/tab-switch closes keeping text) with 4 ms/frame `GhosttySearch` (cell bits 14–15, 2 dp scrollbar marks every 500 ms) and local extra-key editing under privacy check; keep `vt.c`/`VtFrame` aligned, note ASCII-only search and disabled fallback line spacing, with Android 16 Back untried on device (ddbfb9b, 48982fe; 49e8b08 (read by `VtFrame`); 61df6915; dfbf8eab; 5e1f851d; 20137e4c; f61072f3; d053be24; 39e55b4b; b5303dd3, 5fed6c24)
+- **D50** — Follow system or override only `uiMode` on an empty `Configuration` for forced Dark/Light, recreating on choice or system night-bit changes (with early-`onStart` binding guard), persisting `font_size_dp`, and reading `EXTRA_TAB` only on fresh non-history launch (else activity/service current, focus, last); verify rotation, split-screen and system-bar icons on device (e12f560, 4976b6f2, 3ddcc3bb)
+- **D62** — The `@` button imports sanitized, collision-numbered copies into the resolved login home (turning into Stop while copying), presenting monospace paths and privacy-rechecked shell-escaped Copy when resumed and unlocked; completed files survive cancel/death, publication stays in `android/file-import`, and cloud/vendor pickers need verification (165b5f99; d053be24; 39e55b4b, f495f2cc)
+- **D63** — `TabListView` overlays the terminal/keys/banner column below the top bar (`32 dp` rows, max 10 visible, terminal bg, shared selected color), hides covered controls from a11y, dismisses on exposed-key taps without sending input, and removes reserved margin when disabled; animation clipping, TalkBack and split-screen dismissal need device checks (34348eda, 5c49c5a7, 562f2d78, 4918eabc; 39e55b4b; 71e94b55, 4976b6f2)
+- **D66** — Start-aligned `32 dp` notification banner (`14 dp` text, `10 dp` horizontal padding, close button, fallback line spacing off) persists dismissal separately from `MainActivity` request history via shared `NotificationPermission` (privacy-checked, API 13+ request-once, settings fallback); check Android 11–12, vendor settings and TalkBack on device (f61072f3, 4918eabc, ce38e763; 39e55b4b, 0e3bd4c3)
+- **D69** — Dismissible `32 dp` battery-exemption banner below notifications launches the privacy-checked system request (up to `96 dp` stacked with notification and API 37+ local-network banners, Settings fallback); vendor dialogs and missing-handler behavior need device checks (7a931d97, 0e3bd4c3)
+- **D72** — Mode-1004 focus events write to the supplied running session after checking the privacy gate so tab switches never misroute focus-out and locked activities suppress focus bytes (ae1e05e0)
+- **D73** — Listen notifications localize the short connection prompt across all five locales with parenthesized port mapping beside the endpoint; preserve the endpoint placeholder and guest/phone port argument order (118e3d96)
+- **D74** — Port mappings dialog (above Settings) fetches protocol and Linux port → phone port rows with the LAN IP once above nonempty rows and privacy-rechecked Copy IP that dismisses; keep positional port args aligned and discard callbacks after dismissal or service replacement (46f3f5e5, 4d52a6b9, 09abc97f)
+- **D75** — Package-source preset names, custom state, replacement confirmation and errors use shared five-locale translations; keep preset and destination-path placeholders intact (b7f8f58f)
+- **D76** — On API 37+, a dismissible `32 dp` local-network banner below battery usage and Settings row use shared `requestPermissionOnce` (separate from dismissal in `MainActivity` prefs) for `ACCESS_LOCAL_NETWORK` with app-details fallback; verify the API 37 dialog, three-banner layout and translations on device (43a93c0a, 0e3bd4c3)
+- **D77** — `MainActivity.onSettingsChanged()` syncs `Settings.englishKeyboard` to both `layout.screen` and `SearchBarView` (`field.imeHintLocales` + `restartInput`) with five-locale strings; behavior depends on the active IME honoring `EditorInfo.hintLocales` (30970360)
+- **D78** — `TerminalLayout.showStatus` hosts `statusProgress` (`LinearProgressIndicator`) and a softer `statusCancel` (`colorOnSurfaceVariant`/`colorOutlineVariant`, `24 dp` top margin, hidden once finalizing via `canCancel`) with five-locale backup and `backup_finalizing` copy; keep the 150 ms progress throttle and verify button contrast and `zh-Hant`/`ja`/`ko` translations on device (7c8c57c9, 0e8b2b24)
+- **D79** — Toast-flagged `TerminalService.Notice` values dispatch through `MainActivity.showToast(..., long = true)` (privacy-suppressed and cancelled in `onPause`), with single-paragraph backup dialogs and no trailing periods on single-sentence backup/mirror toasts across five locales; verify long error wrapping and `zh-Hant`/`ja`/`ko` copy on device (8ec2095f)
+
 ## Active (full detail)
-
-### D13: The terminal follows the selected theme and blends controls against its background
-
-- **What**: Apply Material 3 dynamic colors before building the terminal UI under D50’s theme choice, match chrome and system bars to the selected terminal background, and blend `colorOnSurfaceVariant` labels 40% toward that background and selected `colorPrimary` labels or indicators 25% toward black in light mode or white in dark mode.
-- **Why**: Matching the grid and chrome avoids a flash before the first frame, while the two blends distinguish ordinary and selected controls in either theme.
-- **Tradeoffs**: Light mode uses Catppuccin Latte Base and Text beneath dynamic Material dialogs and menus, with ordinary light labels near 3.02:1 contrast and ended tabs or disabled import at 38% opacity near 1.45:1.
-- **Watch out**: Preserve secure FragmentActivity windows, framework tint attributes, primary-colored selection handles and D20’s hand-drawn indicators, and check small labels, system-bar icons, IME insets and AppCompat menus on OEM palettes and Android 11’s baseline purple.
-- **Source**: 55be399, 97707b7, d16025a; 883e652, d48dd10; f61072f3; 0709982; d053be24; 4c639565; 39e55b4b; 71e94b55, 4976b6f2, 3ddcc3bb, 6bf21519, 934a0e9a
-
-### D4: The terminal activity coordinates controls with separate view and import owners
-- **What**: android/terminal owns MainActivity, TerminalLayout, TerminalLinks, NotificationPermission, BatteryOptimization, LocalNetworkPermission, SearchBarView, Ui.kt and shared resources; tab controls belong to android/tabbar, extra keys to android/keys and retained imports to android/file-import, alongside the existing privacy, license and terminal implementation modules.
-- **Why**: Separating independently maintained subsystems makes the oversized parent map practical to read and maintain.
-- **Tradeoffs**: Cross-boundary work follows child maps, while shared page/string/theme resources and Ui.showPrivate remain here and historical decisions retain parent tags and IDs.
-- **Watch out**: Preserve final input and clipboard checks, explicit shared-file exclusions and the distinction between frame-driven search highlights and view overlays; these pre-split qualifications remain discoverable through the child maps and are not resolved by the ownership split.
-- **Source**: 12c4afa, d42013d (file list since updated by 394aecf, 6ffb912, b38d29c, d965886 and 4311150; map fully refreshed in d9e1f0c; debts since closed by 22c8ab0, ddbfb9b, 3f45ad0, 600700b and e12f560); b58c6494, 165b5f99, 9c6c51a7, 9015b244, 81f60bef; d053be24; 60790c14; 39e55b4b, 7a931d97, 43a93c0a, 0e3bd4c3
-
-### D36: Bells, OSC 52 clipboard writes and reads, OSC 9/777 notifications and cursor blinking are wired
-- **What**: vt.c records effects during `feed` (a bell count, the last clipboard write as text/plain up to 256 KiB or a clear, the last notification's title and body up to 4 KiB, and OSC 52 reads, found by stopping at OSC boundaries), the pump takes them after each read (`appine_vt_take_effects`) and calls `VtSession.onBell`, `onClipboard`, `onNotification` and the clipboard-read path (routed by android/service D19), a read from the tab in front is asked about in `MainActivity` and answered through the tab's writer in Ghostty's form (empty when denied), `VtView.bell` vibrates with the REJECT haptic at most every 100 ms, the cursor blinks every 500 ms while the terminal's cursor blinks (D47) and the view and window have focus, and `MainActivity` shows the tab a notification names (`EXTRA_TAB`) once bound. A resumed, focused and unlocked activity claims one session batch before reading a clipboard preview, rechecks authorization on acceptance and resolves a dismissed active prompt with an empty reply.
-- **Why**: Programs' bells, OSC 52 writes and reads, OSC 9/777 notifications and blinking cursors were ignored though libghostty-vt reports them and Ghostty asks before a read, so copying from tmux or neovim and noticing a CLI waiting for input in another tab were impossible.
-- **Tradeoffs**: Several notifications in one read keep only the last; only text clipboard contents are supported, and a write over 256 KiB is denied rather than cut; an unclaimed background read can wait up to the session deadline, and OSC 5522 reads and Kitty paste events stay refused; bells and notifications pass through the main thread's queue.
-- **Watch out**: The effects struct is shared by vt.c and vt.rs and must change on both sides; any app write that can end a program's string must clear vt.c's `osc_open`; the vibration depends on the system's touch-feedback setting; real devices and Android 11 and 12 were not tried.
-- **Source**: d89b5fa (with android/service D19); 90911a2, 600700b (clipboard reads), d10f2973, f3d226d5, ab417943
-
-### D41: The scrollback is searched from a bar in the tab bar's place, with matches marked in the cells and on the scroll bar
-- **What**: `SearchBarView` stands in for `TabBarView` (Find in ⋮ or Ctrl+Shift+F; Enter or ↑ for older, Shift+Enter or ↓ for newer, nothing selected until a step; AndroidX Back, ×, Esc or another tab closing it, the last text kept); vt.c drives one `GhosttySearch` from `appine_vt_frame` for at most 4 ms per frame, marks the viewport's matches in cell attribute bits 14–15 with the count in the header and steps back to the selected match's place after a resize, and `appine_vt_search_rows` gives the matches' rows for 2 dp marks under the scroll bar's thumb, taken again when the count or the selected match changes or every 500 ms while frames change. Focused search consumes extra-key editing and navigation locally, with Escape closing search, arrows stepping matches or moving the selection, and the privacy gate checked first.
-- **Why**: There was no way to find text in the scrollback, though libghostty-vt searches the screen and scrollback and lists every match.
-- **Tradeoffs**: The tab bar is hidden while searching, so Ctrl+Tab or enabled volume-key switching ends the search; the focused search field consumes extra keys; a resize with a match selected blocks on finishing the search; vt.c keeps a copy of all matches (about 64 bytes each) while searching, and marks may lag a pruned scrollback by up to 500 ms.
-- **Watch out**: The frame format changes in vt.c and `VtFrame` together; reselecting by place could pick another match if a resize changed which exist; libghostty-vt's search (case-insensitive for ASCII only) may change with an upgrade; the Android 16 Back path is untried on a device; native tooltips, permission banners and the search field inherit disabled fallback line spacing from the terminal theme, and the count uses 14 dp labels, risking tall-glyph clipping and less input width on narrow screens.
-- **Source**: ddbfb9b, 48982fe; 49e8b08 (read by `VtFrame`); 61df6915; dfbf8eab; 5e1f851d; 20137e4c; f61072f3; d053be24; 39e55b4b; b5303dd3, 5fed6c24
-
-### D62: The file button imports copies into the resolved login home
-
-- **What**: The @ action picks documents for a retained import that assigns login ownership and sanitizes and numbers colliding names in the resolved login home and becomes Stop during copying, while the resumed, unlocked activity presents results and rechecks privacy before copying shell-escaped paths without a newline.
-- **Why**: CLI users need a direct file picker and usable paths to the imported copies.
-- **Tradeoffs**: The target follows the login account independently of tab cwd or effective user, and completed files survive cancellation or process death even though a pending batch cannot resume after process death.
-- **Watch out**: A provider can outlive cancellation without holding the rootfs lock, so keep publication with android/file-import, show completed paths in monospace after a blank line and verify cloud or vendor pickers.
-- **Source**: 165b5f99; d053be24; 39e55b4b, f495f2cc
-
-### D63: A title list overlays the complete terminal content column
-
-- **What**: TabListView renders session-identity snapshots in a RecyclerView overlay using the terminal background with 32 dp rows and at most ten visible rows, layered after the terminal/keys/banner column under the separate top bar; disabling its button removes the reserved margin, closes the list and reveals the current tab after layout.
-- **Why**: Titles and status need to be accessible without sacrificing terminal focus or allowing bottom keys to cover the list.
-- **Tradeoffs**: The list covers content, uses the shared selected color for list labels (android/tabbar D4), ellipsizes titles and temporarily hides covered controls from accessibility; taps on exposed keys dismiss it without sending input.
-- **Watch out**: Preserve focus, close policy and unclipped IME-translated keys; animation clipping, TalkBack and live split-screen dismissal remain incompletely verified.
-- **Source**: 34348eda, 5c49c5a7, 562f2d78, 4918eabc; 39e55b4b; 71e94b55, 4976b6f2
-
-### D66: Notification authorization is explicit and the banner can stay dismissed
-
-- **What**: A start-aligned 32 dp banner uses 14 dp text, 10 dp horizontal padding and a separate accessible close button with fallback line spacing disabled and shared button styling, persists dismissal independently of attempts, and shares NotificationPermission with Settings while preserving privacy checks, Android 13+ request-once behavior and settings fallback.
-- **Why**: Users should choose when to authorize notifications and be able to reclaim terminal space afterward.
-- **Tradeoffs**: Dismissal survives permission revocation, upgraded installations without request history may go straight to settings, and disabled individual channels do not trigger the banner.
-- **Watch out**: Keep notification request history in the original MainActivity preference file when sharing the runtime launcher and request-once helper with local-network access, refresh on results and resume, and check Android 11–12, vendor settings, fallback navigation, TalkBack and spacing on devices.
-- **Source**: f61072f3, 4918eabc, ce38e763; 39e55b4b, 0e3bd4c3
-
-### D69: The terminal can request a battery optimization exemption
-
-- **What**: Show a 32 dp banner below notifications while the exemption is missing, check the privacy gate on tap, launch the system request and remember dismissal separately.
-- **Why**: Background command users need a discoverable way to request unrestricted battery use.
-- **Tradeoffs**: Each visible banner costs 32 dp, up to 96 dp with notification and local-network prompts on Android 17+, and Settings provides another route after dismissal.
-- **Watch out**: Vendor confirmation dialogs and missing-handler behavior still need device checks.
-- **Source**: 7a931d97, 0e3bd4c3
-
-### D11: Desktop shortcuts open, close and cycle tabs
-- **What**: Ctrl+Shift+T, Ctrl+Shift+W, Ctrl+Tab and Ctrl+Shift+Tab open, close and cycle tabs, listed by `onProvideKeyboardShortcuts`. Ctrl+Shift+W and single-tab close controls now share the running-tab confirmation.
-- **Why**: Hardware-keyboard users had no keys for tabs.
-- **Tradeoffs**: Programs no longer receive those four key combinations.
-- **Watch out**: The shortcuts are untested with real keyboards and with IMEs that take Ctrl combinations.
-- **Source**: 2af55e2 (its swipe and renaming removed in 1eac62e), 71790fde
-
-### D72: Focus events target the session that generated the change
-
-- **What**: Write the mode-1004 event to the supplied running session after checking the privacy gate.
-- **Why**: Switching tabs can change the current session before focus-out is sent.
-- **Tradeoffs**: The host callback carries session identity.
-- **Watch out**: A locked activity must suppress focus bytes.
-- **Source**: ae1e05e0
-
-### D38: Scrollback and clipboard limits apply in both terminal palettes
-
-- **What**: Cap scrollback at 10,000 lines or 10 MiB, use theme-matched foreground and background defaults with a foreground-colored cursor, advertise DA1 capability 52 when clipboard writes are allowed, and reject any OSC 5522 representation over 1 MiB.
-- **Why**: Explicit colors support queries and reverse video, while separate limits bound retained history and clipboard buffering.
-- **Tradeoffs**: Wide grids retain fewer lines, oversized writes fail in full with `EFBIG`, OSC 12 defaults to the foreground, and a full reset preserves OSC 10–12 color overrides.
-- **Watch out**: Keep pre-frame colors aligned with the native grid (white on black in dark mode, `#4c4f69` on `#eff1f5` in light mode) and account for the 3.5–10 MiB per full tab reclaimed by D42 compression, measured on macOS only.
-- **Source**: b5980ae, 90911a2, 755a96b, 39e55b4b, 4976b6f2, 6bf21519
-
-### D50: Activity recreation preserves the selected tab and applies only the requested night mode
-
-- **What**: Follow system by default or override only `uiMode` in an empty configuration for forced Dark or Light, and recreate on choice changes or a system night-bit change while following system.
-- **Why**: Limiting the override keeps handled rotation and window dimensions live, while checks on start before binding, resume, configuration and settings changes catch split-screen updates.
-- **Tradeoffs**: Density changes still recreate the UI and drop transient state such as an open clipboard prompt, font size survives in `font_size_dp` after migrating old pixels at current density, and an early `onStart` recreation needs a binding guard.
-- **Watch out**: At creation read `EXTRA_TAB` only on a fresh non-history launch, otherwise prefer the activity’s current tab, service current tab, restored focus and last tab in order, and verify rotation, split-screen, clipboard-prompt dismissal and system-bar icons on device.
-- **Source**: e12f560, 4976b6f2, 3ddcc3bb
-
-### D73: Listen notifications localize the connection prompt and port mapping
-
-- **What**: Use a short connection prompt in all five app languages and let each translation place the parenthesized port mapping beside the endpoint.
-- **Why**: Readers need to see which address to enter on another device.
-- **Tradeoffs**: Long addresses and port mappings can wrap on a narrow notification.
-- **Watch out**: Preserve the endpoint placeholder and the guest and phone port arguments in each translation.
-- **Source**: 118e3d96
-
-### D74: The Port mappings dialog shows Linux ports first and can copy the phone’s LAN IP
-
-- **What**: Open Port mappings above Settings to show a fresh snapshot with protocol and Linux port → phone port on each row, placing the available LAN IP once above nonempty rows and dismissing after Copy IP.
-- **Why**: Users can look up a known Linux service port and the phone address after its listen notification disappears.
-- **Tradeoffs**: Users reopen the dialog to refresh it or consult the rows after copying, and individual services may be unreachable at the displayed IP.
-- **Watch out**: Keep the positional port arguments aligned in every locale, discard callbacks after dismissal or service replacement, and recheck privacy before copying the displayed IP.
-- **Source**: 46f3f5e5, 4d52a6b9, 09abc97f
-
-### D75: Package-source choices and replacement prompts use shared translations
-
-- **What**: Localize the four preset names, custom state, replacement confirmation and errors in the shared resources for all five app languages.
-- **Why**: The picker must identify the selected preset and show which guest file a replacement will overwrite.
-- **Tradeoffs**: Each new preset needs a label in every locale.
-- **Watch out**: Keep the preset and destination-path placeholders intact in translations.
-- **Source**: b7f8f58f
-
-### D76: Local-network access requires an explicit permission action on Android 17 and later
-
-- **What**: On API 37+, show a dismissible 32 dp banner below battery usage when `ACCESS_LOCAL_NETWORK` is missing and let an unlocked tap in the banner or Settings request it once, opening app details on later attempts.
-- **Why**: Guest sockets use Appine’s network grant, and an explicit tap lets users choose when to see the system prompt.
-- **Tradeoffs**: LAN peers remain unavailable until access is granted, and three visible permission banners can take 96 dp.
-- **Watch out**: Keep request history separate from dismissal in MainActivity preferences through the shared `requestPermissionOnce` helper, refresh on result and resume, and verify the API 37 dialog, fallback, three-banner layout and translations on device.
-- **Source**: 43a93c0a, 0e3bd4c3
-
-### D26: The terminal clears the cutout and bottom mandatory gesture zone while extra keys follow the IME
-
-- **What**: Pad `TerminalLayout`'s root with `systemBars() | displayCutout() | ime()` without clipping, floor only the bottom edge with `maxOf(room.bottom, mandatorySystemGestures().bottom)`, and translate extra keys along the IME's `WindowInsetsAnimationCompat` (`DISPATCH_MODE_STOP`) without altering `ExtraKeysView` touch handling or `keysFollowIme`.
-- **Why**: Edge-to-edge windows can reach into display cutouts in landscape, and under gesture navigation `navigationBars().bottom` is often shorter than the bottom swipe-up gesture strip (or zero when the pill is hidden), leaving extra keys inside the home/recents trigger area.
-- **Tradeoffs**: Reclaims slightly less terminal height when the IME is hidden under gesture navigation (typically ~8 dp, or ~24–32 dp with a hidden pill) and adds a black cutout strip in landscape, while adding zero extra padding when the IME is open or under 3-button navigation and letting root children draw into bar room.
-- **Watch out**: OEM ROMs such as HyperOS may report `mandatorySystemGestures().bottom` equal to a thin navigation bar, any other view meant to follow the IME needs its own translation, and gesture-pill visible/hidden clearance, OEM cutouts and non-Gboard IMEs still need device verification.
-- **Source**: cee87ba, 49c99c9f
-
-### D77: The default English keyboard hint applies to both the terminal and the search bar
-
-- **What**: Sync `Settings.englishKeyboard` to both `layout.screen` and `layout.searchBar` in `MainActivity.onSettingsChanged()`, update `SearchBarView.setEnglishKeyboard(on)` to set `field.imeHintLocales` directly with early return and `InputMethodManager.restartInput(field)`, and localize the title and on/off summaries across all five app locales.
-- **Why**: Applying the English keyboard preference consistently to both the terminal and its find bar matches user expectations while keeping five-locale copy honest about IME dependence.
-- **Tradeoffs**: Users searching CJK output in the find bar receive the same English default hint when enabled, though manual IME language switching remains available.
-- **Watch out**: `EditText.setImeHintLocales` depends on the active IME honoring `EditorInfo.hintLocales`.
-- **Source**: 30970360
-
-### D78: Full-screen status hosts backup progress, finalizing copy, and a softer cancellable button
-
-- **What**: Extend `TerminalLayout.showStatus` with an optional `LinearProgressIndicator` (`statusProgress`) and `OutlinedButton` (`statusCancel`, styled with `colorOnSurfaceVariant` text, `colorOutlineVariant` stroke, and 24 dp top margin), wire `MainActivity.onProgress` to `service.backup` gating `onCancel` on `bk?.takeIf { it.canCancel }`, and localize backup UI, error, and `backup_finalizing` strings across all five app locales.
-- **Why**: After Settings finishes on backup confirmation, `MainActivity` needs determinate progress and a muted, accessible Cancel action that disappears once uninterruptible finalizing begins.
-- **Tradeoffs**: Reuses the full-screen status container rather than adding a separate activity, and lower-contrast outline/text reduces button prominence relative to default primary styling.
-- **Watch out**: Keep `TerminalService`'s 150 ms UI progress throttle to avoid excessive layout passes, and verify button contrast on Catppuccin Latte (`#eff1f5`) and pure black (`#000000`) under varied dynamic palettes plus non-English/Chinese `backup_finalizing` translations on device.
-- **Source**: 7c8c57c9, 0e8b2b24
-
-### D79: Toast-flagged service notices use privacy-aware long toasts with concise backup copy
-
-- **What**: Dispatch toast-flagged `TerminalService.Notice` values in `MainActivity.onNotice` through `showToast(..., long = true)` (inheriting privacy-lock suppression and `onPause` cancellation), condense `export_backup_message` and `import_backup_message` into single paragraphs, and strip trailing periods from single-sentence backup and mirror toasts across all five app locales while retaining punctuation on multi-sentence toasts.
-- **Why**: Backup outcomes should surface as non-blocking privacy-aware toasts, backup confirmation copy needed to match sibling Settings dialogs, and single-sentence toasts needed consistent punctuation.
-- **Tradeoffs**: Long backup error messages shown as toasts auto-dismiss after `Toast.LENGTH_LONG` rather than waiting for dismissal, though full traces stay in `Diagnostics`.
-- **Watch out**: Non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) and long backup error toast wrapping still need native-speaker and physical-device visual review.
-- **Source**: 8ec2095f
 
 ### D80: Intercepted shortcuts use a key set and search/clipboard helpers preserve Unicode code points
 
@@ -275,6 +142,30 @@
 - **Tradeoffs**: Adds new display strings across five locale files and keeps `gui_summary` focused on Wayland apps rather than naming `appine-x11` or Xwayland.
 - **Watch out**: Missing locale entries fail `lintDebug` under `warningsAsErrors = true`, and non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) plus large-font wrapping still need native-speaker and device review.
 - **Source**: de5bb148, 9de424ff, 23a6ba8d, 15cc0def
+
+### D83: `GPU dma-buf` stays untranslated while its Debugging copy is localized across all five locales
+
+- **What**: Mark `settings_gpu_dmabuf` (`GPU dma-buf`) `translatable="false"` and localize `gpu_dmabuf_summary`, `gpu_dmabuf_requires_gpu`, `gpu_dmabuf_enable_message`, and `gpu_dmabuf_disable_message` across `en`, `zh-rCN`, `zh-Hant`, `ja`, and `ko`.
+- **Why**: The Debugging preference and its restart dialogs need concise, consistent five-locale copy while keeping the technical `GPU dma-buf` title untranslated like `Vulkan GPU` (D71).
+- **Tradeoffs**: The technical term `dma-buf` remains in English across every supported locale.
+- **Watch out**: Non-English/Chinese translations (`zh-Hant`, `ja`, `ko`) were verified with Android Lint only and still need native-speaker device review.
+- **Source**: 9a7d20f6
+
+### D84: Debugging summaries, parameterized tier restart copy, and Tier 2/3 labels are localized across five locales
+
+- **What**: Shorten `gpu_summary`, `gpu_dmabuf_summary`, `gui_summary`, `tier_2`, `tier_3`, `tier_2_summary`, and `tier_3_summary` without "Experimental" prefixes, replace `tier_{2,3}_enable_message` with `%1$d`-parameterized `restart_message` (ending in `Tier %1$d.` to avoid `PluralsCandidate`), and add `tier_2_unavailable`/`tier_3_unavailable` across `en`, `zh-rCN`, `zh-Hant`, `ja`, and `ko`.
+- **Why**: Debugging rows should avoid repeating "Experimental" and duplicating Tier 2/3 restart messages while disabled tiers need concise five-locale explanations passing `lintDebug`.
+- **Tradeoffs**: Relies on Debugging grouping over inline prefixes, adds two longer unavailable strings across five locales, and trades literal equivalence for local readability.
+- **Watch out**: `zh-Hant`/`ja`/`ko` phrasing and single-choice dialog wrapping need native-speaker and physical-device review, and tier copy changes must update all five locales together.
+- **Source**: 2ef5f4ed, d6b72c7a, f19e1939, 5b6f7e5a
+
+### D85: `MainActivity.onNotice()` drains queued service notices sequentially without dropping queued toasts
+
+- **What**: `MainActivity` tracks `noticeDialog` and `activeToasts` (pruned via API 30+ `Toast.Callback.onToastHidden`, cleared on privacy `onPause`), drains `onNotice()` with non-replacing long toasts (`replace = false`) and one `showPrivate()` dialog chaining `onNotice()` on dismiss, and dismisses `noticeDialog` in `onDestroy()`.
+- **Why**: Consuming one notice per callback or replacing active toasts unconditionally would strand queued notices, stack dialogs, or lose queued backup toasts.
+- **Tradeoffs**: Multiple queued dialogs dismiss sequentially, and interactive `showToast` calls still cancel active toasts including queued service toasts.
+- **Watch out**: Multi-toast queueing and dialog chaining across privacy lock/unlock were verified by inspection, compilation, and Lint rather than physical-device UI testing.
+- **Source**: 913a36aa
 
 ## Superseded
 
@@ -340,3 +231,4 @@
 - ~~D26’s root bottom padding using only `systemBars()`, `displayCutout()`, and `ime()` (cee87ba)~~ → replaced by **D26** in 49c99c9f (2026-12-04)
 - ~~Showing `TerminalLayout.statusCancel` in primary outline colors even while a backup is finalizing (7c8c57c9)~~ → replaced by **D78** in 0e8b2b24 (2026-12-09, implicit refinement)
 - ~~Verbose graphical display setting labels (`Graphical display (Wayland)` and `Experimental; run Wayland apps in a graphical window`) in de5bb148~~ → replaced by **D82** in 15cc0def (2026-12-14, implicit refinement)
+- ~~Experimental prefixes on Debugging summaries (`gpu_summary`, `gpu_dmabuf_summary`, `gui_summary` in D71, D82, and D83) and separate `tier_2_enable_message`/`tier_3_enable_message` strings (D84: 2ef5f4ed, d6b72c7a)~~ → replaced by **D84** in f19e1939 (2026-12-27)

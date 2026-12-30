@@ -2,7 +2,7 @@
 
 > Snapshot of current consensus. Evolution: `git log --grep="MODULE: kernel/vfs"`
 >
-> Last distilled: 2026-12-21 (HEAD = 9dbca8b9). D1–D14 were seeded by hand from the retired design
+> Last distilled: 2026-12-29 (HEAD = 768ab333). D1–D14 were seeded by hand from the retired design
 > doc §8.2–§8.3 and §11.1 and the round records in `docs/rounds/`, so their sources cite rounds;
 > later entries cite commits.
 
@@ -87,6 +87,16 @@
 - **D72** — FUSE file-handle stat and retained executable snapshots share `with_blksize`, replacing `st_blksize` at bytes 56–59 only when the daemon reports a nonzero value (3caca004)
 - **D73** — `linkat` checks `OpenFile::allows_link` for fd-relative `AT_EMPTY_PATH` lookups after reading `oldpath` and before `lookup_at_or_fd` (`EBADF` -> `ENOENT` -> `ENOTDIR`), requiring initial-ns `CAP_DAC_READ_SEARCH` when `record_opener` was omitted (44857822)
 
+> Full text of D74–D80: `git show 988c6c0c92fe344f1fe9938d526e735b2bb1b5e5:.agents/decisions/kernel/vfs.md`
+
+- **D74** — Cold `getdents64` fills (keeping `Vfs::accessed` outside for 5 ms deferred commits) and `Vfs::{found_path,path_of,reach,mounts_from}` batch under `Store::snapshot`, while `Cached::walk` enforces `CachedCred::can_search` via `Cached::search_dir` preserving `ENAMETOOLONG` -> `ENOTDIR` -> `EACCES` precedence (52f254c5)
+- **D75** — VFS hot paths fast-path canonical `display_path` strictly under `links == 0 && found.is_some() && matches!(root, Node::Store(_, ROOT))`, fuse store/overlay directory-search checks via `check_dir_search`, handle non-root owner/group-independent DAC in `Cached::access` (BKL fallback for extended ACLs/group modes), stage `store_dir` reads in `IoScratch`, and deduplicate `FdTable` scans by `Rc::as_ptr` (0dbe5b03)
+- **D76** — `Vfs::open_with_devices` populates `/dev/snd` (`0755`) and `controlC0`/`pcmC0D0p`/`timer` (`116:{0,16,33}`, `0666`) on `DEV_MOUNT` only when audio is enabled, keeping `DEV_MOUNT` failure fatal as in D57 (becaa503)
+- **D77** — `Vfs::open_with_devices` populates `/run/appine` (`0755`) and `/run/appine/wayland-0` (`S_IFSOCK | 0666`) in `RUN_MOUNT` only when display is enabled, exposing `Vfs::display_socket_ino()` and failing startup if `/run` cannot mount (unlinking the path keeps `Kernel::display_listener` pinned by inode) (7ed6797e)
+- **D78** — `evict_unlinked_tmpfs` takes `&mut Kernel` and `check_ephemeral` to reclaim unreferenced ephemeral memfds and clear `Kernel::seals`, re-deferring still-mapped or borrow-conflicted candidates into `mapped_ephemeral` for the next close, unmap, or exit sweep (3a3fe189)
+- **D79** — `Vfs` separates `VFS_PRESENCE_BITS` (mirrored to `EVICTABLE_INODES`, balanced in `clear_sweep_bit`/`Drop`) from edge bit `VFS_INODE_SWEEP`, replaces `live_store_inodes` with candidate-driven `dead_store_inodes` and `tmpfs_unlinked_live`, and restricts live tmpfs host block-charge refreshes to `statfs`/remount (borrow conflicts must re-arm sweep bits and `EPHEMERAL_CLOSED`) (363206a6)
+- **D80** — `lookup_at_or_fd_inner` and `resolve_at_inner` deduplicate `*at` lookups and enable `pure_ovl` tracking only when `cx.task.native_exec.get()` holds, while `readlinkat` uses `crate::native::NATIVE_INLINE_OUT_MAX` instead of hardcoded `512` (f29e6ad7)
+
 ## Active (full detail)
 
 ### D3: tmpfs is a detached tree in the store, accounted by the pages its objects take
@@ -166,53 +176,13 @@
 - **Watch out**: Opens of character devices with `O_DIRECT` fail, and copies between tmpfs and the store are `EXDEV`, which callers handle by falling back.
 - **Source**: dcacfb6, 5d7b936, 37051c60, 9123f950 (kernel/files)
 
-### D74: Cold `getdents64` and `reach_in` reads batch under `Store::snapshot`, and `Cached::walk` enforces directory search checks
+### D81: `TmpfsMapping` caches `FIEMAP` host-reservation support and exposes `has_cluster_headroom`
 
-- **What**: Wrap `getdents64`'s `entries.is_none()` fill (leaving `Vfs::accessed` outside so 5 ms deferred commits stay intact) and `Vfs::{found_path,path_of,reach,mounts_from}` in `Store::snapshot`, and enforce `CachedCred::can_search` via `Cached::search_dir` in `Cached::walk` for `Cached::{stat,readlink}`.
-- **Why**: Cold `getdents64` and `reach_in` climbs opened separate SQLite read transactions per miss, and `Cached::walk` previously could not serve non-root `stat`/`readlink` without checking directory search permissions.
-- **Tradeoffs**: Adds one cached `Stat` check per traversed directory in `Cached::walk` (short-circuited for `searches_all`) and still falls back to the BKL for group-dependent (`0750`) or non-owner POSIX ACL directories.
-- **Watch out**: `CachedCred::can_search` and `Cached::search_dir` must preserve strict error precedence (`ENAMETOOLONG` -> `ENOTDIR` -> `EACCES`) matching `Cred::permission` and `Vfs::walk_in`.
-- **Source**: 52f254c5
-
-### D75: VFS hot paths avoid redundant ancestor walks, BKL fallbacks, and directory clones
-
-- **What**: Propagate `links == 0` from `Vfs::walk_in` to fast-path canonical `display_path` under `ROOT`, fuse store/overlay directory-search checks via `check_dir_search`, handle non-root owner and group-independent modes in `Cached::access`/`CachedCred::check_dac`, read `OpenFile::store_dir` into `IoScratch` with `d_reclen` fault recovery, and deduplicate `FdTable` scans by `Rc::as_ptr` in `live_store_inodes`.
-- **Why**: Ancestor climbs on every `openat`, BKL fallbacks on non-root `faccessat`, split `is_dir`/`may_search` queries, directory listing clones, and repeated per-thread fd-table scans added avoidable per-syscall overhead.
-- **Tradeoffs**: Non-root `CachedCred::check_dac` still falls back to the BKL for non-owner extended ACLs or group-dependent mode bits.
-- **Watch out**: Canonical `display_path` must stay gated on `links == 0 && found.is_some() && matches!(root, Node::Store(_, ROOT))` so chroot and symlink path semantics are preserved.
-- **Source**: 0dbe5b03
-
-### D76: Boot `/dev/snd/*` ALSA nodes are populated conditionally through `Vfs::open_with_devices`
-
-- **What**: Generalize `Vfs::open_with_gpu` into `Vfs::open_with_devices` and run `dev::populate_audio` to create `/dev/snd` (`0755`) and `controlC0`/`pcmC0D0p`/`timer` (`116:{0,16,33}`, `0666`, `0:0`) on `DEV_MOUNT` only when audio is enabled.
-- **Why**: Virtual ALSA device nodes must appear automatically when an audio backend is attached and stay absent when audio is disabled.
-- **Tradeoffs**: Audio-enabled startup requires a fresh `DEV_MOUNT` tmpfs just like GPU-enabled startup.
-- **Watch out**: Keep `DEV_MOUNT` failure fatal when audio is enabled, matching the `/dev/dri/renderD128` contract in D57.
-- **Source**: becaa503
-
-### D77: Boot `/run/appine/wayland-0` display socket is populated conditionally in `RUN_MOUNT`
-
-- **What**: Extend `Vfs::open_with_devices(dir, gpu, audio, display)` with `dev::populate_display` to create `/run/appine` (`0755`) and `/run/appine/wayland-0` (`S_IFSOCK | 0666`) in boot `RUN_MOUNT` tmpfs only when display is enabled, exposing `Vfs::display_socket_ino()` and failing startup if `/run` cannot mount.
-- **Why**: The host-bridged Wayland endpoint must be resolvable by UID 1000, root, symlinks, and bind-mounted namespaces when enabled and completely absent otherwise.
-- **Tradeoffs**: Starting with a display backend requires `/run` to exist and mount as tmpfs during `Machine::start_with_devices`.
-- **Watch out**: If guest root unlinks `/run/appine/wayland-0`, the path disappears while `Kernel::display_listener` remains pinned by inode until shutdown, matching standard `AF_UNIX` semantics.
-- **Source**: 7ed6797e
-
-### D78: Unlinked ephemeral memfds reclaim and clear seals through `evict_unlinked_tmpfs`
-
-- **What**: Pass `&mut Kernel` and `check_ephemeral` to `evict_unlinked_tmpfs` so it drains `inotify::Registry::take_closed_ephemeral` and `Store::mapped_ephemeral_releases`, releases unreferenced ephemeral inodes while clearing `Kernel::seals`, and defers still-mapped candidates via `Store::defer_ephemeral_release`.
-- **Why**: Unlinked host-backed ephemeral memfds must be reclaimed once their last open file description and mapping drop without running `live_store_inodes` on every syscall while still mapped.
-- **Tradeoffs**: Callers (`statfs_of`, `reconfigure_super`, `exec`, `collect_released`, `collect_unused`) must now pass `&mut Kernel` instead of `&Kernel`.
-- **Watch out**: On `live_store_inodes` or `inotify` borrow conflicts, candidates must be re-deferred into `mapped_ephemeral` so the next ephemeral close, unmap, or exit sweep reclaims them.
-- **Source**: 3a3fe189
-
-### D79: `Vfs` separates presence bits from `VFS_INODE_SWEEP` and replaces `live_store_inodes` with candidate-driven `dead_store_inodes`
-
-- **What**: Split `VFS_PRESENCE_BITS` (`VFS_UNLINKED_TMPFS | VFS_MEMFD_SIZES`, mirrored to `EVICTABLE_INODES` and released in `Drop for Vfs`) from edge bit `VFS_INODE_SWEEP`, add `tmpfs_unlinked_live` for verified-live unlinks and `O_TMPFILE`, replace `live_store_inodes` with sorted-`Vec` `CandidateInos` plus `dead_store_inodes` using O(1) `ReleasedInos::Some` intersection and bounded `Mm::visit_mapped_inos`, and restrict live tmpfs host block-charge refreshes to `evict_unlinked_tmpfs_refresh` on `statfs` and remount.
-- **Why**: Level-triggered `VFS_UNLINKED_TMPFS`/`VFS_MEMFD_SIZES` sweeps rebuilt a `HashSet` of every open fd and VMA across all processes on every syscall, and even edge sweeps wasted work on verified-live unlinks and unrelated VMAs.
-- **Tradeoffs**: Live unlinked tmpfs block counts refresh lazily on `statfs` or remount rather than on every syscall sweep, and `dead_store_inodes` still walks task tables when a syscall overflows 16 releases or matches a candidate.
-- **Watch out**: Borrow conflicts inside `evict_unlinked_tmpfs_inner` must keep re-arming `VFS_INODE_SWEEP`/`SWEEP_INODE_DIRTY` and `EPHEMERAL_CLOSED`, and `Vfs::clear_sweep_bit` plus `Drop for Vfs` must keep `EVICTABLE_INODES` balanced.
-- **Source**: 363206a6
+- **What**: `TmpfsMapping` caches `FS_IOC_FIEMAP` support in `host_reservations: Cell<Option<bool>>` (populated on first `fiemap_holes` or `supports_host_reservations` call) and adds `TmpfsMapping::has_cluster_headroom(min_pages)` backed by `Vfs::tmpfs_room`.
+- **Why**: `TmpfsMapping::fault_range` previously re-issued `FS_IOC_FIEMAP` on every multi-page or already-allocated `shared_write` fault, and `FilePages` needed a cheap read-only tmpfs quota headroom check for sequential fault clustering.
+- **Tradeoffs**: Performs one `FIEMAP` probe per `TmpfsMapping` instance rather than per superblock, keeping the cache local without global state.
+- **Watch out**: Assumes `FS_IOC_FIEMAP` support remains invariant for the lifetime of an already-opened tmpfs backing file object.
+- **Source**: e81b64de
 
 ## Superseded
 
