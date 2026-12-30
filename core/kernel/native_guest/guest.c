@@ -500,20 +500,19 @@ static void debug_err(const char *msg) {
 }
 
 static void close_fds_from(uint32_t first_fd) {
-    if (sc3(SYS_close_range, (long)first_fd, (long)~0U, 0) != 0) {
-        uint32_t limit = 1024u;
-        struct k_rlimit64 rl;
-        if (sc4(SYS_prlimit64, 0, RLIMIT_NOFILE, 0, (long)&rl) == 0 && rl.rlim_cur > 0) {
-            if (rl.rlim_cur > 65536ULL) {
-                limit = 65536u;
-            } else {
-                limit = (uint32_t)rl.rlim_cur;
-            }
+    /* Some Android 12 seccomp policies trap close_range with SIGSYS, so close each fd instead. */
+    uint32_t limit = 1024u;
+    struct k_rlimit64 rl;
+    if (sc4(SYS_prlimit64, 0, RLIMIT_NOFILE, 0, (long)&rl) == 0 && rl.rlim_cur > 0) {
+        if (rl.rlim_cur > 65536ULL) {
+            limit = 65536u;
+        } else {
+            limit = (uint32_t)rl.rlim_cur;
         }
-        if (limit <= first_fd) return;
-        for (uint32_t fd = first_fd; fd < limit; fd++) {
-            sc1(SYS_close, (long)fd);
-        }
+    }
+    if (limit <= first_fd) return;
+    for (uint32_t fd = first_fd; fd < limit; fd++) {
+        sc1(SYS_close, (long)fd);
     }
 }
 

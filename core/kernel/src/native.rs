@@ -3608,13 +3608,10 @@ fn fork_and_exec_helper(
             unsafe { libc::close(NATIVE_FD_SHM) };
         }
         // Close all other inherited fds (>= 5) so the helper holds no Appine store/socket fds.
-        let cr = unsafe {
-            libc::syscall(436 /* SYS_close_range */, 5u32, u32::MAX, 0u32)
-        };
-        if cr != 0 {
-            for fd in 5..max_fd {
-                unsafe { libc::close(fd) };
-            }
+        // Do not use close_range (syscall 436): some Android 12 seccomp policies trap it with
+        // SIGSYS, killing the fork child before execve.
+        for fd in 5..max_fd {
+            unsafe { libc::close(fd) };
         }
         unsafe {
             libc::execve(exec_prog, argv.as_ptr(), envp.as_ptr());
