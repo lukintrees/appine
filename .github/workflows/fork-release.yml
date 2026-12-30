@@ -2,7 +2,8 @@ name: Fork release
 
 # The release APK of the fork: signed with the private fork key (a repository secret, never
 # committed) and installed under its own package ID (`io.github.mthli.appine.fork`) next to the
-# original release and the debug build. Runs on the same pushes as the Android workflow.
+# original release and the debug build. Runs on the same pushes as the Android workflow, and a
+# pushed `v*` tag publishes the signed APK as a GitHub release.
 on:
   push:
     paths:
@@ -31,7 +32,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 # A newer push to the same branch replaces the run in progress
 concurrency:
@@ -141,3 +142,16 @@ jobs:
         with:
           name: appine-fork-release
           path: android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          asset="appine-fork-${tag}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+          gh release create "$tag" "$asset" "$asset.sha256" \
+            --title "Appine fork ${tag}" \
+            --notes "Signed fork release APK built by GitHub Actions from ${GITHUB_SHA}."
